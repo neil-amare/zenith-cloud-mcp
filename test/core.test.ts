@@ -163,12 +163,30 @@ function createFakeDb() {
     }
     if (q.startsWith("INSERT INTO drive_files")) {
       const id = String(args[0]);
-      const isRemoveInsert = q.includes(", '', NULL, ?4, NULL, 1,");
+      const hasOwner = q.includes("owner_user_id");
+      const isRemoveInsert = q.includes(", '', NULL, ?4, NULL, 1,") || q.includes(", '', NULL, ?5, NULL, 1,");
       if (isRemoveInsert) {
         const prev = driveFiles.get(id);
-        driveFiles.set(id, { id, account_email: args[1], name: prev?.name || args[2], modified_at: args[3], trashed: 1 });
+        driveFiles.set(id, {
+          id,
+          owner_user_id: hasOwner ? args[1] : "__workspace__",
+          account_email: hasOwner ? args[2] : args[1],
+          name: prev?.name || (hasOwner ? args[3] : args[2]),
+          modified_at: hasOwner ? args[4] : args[3],
+          trashed: 1,
+        });
       } else {
-        driveFiles.set(id, { id, account_email: args[1], name: args[2], mime_type: args[3], drive_id: args[4], modified_at: args[5], web_view_link: args[6], trashed: args[7] });
+        driveFiles.set(id, {
+          id,
+          owner_user_id: hasOwner ? args[1] : "__workspace__",
+          account_email: hasOwner ? args[2] : args[1],
+          name: hasOwner ? args[3] : args[2],
+          mime_type: hasOwner ? args[4] : args[3],
+          drive_id: hasOwner ? args[5] : args[4],
+          modified_at: hasOwner ? args[6] : args[5],
+          web_view_link: hasOwner ? args[7] : args[6],
+          trashed: hasOwner ? args[8] : args[7],
+        });
       }
       return { meta: { changes: 1 } };
     }

@@ -145,6 +145,16 @@ async function clearLoginFailures(req: Request, kv: KVNamespace): Promise<void> 
   await kv.delete(`rl:login:${ip}`);
 }
 
+function isCrossOriginPost(req: Request, issuer: string): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return false;
+  try {
+    return new URL(origin).origin !== new URL(issuer).origin;
+  } catch {
+    return true;
+  }
+}
+
 export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -276,6 +286,16 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         },
         { headers: { "Cache-Control": "public, max-age=3600" } },
       );
+    }
+
+    // Enforce same-origin Origin check on browser POST routes (excluding CORS /api/me/session-import and M2M /api/vault/put)
+    if (
+      request.method === "POST" &&
+      !url.pathname.startsWith("/api/") &&
+      !url.pathname.startsWith("/oauth/") &&
+      isCrossOriginPost(request, this.env.ISSUER)
+    ) {
+      return new Response("Forbidden: cross-origin POST", { status: 403 });
     }
 
     // Signup

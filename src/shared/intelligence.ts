@@ -262,17 +262,22 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
   }
 }
 
+export const PRIVATE_USER_SOURCES = new Set(["amare", "gmail", "drive"]);
+
 export async function queryFts(db: D1Database, query: string, sources?: string[], limit = 30, actorUserId: string = WORKSPACE_USER_ID) {
   const match = sanitizeFtsQuery(query);
   if (!match) return [];
   const cap = Math.min(Math.max(limit, 1), 100);
-  // Filter by owner_user_id (user's own private docs + shared __workspace__) AND source inside SQL WHERE
+  // Private sources (amare, gmail, drive) are strictly scoped to actorUserId (never fall back to __workspace__).
+  // Shared company sources (pumble, monday, wordpress, checkout, cms, klaviyo) allow actorUserId OR __workspace__.
+  const ownerClause =
+    "(owner_user_id = ?2 OR (owner_user_id = ?3 AND source NOT IN ('amare', 'gmail', 'drive')))";
   if (sources && sources.length > 0) {
     const placeholders = sources.map((_, idx) => `?${idx + 4}`).join(", ");
     const limitParam = `?${sources.length + 4}`;
     const rows = await db
       .prepare(
-        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND owner_user_id IN (?2, ?3) AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
+        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${ownerClause} AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
       )
       .bind(match, actorUserId, WORKSPACE_USER_ID, ...sources, cap)
       .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();
@@ -280,7 +285,7 @@ export async function queryFts(db: D1Database, query: string, sources?: string[]
   }
   const rows = await db
     .prepare(
-      "SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND owner_user_id IN (?2, ?3) ORDER BY ts DESC LIMIT ?4",
+      `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${ownerClause} ORDER BY ts DESC LIMIT ?4`,
     )
     .bind(match, actorUserId, WORKSPACE_USER_ID, cap)
     .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();

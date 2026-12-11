@@ -57,6 +57,7 @@ export interface SyncEngineDeps {
   db: D1Database;
   artifacts: R2Bucket;
   kv?: KVNamespace;
+  ownerUserId?: string;
   pumble: PumbleConnector;
   monday: MondayConnector;
   amare: AmareWorkConnector;
@@ -128,17 +129,18 @@ export function selectScheduledTiers(utcDate: Date): {
   const min = utcDate.getUTCMinutes();
   const hour = utcDate.getUTCHours();
   const activeWindow = isActiveManilaHours(utcDate);
-  // Tier 1 (Chat): every 5 min during Manila work hours (09:00-02:00 PHT), every 15 min overnight
+  // Tier 1 (Shared Chat): every 5 min during Manila work hours (09:00-02:00 PHT), every 15 min overnight
   const runChat = activeWindow || min % 15 === 0;
-  // Tier 2 (Email, Drive, Monday, WP, CMS, Klaviyo): every 30 min during active hours, every 60 min overnight
+  // Tier 2 (Shared Workspace: Monday, WP, CMS, Klaviyo): every 30 min during active hours, every 60 min overnight
+  // Private per-user sources (amare, gmail, drive) are never synced under __workspace__ on the shared cron.
   const runHourly = activeWindow ? min % 30 === 0 : min === 0;
   // Tier 3 (Checkout Browser Run): every 4 hours on minute 10 so it never piles onto 00:00 UTC (SE-27)
   const runCheckout = min === 10 && hour % 4 === 0;
   // Tier 4 (Daily retention, reconcile & health alerts): 00:15 UTC (off the busy 00:00 tick, SE-27)
   const runDaily = min === 15 && hour === 0;
   const toRun: SyncSourceName[] = [];
-  if (runChat) toRun.push("pumble", "amare");
-  if (runHourly) toRun.push("gmail", "drive", "monday", "wordpress", "cms", "klaviyo");
+  if (runChat) toRun.push("pumble");
+  if (runHourly) toRun.push("monday", "wordpress", "cms", "klaviyo");
   if (runCheckout) toRun.push("checkout");
   return { activeWindow, runChat, runHourly, runCheckout, runDaily, toRun };
 }
@@ -290,7 +292,8 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
         ...(liveObj?.channelWatermarks ? { channelWatermarks: liveObj.channelWatermarks } : {}),
       },
       lastError: errDetail,
-      preserveCursorOnError: true,
+      // Persist per-channel completed watermarks even when a partial backfill hits the Worker subrequest cap so the next run drains remaining channels cleanly
+      preserveCursorOnError: false,
     });
   }
   return {
@@ -361,6 +364,7 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
     deps.db,
     normalized.map((p) => ({
       ts: p.createdAt,
+      ownerUserId: deps.ownerUserId || WORKSPACE_USER_ID,
       source: "amare",
       kind: "post",
       refId: p.id,
@@ -368,12 +372,17 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
       actor: p.authorName,
       title: p.convName,
       summary: p.body.replace(/\s+/g, " ").slice(0, 280),
-      dedupeKey: `amare:${p.id}`,
+      dedupeKey: `amare:${deps.ownerUserId || WORKSPACE_USER_ID}:${p.id}`,
     })),
   );
   const askInputs = normalized.map((p) => ({ id: p.id, source: "amare", ref: p.convName, author: p.authorName, text: p.body, ts: p.createdAt }));
   const asks = extractAskCandidates(askInputs);
-  if (asks.length > 0) await upsertOpenAsks(deps.db, asks).catch(() => {});
+  if (asks.length > 0) {
+    await upsertOpenAsks(
+      deps.db,
+      asks.map((a) => ({ ...a, ownerUserId: deps.ownerUserId || WORKSPACE_USER_ID })),
+    ).catch(() => {});
+  }
   const autoCleared = await autoDetectClearedAsks(deps.db, askInputs).catch(() => 0);
 
   if (refreshLive) {
@@ -700,16 +709,17 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     }),
   );
 
+  const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
   const stmts: D1PreparedStatement[] = [];
   for (const m of collected) {
     stmts.push(
       deps.db
         .prepare(
-          `INSERT INTO gmail_messages (id, thread_id, account_email, sender, subject, snippet, ts, labels_json, is_unread, captured_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-           ON CONFLICT(id) DO UPDATE SET labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
+          `INSERT INTO gmail_messages (id, owner_user_id, thread_id, account_email, sender, subject, snippet, ts, labels_json, is_unread, captured_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+           ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
         )
-        .bind(m.id, m.threadId, m.accountEmail, m.sender, m.subject, m.snippet, m.ts, JSON.stringify(m.labels), m.isUnread ? 1 : 0, now),
+        .bind(m.id, ownerUid, m.threadId, m.accountEmail, m.sender, m.subject, m.snippet, m.ts, JSON.stringify(m.labels), m.isUnread ? 1 : 0, now),
     );
   }
   for (let i = 0; i < stmts.length; i += 60) {
@@ -720,6 +730,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
       deps.db,
       collected.map((m) => ({
         docKey: `gmail:${m.id}`,
+        ownerUserId: ownerUid,
         source: "gmail",
         refId: m.id,
         container: m.accountEmail,
@@ -734,6 +745,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     deps.db,
     collected.map((m) => ({
       ts: m.ts,
+      ownerUserId: ownerUid,
       source: "gmail",
       kind: "email",
       refId: m.id,
@@ -936,28 +948,29 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     }),
   );
 
+  const driveOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
   const stmts: D1PreparedStatement[] = [];
   for (const f of upserts) {
     if (!f.id) continue;
     stmts.push(
       deps.db
         .prepare(
-          `INSERT INTO drive_files (id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-           ON CONFLICT(id) DO UPDATE SET name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
+          `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+           ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
         )
-        .bind(f.id, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
+        .bind(f.id, driveOwnerUid, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
     );
   }
   for (const r of removedIds) {
     stmts.push(
       deps.db
         .prepare(
-          `INSERT INTO drive_files (id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
-           VALUES (?1, ?2, ?3, '', NULL, ?4, NULL, 1, ?5)
+          `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
+           VALUES (?1, ?2, ?3, ?4, '', NULL, ?5, NULL, 1, ?6)
            ON CONFLICT(id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
         )
-        .bind(r.id, r.accountEmail, r.name, r.modifiedAt, now),
+        .bind(r.id, driveOwnerUid, r.accountEmail, r.name, r.modifiedAt, now),
     );
     stmts.push(deps.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`drive:${r.id}`));
   }
@@ -971,6 +984,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         .filter((f) => f.id && !f.trashed)
         .map((f) => ({
           docKey: `drive:${f.id}`,
+          ownerUserId: driveOwnerUid,
           source: "drive",
           refId: f.id,
           container: f.accountEmail,
@@ -984,6 +998,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   const feedEvents: ChangeFeedEvent[] = [
     ...upserts.slice(0, 120).map((f) => ({
       ts: f.modifiedAt,
+      ownerUserId: driveOwnerUid,
       source: "drive",
       kind: "file_modified",
       refId: f.id,
@@ -996,6 +1011,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     })),
     ...removedIds.slice(0, 80).map((r) => ({
       ts: r.modifiedAt,
+      ownerUserId: driveOwnerUid,
       source: "drive",
       kind: "file_removed",
       refId: r.id,

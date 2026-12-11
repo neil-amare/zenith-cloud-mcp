@@ -1028,7 +1028,10 @@ export function registerIntelligenceTools(
         tasks.push(
           (async () => {
             try {
-              const row = await deps.db.prepare("SELECT COUNT(*) as c, MAX(ts) as max_ts FROM gmail_messages").first<{ c: number; max_ts: string | null }>();
+              const row = await deps.db
+                .prepare("SELECT COUNT(*) as c, MAX(ts) as max_ts FROM gmail_messages WHERE owner_user_id = ?1")
+                .bind(actorUserId)
+                .first<{ c: number; max_ts: string | null }>();
               const st = stateBySource.get("gmail");
               const pass = st?.status === "complete" && (row?.c ?? 0) > 0 && Boolean(st?.newestAt?.endsWith("Z"));
               checks.gmail = {
@@ -1050,8 +1053,14 @@ export function registerIntelligenceTools(
           (async () => {
             try {
               const [activeRow, trashedRow] = await Promise.all([
-                deps.db.prepare("SELECT COUNT(*) as c, MAX(modified_at) as max_ts FROM drive_files WHERE trashed = 0").first<{ c: number; max_ts: string | null }>(),
-                deps.db.prepare("SELECT COUNT(*) as c FROM drive_files WHERE trashed = 1").first<{ c: number }>(),
+                deps.db
+                  .prepare("SELECT COUNT(*) as c, MAX(modified_at) as max_ts FROM drive_files WHERE owner_user_id = ?1 AND trashed = 0")
+                  .bind(actorUserId)
+                  .first<{ c: number; max_ts: string | null }>(),
+                deps.db
+                  .prepare("SELECT COUNT(*) as c FROM drive_files WHERE owner_user_id = ?1 AND trashed = 1")
+                  .bind(actorUserId)
+                  .first<{ c: number }>(),
               ]);
               const st = stateBySource.get("drive");
               const pass = st?.status === "complete" && !st?.lastError;

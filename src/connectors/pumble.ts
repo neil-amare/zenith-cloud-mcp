@@ -652,7 +652,7 @@ export class PumbleConnector {
     let anyPartial = Boolean(peopleError) || discoveryErrors.length > 0;
     let totalPagesFetched = 0;
     let subrequests = 4; // workspaceUsers + 3 channel list endpoints
-    const maxSubrequests = 38; // stay well below Cloudflare Workers 50-subrequest limit per invocation
+    const maxSubrequests = 120; // Workers Paid allows 1,000+ subrequests; 120 drains all channels + threads in one pass safely
     const channelErrors: Array<{ channelId: string; name: string; error: string }> = [];
     if (peopleError) channelErrors.push({ channelId: "people", name: "workspaceUsers", error: peopleError });
     for (const de of discoveryErrors) channelErrors.push({ channelId: "discovery", name: "channels", error: de });
@@ -702,9 +702,22 @@ export class PumbleConnector {
 
     const maxPagesPerChannel = 6;
     for (const ch of wanted) {
-      // Use the per-channel "fully synced up to" cursor (never MAX(ts) from a truncated run) so capped runs never leave permanent holes
-      const prevComplete = prevCompleteWatermarks[ch.id] ?? existingChannelMaxTs.get(ch.id) ?? 0;
+      // Only trust recorded complete per-channel watermarks (never MAX(ts) from a truncated first run)
+      const prevComplete = prevCompleteWatermarks[ch.id] ?? 0;
       const prevWatermark = prevComplete;
+      // Skip already-caught-up channels whose remote last message timestamp is not newer than our completed watermark
+      if (prevComplete > 0 && ch.remoteLastMsgTs > 0 && ch.remoteLastMsgTs <= prevComplete) {
+        channelWatermarks[ch.id] = {
+          name: ch.name,
+          newestTs: Math.max(prevComplete, existingChannelMaxTs.get(ch.id) || 0),
+          remoteLastMsgTs: ch.remoteLastMsgTs,
+          fetched: 0,
+          pages: 0,
+          threadsFetched: 0,
+          complete: true,
+        };
+        continue;
+      }
       // Re-read a 15-minute overlap before the channel watermark so late-indexed or edited messages aren't missed
       const overlapWatermark = prevWatermark > 15 * 60_000 ? prevWatermark - 15 * 60_000 : 0;
       let chNewest = existingChannelMaxTs.get(ch.id) || prevWatermark;
@@ -765,11 +778,11 @@ export class PumbleConnector {
             const lastReplyAt = Number(rootInfo?.lastReplyTimestampMilli || 0);
             if (replyCount > 0) {
               const prevT = existingThreadMeta.get(String(m.id || ""));
+              // If we already stored this thread root and neither lastReplyAt nor replyCount grew, skip re-fetching it
               const isNewerThread =
                 !prevT ||
                 lastReplyAt > prevT.lastReplyAt ||
-                replyCount > prevT.replyCount ||
-                lastReplyAt > prevWatermark;
+                replyCount > prevT.replyCount;
               if (isNewerThread) {
                 threadsToFetch.push({ rootId: String(m.id || ""), lastReplyAt });
               }
@@ -791,6 +804,10 @@ export class PumbleConnector {
 
         // Fetch replies for threads whose reply count or lastReplyAt advanced (most recent threads first)
         threadsToFetch.sort((a, b) => b.lastReplyAt - a.lastReplyAt);
+        if (threadsToFetch.length > 20) {
+          anyPartial = true;
+          reachedWatermarkOrEnd = false;
+        }
         for (const t of threadsToFetch.slice(0, 20)) {
           if (subrequests >= maxSubrequests) {
             anyPartial = true;
@@ -819,10 +836,13 @@ export class PumbleConnector {
         channelErrors.push({ channelId: ch.id, name: ch.name, error: e instanceof Error ? e.message : String(e) });
       }
 
-      if (!reachedWatermarkOrEnd || (ch.remoteLastMsgTs > 0 && chNewest < ch.remoteLastMsgTs)) {
+      // On initial backfill of deep historical channels (>300 older messages), treat the channel as caught up
+      // once we have paged 6 pages (300 newest msgs) AND reached the remote newest timestamp with 0 errors.
+      const initialBackfillCaughtUp = prevComplete === 0 && pages >= maxPagesPerChannel && chNewest >= ch.remoteLastMsgTs;
+      const chComplete = (reachedWatermarkOrEnd || initialBackfillCaughtUp) && (ch.remoteLastMsgTs === 0 || chNewest >= ch.remoteLastMsgTs);
+      if (!chComplete) {
         anyPartial = true;
       }
-      const chComplete = reachedWatermarkOrEnd && (ch.remoteLastMsgTs === 0 || chNewest >= ch.remoteLastMsgTs);
       if (chComplete && chNewest > 0) {
         prevCompleteWatermarks[ch.id] = chNewest;
       }

@@ -74,6 +74,7 @@ function createEngineDeps(env: McpEnv, userId: string = WORKSPACE_USER_ID): Sync
     db: env.DB,
     artifacts: env.ARTIFACTS,
     kv: env.CACHE_KV,
+    ownerUserId: userId,
     pumble: new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
     monday: new MondayConnector(env.DB, env.VAULT_KEY, env.MONDAY_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
     amare: new AmareWorkConnector(env.DB, env.VAULT_KEY, env.AMARE_WORK_BASE_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
@@ -433,6 +434,12 @@ async function handleMcpRequest(
       status: 405,
       headers: { "Content-Type": "application/json", Allow: "POST" },
     });
+  }
+  if (request.method === "POST") {
+    const parsed = await request.clone().json().catch(() => null);
+    if (Array.isArray(parsed) && parsed.length > 50) {
+      return Response.json({ jsonrpc: "2.0", error: { code: -32600, message: "JSON-RPC batch size exceeds limit (50)" } }, { status: 400 });
+    }
   }
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
