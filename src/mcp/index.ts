@@ -146,8 +146,9 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
           "You are connected to Zenith Cloud MCP, the official always-on workspace gateway covering 9 Zenith sources (Pumble, Monday, Amare Work, Zenith CMS, WordPress, Amare Checkout, Klaviyo, Gmail, Google Drive).",
           "TIMEZONE RULE: Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
           "FAST CATCH-UP: Start catch-up or status questions with zenith_latest_brief (compact, ~150ms) and zenith_search_all for cross-source lookup. Run zenith_sync_verify if the user asks whether data is accurate.",
-          "ONBOARDING RULE: If the user asks how to set up Zenith Cloud MCP, or if any tool returns a 'Connect your personal ... at /connections' error, call zenith_onboarding_guide first and ask the user in ONE short interactive batch of multiple-choice questions which personal tools they want to connect and whether to remove any legacy local MCP servers.",
-          "WRITES & PRIVACY: Shared company reads work automatically. Personal writes (WordPress, CMS, Monday, Pumble, Checkout) and private DMs/Gmail/Drive use the user's own connected credentials at " + env.AUTH_SERVER_URL + "/connections.",
+          "ZERO-ASSUMPTION TEAM ONBOARDING: Never assume the user has Bitwarden, 1Password, a password manager CLI, developer/owner permissions, or prior MCP setup. Never ask the user to paste passwords into chat; direct them to sign in themselves on " + env.AUTH_SERVER_URL + "/connections.",
+          "STEP-BY-STEP INTERACTIVE GUIDE: Whenever the user asks to set up Zenith Cloud MCP, or if any tool returns a 'Connect your personal ... at /connections' error, call zenith_onboarding_guide first. Detect whether they have legacy local MCP configs (pumble, monday, checkout, wordpress, amare-work) if you have local access, then ask them in ONE short interactive batch of multiple-choice questions: (1) which AI tools they use, (2) whether they want shared company reads only or also personal logins, and (3) whether to cut over and remove any legacy local MCP servers/folders (or do a clean fresh install if they have none). Then automate every config edit for them, guide them step by step through only the portal buttons they chose, and finish with gateway_status + zenith_latest_brief in Philippine time.",
+          "WRITES & PRIVACY: Shared company reads work automatically on day one. Personal writes (WordPress, CMS, Monday, Pumble, Checkout) and private DMs/Gmail/Drive use the user's own encrypted credentials at " + env.AUTH_SERVER_URL + "/connections.",
         ].join(" "),
     },
   );
@@ -158,7 +159,7 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
     "setup_my_zenith_workspace",
     {
       title: "Set up my Zenith Cloud MCP workspace",
-      description: "Interactive onboarding interview that checks what is already connected for you, grills you in one short batch on what you need, and sets up your AI tools with zero manual guesswork.",
+      description: "Zero-Bitwarden step-by-step interactive onboarding interview that checks what is connected, detects old local MCPs (if any), asks everything in one batch, automates setup, and verifies live.",
     },
     async () => ({
       messages: [
@@ -167,13 +168,15 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
           content: {
             type: "text",
             text: [
-              "Help me set up Zenith Cloud MCP for my role on the Zenith team.",
-              "Step 1: Call zenith_onboarding_guide right now to inspect my connected shared and personal services.",
+              "Help me set up Zenith Cloud MCP step by step for my role on the Zenith team.",
+              "Rules: Do NOT assume I have Bitwarden, any password manager CLI, or admin/owner permissions on Monday or Pumble. Never ask me to paste passwords in chat — point me to the hosted portal buttons instead.",
+              "Step 1: Call zenith_onboarding_guide right now to inspect what is already connected for me (shared reads vs my personal logins). If you have local shell access, also detect whether I have any legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) on this machine without changing files yet.",
               "Step 2: Ask me in ONE short interactive batch of multiple-choice questions:",
-              "  - What my role is (Marketing/Copy, Media Buying/Funnel Ops, Design, or Engineering)",
-              "  - Which personal accounts I want to connect (Gmail/Drive, Amare Work, WordPress, Zenith CMS, Monday, Pumble) vs sticking to shared reads",
-              "  - If I am on a coding agent, whether you should also clean up my old legacy local MCP servers.",
-              "Step 3: Give me exact 1-click links for only the services I picked, then run zenith_latest_brief in Philippine time (Asia/Manila, GMT+8) to prove everything works.",
+              "  - My role on the Zenith team (Marketing/Copy, Media Buying/Funnel Ops, Design, Engineering, or Leadership)",
+              "  - Which AI apps I use (ChatGPT web, Claude web/Desktop, Codex, Claude Code, Cursor, Devin, OpenCode)",
+              "  - Whether I want shared company reads only (already ready) OR also want to connect my personal logins (Zenith CMS 1-click OAuth, Amare Work 1-click SMS, Monday hosted login/sync, Pumble 1-click bookmark sync, Google Workspace, WordPress)",
+              "  - Whether to cut over and remove old legacy local MCP servers + old local browser folders (or do a fresh install if none exist).",
+              "Step 3: Automate every local config edit for me (creating backups and never printing tokens), guide me step by step through only the hosted portal links I picked, and finish by running gateway_status and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8) to prove everything works.",
             ].join("\n"),
           },
         },
@@ -184,7 +187,7 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
   reg(
     "zenith_onboarding_guide",
     "gateway",
-    "Inspect what is already connected for the current teammate (shared reads vs personal logins), return missing connections, exact portal links, and a ready-to-ask interactive onboarding checklist so any AI agent can guide setup in one batch.",
+    "Inspect what is already connected for the current teammate (shared reads vs personal logins), return exact hosted portal links, zero-Bitwarden step-by-step playbook, legacy MCP cutover checklist, and a ready-to-ask interactive batch of questions so any AI agent can fully onboard its owner.",
     {},
     async () => {
       const [vault, syncStates] = await Promise.all([
@@ -197,8 +200,15 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
       const healthySources = syncStates.filter((s) => s.status === "complete").map((s) => s.source);
       return {
         user: { userId: ctxActor.userId, email: ctxActor.email ?? null, role: ctxActor.role },
+        agentRules: {
+          noPasswordManagerAssumed: "Never assume the user has Bitwarden, 1Password CLI, or any local secret store. Guide them to sign in directly on the hosted /connections page.",
+          neverAskPasswordsInChat: "Never ask the user to type passwords or API keys into chat if a hosted login/OAuth/SMS/bookmark sync button exists on /connections.",
+          alwaysUsePhilippineTime: "Always show timestamps in Philippine time (Asia/Manila, GMT+8) using *PH fields.",
+          automateConfigCutover: "If you have local filesystem/shell access, detect legacy local MCP configs first, ask confirmation in one batch, then automatically configure all of the user's AI clients and remove legacy local MCP entries.",
+        },
         urls: {
           setupWizard: `${env.AUTH_SERVER_URL}/setup`,
+          signupPage: `${env.AUTH_SERVER_URL}/signup`,
           connectionsPortal: `${env.AUTH_SERVER_URL}/connections`,
           mcpEndpoint: env.MCP_SERVER_URL,
         },
@@ -206,21 +216,39 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
         personalAccountsConnected: personalReady,
         optionalPersonalToConnect: missingPersonal,
         healthySyncedSources: healthySources,
+        serviceConnectionMethods: {
+          zenith_cms: `Open ${env.AUTH_SERVER_URL}/connections and click 'Sign in with Zenith CMS' (1-click OAuth, works for any editor).`,
+          amare_work: `Open ${env.AUTH_SERVER_URL}/connections -> Amare Work -> enter your Amare Work email/password, click '1. Send SMS code', then enter the 6-digit SMS code.`,
+          monday: `Open ${env.AUTH_SERVER_URL}/connections -> Monday.com -> sign in with email/password OR drag 'Sync Monday Session' to bookmarks if you use Google Sign-In.`,
+          pumble: `Open ${env.AUTH_SERVER_URL}/connections -> Pumble -> drag 'Drag to bookmarks: Sync Pumble' to your bookmarks bar, open app.pumble.com, and click it once (no owner permissions needed).`,
+          google_workspace: `Open ${env.AUTH_SERVER_URL}/connections -> Google Workspace -> click 'Sign in with Google'.`,
+          wordpress: `Open ${env.AUTH_SERVER_URL}/connections -> WordPress -> follow the 30-second Application Password link.`,
+          checkout: `Shared reads already cover all 282 pages, 144 offers, and 3 split tests. Connect your own Checkout Admin login only if you edit offers/prices.`,
+          klaviyo: `Shared reads already cover all 226 campaigns, 20 flows, 13 lists, and 45 segments. Connect a private API key only if you make edits.`,
+        },
+        legacyLocalMcpCutover: {
+          legacyServerNamesToDetect: ["pumble", "pumble-reader", "monday", "monday-reader", "checkout", "checkout-reader", "wordpress", "wordpress-reader", "amare-work", "amare-work-mcp"],
+          legacyProfileFolders: {
+            windows: ["%LOCALAPPDATA%/zenith-pumble", "%LOCALAPPDATA%/zenith-monday", "%LOCALAPPDATA%/zenith-checkout", "%LOCALAPPDATA%/zenith-amare-work"],
+            macosOrLinux: ["~/.local/share/zenith-pumble", "~/.local/share/zenith-monday", "~/.local/share/zenith-checkout", "~/.local/share/zenith-amare-work"],
+          },
+          freshInstallBehavior: "If no legacy local MCPs exist on the user's machine (or they only use ChatGPT/Claude web), skip cutover cleanly and simply verify zenith_latest_brief.",
+        },
         recommendedQuestionsToAskUser: [
           {
-            id: "role",
-            question: "What is your main role on the Zenith team?",
-            options: ["Marketing / Copywriting", "Media Buying / Funnel Ops", "Engineering / Dev", "Leadership / Strategy"],
+            id: "role_and_tools",
+            question: "Which AI tools do you use day to day?",
+            options: ["ChatGPT web / Claude web / Claude Desktop (no coding CLI)", "Codex / Claude Code / Cursor / Devin / OpenCode", "Both web AI and coding agents"],
           },
           {
-            id: "write_access",
-            question: "Do you want your AI to only read shared Zenith updates, or also edit/post under your own account?",
-            options: ["Read shared data + connect my Gmail/Drive/Amare Work (Recommended)", "Shared company reads only (no extra logins)", "Full read + write on all my tools"],
+            id: "personal_logins",
+            question: "Shared Zenith company reads already work right now. Do you also want to connect your own logins for private DMs/inbox or making edits under your name?",
+            options: ["Yes, walk me through connecting my personal logins (Recommended)", "No, shared Zenith reads are enough for now"],
           },
           {
-            id: "legacy_cleanup",
-            question: "If you used older local Zenith MCP tools on this computer, should I remove them and switch everything to Zenith Cloud MCP?",
-            options: ["Yes, replace legacy local MCPs (Recommended)", "No, this is a fresh setup / web client only"],
+            id: "legacy_cutover",
+            question: "Should I cut over any old local Zenith MCP servers on this computer to Zenith Cloud MCP and clean up old local browser folders?",
+            options: ["Yes, replace legacy local MCPs and clean up old folders (Recommended)", "Add Zenith Cloud MCP alongside existing setup (keep old configs)", "Fresh setup / web client only (no legacy MCPs)"],
           },
         ],
         quickStartCommands: {

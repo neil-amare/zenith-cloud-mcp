@@ -13,9 +13,10 @@ Live production endpoints:
 
 1. Open `https://zenith-auth.zeian.cc/setup` (or go straight to `/signup`).
 2. Sign up with your `@amaregroup.ph` email and a strong password (10+ characters).
-3. Right away you have read access to all shared Zenith company data (WordPress, Zenith CMS, Checkout split tests, Klaviyo, public Monday boards, public Pumble channels).
-4. Optional: on `/connections`, connect any personal accounts you want your AI to write with or read privately (Amare Work 1-click SMS, your WordPress Application Password, your Zenith CMS token, or your personal Monday/Pumble login).
-5. Once connected to Claude, ChatGPT, Codex, Cursor, or Devin, just say **"Help me set up my Zenith workspace"** (or run the built-in `setup_my_zenith_workspace` prompt). Your AI calls `zenith_onboarding_guide`, asks you 3 quick multiple-choice questions in one batch, and finishes setup for your role automatically.
+3. No Bitwarden, no password manager CLI, and no owner/admin permissions on Monday or Pumble are needed.
+4. Right away you have read access to all shared Zenith company data (WordPress, Zenith CMS, Checkout split tests, Klaviyo, public Monday boards, public Pumble channels).
+5. Optional: on `/connections`, connect any personal accounts you want your AI to write with or read privately (Zenith CMS 1-click OAuth, Amare Work 1-click SMS, Monday hosted login or Google-SSO bookmark sync, Pumble 1-click bookmark sync, Google Workspace OAuth, or WordPress Application Password).
+6. Once connected to Claude, ChatGPT, Codex, Cursor, or Devin, just say **"Help me set up my Zenith workspace"** (or run the built-in `setup_my_zenith_workspace` prompt). Your AI inspects what you have, detects any old legacy local MCPs if you are on a coding agent, asks you 3 quick multiple-choice questions in one batch, automates your cutover or fresh install, and verifies everything live in Philippine time.
 
 ---
 

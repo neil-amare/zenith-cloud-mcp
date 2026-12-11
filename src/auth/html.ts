@@ -420,11 +420,13 @@ export function renderSetupWizardPage(opts: {
   const connectedShared = opts.vault.filter((v) => v.connected && v.scope === "workspace").length;
   const agentPrompt = [
     `Set up ${opts.brand} Cloud MCP for me using ${opts.mcpUrl} (Portal: ${opts.issuer}).`,
+    `Important: Do NOT assume I have Bitwarden, 1Password CLI, or owner permissions on Monday or Pumble. Never ask me to paste passwords in chat — guide me step by step using the hosted buttons at ${opts.issuer}/connections.`,
+    `First, if you have local access, scan my AI configs (Codex, Claude Code, Claude Desktop, Cursor, Devin, OpenCode) to check if I have any old legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) or if this is a fresh setup. Do not edit files yet.`,
     `Before changing any files, ask me in ONE short interactive batch of multiple-choice questions:`,
     `1) Which AI tools I use (Claude Desktop/web, ChatGPT web, Codex, Claude Code, Cursor, Devin, OpenCode).`,
     `2) Whether I only need shared Zenith reads (already active) or also want to connect my personal logins (hosted login / 1-click session sync, no owner permissions needed).`,
     `3) Whether to remove my old legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) and clean up old local profile folders.`,
-    `Then connect everything in under 2 minutes, never print any tokens, and finish by running zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
+    `Then automate every local config edit for me (back up files first, never print my token), walk me step by step through only the hosted portal buttons I picked, and finish by running zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
   ].join("\n");
 
   return pageShell(
