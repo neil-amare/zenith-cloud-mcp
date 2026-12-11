@@ -45,8 +45,11 @@ npx wrangler secret put SESSION_SECRET -c wrangler.auth.jsonc
 # Optional invite gate for signup
 npx wrangler secret put TEAM_INVITE_CODE -c wrangler.auth.jsonc
 
-# MCP gateway only (for Gmail/Drive via Composio)
-npx wrangler secret put COMPOSIO_API_KEY -c wrangler.mcp.jsonc
+# Optional direct Google OAuth (Gmail + Drive directly via Google Cloud, zero third-party middleware)
+npx wrangler secret put GOOGLE_CLIENT_ID -c wrangler.auth.jsonc
+npx wrangler secret put GOOGLE_CLIENT_SECRET -c wrangler.auth.jsonc
+npx wrangler secret put GOOGLE_CLIENT_ID -c wrangler.mcp.jsonc
+npx wrangler secret put GOOGLE_CLIENT_SECRET -c wrangler.mcp.jsonc
 ```
 
 5. Verify locally and deploy both Workers:

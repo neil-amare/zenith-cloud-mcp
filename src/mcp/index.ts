@@ -7,6 +7,7 @@ import { CheckoutConnector } from "../connectors/checkout.js";
 import { CloudflareConnector } from "../connectors/cloudflare.js";
 import { ComposioConnector } from "../connectors/composio.js";
 import { GitHubAmareConnector } from "../connectors/githubAmare.js";
+import { GoogleDirectConnector } from "../connectors/googleDirect.js";
 import { KlaviyoConnector } from "../connectors/klaviyo.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
 import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.js";
@@ -62,6 +63,8 @@ export interface McpEnv {
   BROWSER?: Fetcher;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
   COMPOSIO_API_KEY?: string;
 }
 
@@ -232,6 +235,47 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
   const deps = createEngineDeps(env, ctxActor.userId);
   const cf = new CloudflareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
   const ghAmare = new GitHubAmareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
+  const googleDirect = new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, ctxActor.userId, env.AUTH_SERVER_URL);
+
+  reg("google_direct_gmail_search", "gmail", "Search your connected Google Workspace Gmail directly via official Google OAuth (no third-party middleware).", {
+    query: z.string(),
+    maxResults: z.number().int().min(1).max(50).optional(),
+  }, async ({ query, maxResults }) => {
+    const qs = new URLSearchParams({ q: query, maxResults: String(maxResults ?? 15) });
+    const list = (await googleDirect.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as { messages?: Array<{ id: string }> };
+    const ids = (list.messages || []).slice(0, maxResults ?? 15);
+    const details = await Promise.all(
+      ids.map(async (m) => {
+        const msg = (await googleDirect.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)) as {
+          id: string;
+          threadId: string;
+          snippet?: string;
+          internalDate?: string;
+          payload?: { headers?: Array<{ name: string; value: string }> };
+        };
+        const hdr = (n: string) => msg.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value || "";
+        return { id: msg.id, threadId: msg.threadId, from: hdr("from"), subject: hdr("subject"), ts: msg.internalDate ? Number(msg.internalDate) : undefined, snippet: msg.snippet || "" };
+      }),
+    );
+    return { count: details.length, messages: details };
+  }, true);
+
+  reg("google_direct_drive_search", "drive", "Search your connected Google Drive directly via official Google OAuth (no third-party middleware).", {
+    query: z.string(),
+    limit: z.number().int().min(1).max(50).optional(),
+  }, async ({ query, limit }) => {
+    const safe = query.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const qs = new URLSearchParams({
+      q: `(name contains '${safe}' or fullText contains '${safe}') and trashed = false`,
+      pageSize: String(limit ?? 20),
+      includeItemsFromAllDrives: "true",
+      supportsAllDrives: "true",
+      corpora: "allDrives",
+      fields: "files(id,name,mimeType,modifiedTime,webViewLink)",
+    });
+    const res = (await googleDirect.api(`https://www.googleapis.com/drive/v3/files?${qs}`)) as { files?: unknown[] };
+    return { count: res.files?.length ?? 0, files: res.files || [] };
+  }, true);
 
   reg("gateway_status", "gateway", "Compact health and connection status across every cloud service, vault entry, and always-on sync watermark. Always report times in Philippine time (Asia/Manila, GMT+8) using *PH fields.", {}, async () => {
     const [vault, syncStates, pSt, mSt, cSt, wSt, awSt, cmsSt] = await Promise.allSettled([

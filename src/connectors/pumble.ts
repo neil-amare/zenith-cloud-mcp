@@ -257,7 +257,7 @@ export class PumbleConnector {
       const portal = this.authPortalUrl ? `${this.authPortalUrl}/connections` : "/connections";
       throw new Error(
         isWrite
-          ? `Connect your personal Pumble token at ${portal} to post or edit Pumble messages under your own account.`
+          ? `Connect your personal Pumble API Key or token at ${portal} to post or edit Pumble messages under your own account.`
           : `Pumble live token is not configured. Save it at ${portal}.`,
       );
     }

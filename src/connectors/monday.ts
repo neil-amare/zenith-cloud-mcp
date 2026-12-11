@@ -254,9 +254,36 @@ export class MondayConnector {
 
   async graphql(query: string, variables?: Record<string, unknown>, operationName?: string) {
     const isMutation = /^\s*mutation\b/i.test(query);
+    const mode: "read" | "write" = isMutation ? "write" : "read";
+    // Support official Monday Personal API v2 Token directly against https://api.monday.com/v2 (no cookie extraction needed)
+    const cred = typeof (this.db as { prepare?: unknown })?.prepare === "function"
+      ? await resolveCredentialForActor<MondayCreds>(this.db, this.vaultKey, "monday", this.userId, mode).catch(() => null)
+      : null;
+    if (cred?.data.apiToken) {
+      const res = await fetch("https://api.monday.com/v2", {
+        method: "POST",
+        headers: {
+          Authorization: cred.data.apiToken,
+          "Content-Type": "application/json",
+          "API-Version": "2025-04",
+        },
+        body: JSON.stringify({ query, ...(variables ? { variables } : {}), ...(operationName ? { operationName } : {}) }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      const raw = await res.text();
+      if (!res.ok) throw new Error(`Monday API v2 HTTP ${res.status}: ${raw.slice(0, 300)}`);
+      const data = raw ? (JSON.parse(raw) as { errors?: Array<{ message?: string }>; error_message?: string }) : null;
+      if (Array.isArray(data?.errors) && data.errors.length > 0) {
+        throw new Error(`Monday GraphQL error: ${data.errors.map((e) => e.message || JSON.stringify(e)).join("; ").slice(0, 300)}`);
+      }
+      if (typeof data?.error_message === "string" && data.error_message) {
+        throw new Error(`Monday GraphQL error: ${data.error_message.slice(0, 300)}`);
+      }
+      return { status: res.status, data };
+    }
     const res = await this.webRequest("/v2", {
       method: "POST",
-      mode: isMutation ? "write" : "read",
+      mode,
       extraHeaders: {
         "x-app-name": "vulcan-client",
         "x-api-internal-client": "true",
@@ -413,12 +440,17 @@ export class MondayConnector {
 
   async syncLive(boardIds?: string[]) {
     const cred = await getCredential<MondayCreds>(this.db, this.vaultKey, "monday", this.userId, { allowWorkspaceFallback: true });
-    if (!cred?.data.cookieHeader) {
-      return { mode: "snapshot_only", complete: false, message: "No live Monday cookie in vault yet; serving D1 snapshot store." };
+    if (!cred?.data.cookieHeader && !cred?.data.apiToken) {
+      return { mode: "snapshot_only", complete: false, message: "No live Monday token or cookie in vault yet; serving D1 snapshot store." };
     }
-    const init = await this.webRequest("/leftpane/initial_entities");
-    const leftBoards = ((init.data as { boards?: Array<Record<string, unknown>> } | null)?.boards || [])
-      .filter((b) => b.id && !b.deleted);
+    let leftBoards: Array<Record<string, unknown>> = [];
+    if (cred.data.apiToken) {
+      const bRes = await this.graphql("query { boards(limit: 50, state: active) { id name state board_kind workspace_id } }");
+      leftBoards = ((bRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards || []).filter((b) => b.id);
+    } else {
+      const init = await this.webRequest("/leftpane/initial_entities");
+      leftBoards = ((init.data as { boards?: Array<Record<string, unknown>> } | null)?.boards || []).filter((b) => b.id && !b.deleted);
+    }
     const boards: MondayIngestPayload["boards"] = [];
     const items: MondayIngestPayload["items"] = [];
     const boardErrors: Array<{ boardId: string; error: string }> = [];

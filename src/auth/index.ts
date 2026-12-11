@@ -4,7 +4,7 @@ import {
   type AuthRequest,
 } from "@cloudflare/workers-oauth-provider";
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { hmacSign, hmacVerify, timingSafeEqual } from "../shared/crypto.js";
+import { hmacSign, hmacVerify, pkceChallenge, randomToken, timingSafeEqual } from "../shared/crypto.js";
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders } from "../shared/human.js";
 import { ALL_SCOPES } from "../shared/scopes.js";
@@ -47,7 +47,8 @@ export interface AuthEnv {
   SESSION_SECRET: string;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
-  COMPOSIO_API_KEY?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
 }
 
 const SESSION_COOKIE = "zenith_mcp_session";
@@ -165,7 +166,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         mcpUrl: this.env.MCP_SERVER_URL,
         user,
         vault,
-        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
+        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
       });
     }
 
@@ -374,7 +375,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         vault,
         tokens,
         teamUsers,
-        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
+        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
         newToken: minted.token,
       });
     }
@@ -414,7 +415,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         vault,
         tokens,
         teamUsers,
-        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
+        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
         flash: url.searchParams.get("flash") || undefined,
         error: url.searchParams.get("error") || undefined,
       });
@@ -438,44 +439,89 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Updated team member access")}`, 302);
     }
 
-    // Per-user Composio OAuth connect link (Gmail / Google Drive scoped to user.email)
-    if (url.pathname === "/connect/composio/start" && request.method === "POST") {
+    // Official Direct Google OAuth 2.0 (Gmail + Google Drive + Docs + Sheets, zero third-party middleware)
+    if (url.pathname === "/connect/google/start" && request.method === "POST") {
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
-      if (!this.env.COMPOSIO_API_KEY) {
-        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("COMPOSIO_API_KEY not configured")}`, 302);
+      if (!this.env.GOOGLE_CLIENT_ID || !this.env.GOOGLE_CLIENT_SECRET) {
+        return Response.redirect(
+          `${this.env.ISSUER}/connections?error=${encodeURIComponent("Direct Google OAuth is not configured yet. Ask your admin to set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.")}`,
+          302,
+        );
       }
-      const form = await request.formData();
-      const toolkit = String(form.get("toolkit") || "gmail").toLowerCase();
-      if (!["gmail", "googledrive", "googlesheets", "googlecalendar"].includes(toolkit)) {
-        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Unsupported toolkit")}`, 302);
+      const state = randomToken(24);
+      const verifier = randomToken(48);
+      const challenge = await pkceChallenge(verifier);
+      await this.env.OAUTH_KV.put(
+        `oauth:google:${state}`,
+        JSON.stringify({ userId: user.id, email: user.email, verifier }),
+        { expirationTtl: 600 },
+      );
+      const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      authUrl.searchParams.set("client_id", this.env.GOOGLE_CLIENT_ID);
+      authUrl.searchParams.set("redirect_uri", `${this.env.ISSUER}/connect/google/callback`);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set(
+        "scope",
+        "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/spreadsheets.readonly",
+      );
+      authUrl.searchParams.set("access_type", "offline");
+      authUrl.searchParams.set("prompt", "consent");
+      authUrl.searchParams.set("login_hint", user.email);
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      return Response.redirect(authUrl.toString(), 302);
+    }
+
+    if (url.pathname === "/connect/google/callback" && request.method === "GET") {
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      const err = url.searchParams.get("error");
+      if (err) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`Google sign-in canceled: ${err}`)}`, 302);
       }
-      try {
-        const acRes = await fetch(`https://backend.composio.dev/api/v3/auth_configs?toolkit_slug=${encodeURIComponent(toolkit)}&limit=10`, {
-          headers: { "x-api-key": this.env.COMPOSIO_API_KEY, Accept: "application/json" },
-        });
-        const acJson = (await acRes.json()) as { items?: Array<{ id?: string }> };
-        const authConfigId = acJson?.items?.[0]?.id;
-        if (!authConfigId) {
-          return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`No Composio auth config found for ${toolkit}`)}`, 302);
-        }
-        const linkRes = await fetch("https://backend.composio.dev/api/v3/connected_accounts/link", {
-          method: "POST",
-          headers: { "x-api-key": this.env.COMPOSIO_API_KEY, "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({
-            auth_config_id: authConfigId,
-            user_id: user.email,
-            callback_url: `${this.env.ISSUER}/connections?flash=${encodeURIComponent(`Connected ${toolkit} for ${user.email}`)}`,
-          }),
-        });
-        const linkJson = (await linkRes.json()) as { redirect_url?: string };
-        if (!linkRes.ok || !linkJson?.redirect_url) {
-          return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`Composio link error (${linkRes.status})`)}`, 302);
-        }
-        return Response.redirect(linkJson.redirect_url, 302);
-      } catch (e) {
-        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(String(e))}`, 302);
+      const pendingRaw = state ? await this.env.OAUTH_KV.get(`oauth:google:${state}`) : null;
+      if (!pendingRaw || !code || !this.env.GOOGLE_CLIENT_ID || !this.env.GOOGLE_CLIENT_SECRET) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Google OAuth session expired. Try connecting again.")}`, 302);
       }
+      await this.env.OAUTH_KV.delete(`oauth:google:${state}`);
+      const pending = JSON.parse(pendingRaw) as { userId: string; email: string; verifier: string };
+      const tokRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: this.env.GOOGLE_CLIENT_ID,
+          client_secret: this.env.GOOGLE_CLIENT_SECRET,
+          redirect_uri: `${this.env.ISSUER}/connect/google/callback`,
+          grant_type: "authorization_code",
+          code_verifier: pending.verifier,
+        }).toString(),
+      });
+      if (!tokRes.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`Google token exchange failed (${tokRes.status})`)}`, 302);
+      }
+      const tok = (await tokRes.json()) as { access_token: string; refresh_token?: string; expires_in?: number; scope?: string };
+      const expMs = Date.now() + (tok.expires_in ?? 3600) * 1000;
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "google_workspace",
+        "oauth2",
+        {
+          access_token: tok.access_token,
+          refresh_token: tok.refresh_token,
+          expires_at_ms: expMs,
+          email: pending.email,
+          scope: tok.scope,
+        },
+        { email: pending.email, connectedAt: new Date().toISOString() },
+        new Date(expMs).toISOString(),
+        pending.userId,
+      );
+      await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0);
+      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent(`Connected Google Workspace (Gmail & Drive) for ${pending.email}`)}`, 302);
     }
 
     if (url.pathname === "/connections/save" && request.method === "POST") {
@@ -502,13 +548,20 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           password: String(form.get("password") || ""),
         }, { email: String(form.get("email") || "").trim() }, null, targetUserId);
       } else if (service === "monday") {
-        await putCredential(this.env.DB, this.env.VAULT_KEY, "monday", "session_cookie", {
-          cookieHeader: String(form.get("cookieHeader") || "").trim(),
-        }, {}, null, targetUserId);
+        const apiToken = String(form.get("apiToken") || "").trim();
+        const cookieHeader = String(form.get("cookieHeader") || "").trim();
+        if (apiToken) {
+          await putCredential(this.env.DB, this.env.VAULT_KEY, "monday", "api_token", { apiToken }, { mode: "api_v2" }, null, targetUserId);
+        } else if (cookieHeader) {
+          await putCredential(this.env.DB, this.env.VAULT_KEY, "monday", "session_cookie", { cookieHeader }, { mode: "cookie" }, null, targetUserId);
+        }
       } else if (service === "pumble") {
-        await putCredential(this.env.DB, this.env.VAULT_KEY, "pumble", "direct_token", {
+        const apiKey = String(form.get("apiKey") || "").trim();
+        const authToken = String(form.get("authToken") || "").trim();
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "pumble", apiKey ? "api_key" : "direct_token", {
           workspaceId: String(form.get("workspaceId") || "").trim(),
-          authToken: String(form.get("authToken") || "").trim(),
+          ...(apiKey ? { apiKey } : {}),
+          ...(authToken ? { authToken } : {}),
           selfUserId: String(form.get("selfUserId") || "").trim() || undefined,
         }, { workspaceId: String(form.get("workspaceId") || "").trim() }, null, targetUserId);
       } else if (service === "klaviyo_amare") {

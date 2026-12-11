@@ -10,6 +10,7 @@ export type ServiceId =
   | "monday"
   | "pumble"
   | "checkout"
+  | "google_workspace"
   | "cloudflare_amare"
   | "cloudflare_personal"
   | "klaviyo_amare"
@@ -159,6 +160,7 @@ export async function listVaultSummaries(db: D1Database, userId: string = WORKSP
     "monday",
     "pumble",
     "checkout",
+    "google_workspace",
     "cloudflare_amare",
     "cloudflare_personal",
     "klaviyo_amare",
