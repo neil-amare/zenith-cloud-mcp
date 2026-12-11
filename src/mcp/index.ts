@@ -1,0 +1,555 @@
+import { OAuthResourceServer, type AuthorizationServerBinding } from "@cloudflare/workers-oauth-provider";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { z } from "zod";
+import { AmareWorkConnector } from "../connectors/amareWork.js";
+import { CheckoutConnector } from "../connectors/checkout.js";
+import { CloudflareConnector } from "../connectors/cloudflare.js";
+import { ComposioConnector } from "../connectors/composio.js";
+import { GitHubAmareConnector } from "../connectors/githubAmare.js";
+import { KlaviyoConnector } from "../connectors/klaviyo.js";
+import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
+import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.js";
+import { WordPressConnector } from "../connectors/wordpress.js";
+import { ZenithCmsConnector } from "../connectors/zenithCms.js";
+import { timingSafeEqual } from "../shared/crypto.js";
+import { listAllSyncStates, rebuildFtsFromStore, updateSyncState } from "../shared/intelligence.js";
+import { attachPhTimestamps, formatPhDateStamp, formatPhTime } from "../shared/timePh.js";
+import { resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
+import {
+  ALL_SYNC_SOURCES,
+  rebuildCloudDigest,
+  runSyncSources,
+  selectScheduledTiers,
+  type SyncEngineDeps,
+  type SyncSourceName,
+} from "../shared/syncEngine.js";
+import { listVaultSummaries, logAudit } from "../shared/vault.js";
+import { registerAmareOpsTools } from "./tools/amareOps.js";
+import { registerAmareWorkTools } from "./tools/amareWork.js";
+import { registerCheckoutTools } from "./tools/checkout.js";
+import { registerComposioTools } from "./tools/composio.js";
+import { registerIntelligenceTools } from "./tools/intelligence.js";
+import { registerMondayTools, registerPumbleTools } from "./tools/pumbleAndMonday.js";
+import { createRegistrar } from "./tools/registrar.js";
+import { registerWordPressAndCmsTools } from "./tools/wpCmsBrowser.js";
+
+export interface AuthProps {
+  userId: string;
+  email?: string;
+  role?: "admin" | "member";
+  scopes: string[];
+}
+
+export interface McpEnv {
+  BRAND_NAME?: string;
+  AUTH_SERVER_URL: string;
+  MCP_SERVER_URL: string;
+  ALERT_EMAIL?: string;
+  WORDPRESS_BASE_URL: string;
+  ZENITH_CMS_URL: string;
+  AMARE_WORK_BASE_URL: string;
+  AMARE_CHECKOUT_URL: string;
+  AMARE_CHECKOUT_BRAND: string;
+  MONDAY_BASE_URL: string;
+  PUMBLE_API_BASE_URL: string;
+  PUMBLE_WORKSPACE_ID?: string;
+  ALLOW_SHARED_KLAVIYO_WRITE?: string;
+  AUTH_SERVER: AuthorizationServerBinding<AuthProps>;
+  DB: D1Database;
+  CACHE_KV?: KVNamespace;
+  ARTIFACTS: R2Bucket;
+  BROWSER?: Fetcher;
+  VAULT_KEY: string;
+  INGEST_TOKEN: string;
+  COMPOSIO_API_KEY?: string;
+}
+
+function createEngineDeps(env: McpEnv, userId: string = WORKSPACE_USER_ID): SyncEngineDeps {
+  const allowSharedKlaviyoWrite = String(env.ALLOW_SHARED_KLAVIYO_WRITE || "").toLowerCase() === "true";
+  return {
+    db: env.DB,
+    artifacts: env.ARTIFACTS,
+    kv: env.CACHE_KV,
+    pumble: new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
+    monday: new MondayConnector(env.DB, env.VAULT_KEY, env.MONDAY_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
+    amare: new AmareWorkConnector(env.DB, env.VAULT_KEY, env.AMARE_WORK_BASE_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
+    wp: new WordPressConnector(env.DB, env.VAULT_KEY, env.WORDPRESS_BASE_URL, userId, env.AUTH_SERVER_URL),
+    checkout: new CheckoutConnector(env.DB, env.VAULT_KEY, env.BROWSER, env.AMARE_CHECKOUT_URL, env.AMARE_CHECKOUT_BRAND, userId, env.AUTH_SERVER_URL),
+    cms: new ZenithCmsConnector(env.DB, env.VAULT_KEY, env.ZENITH_CMS_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
+    klaviyo: new KlaviyoConnector(env.DB, env.VAULT_KEY, userId, allowSharedKlaviyoWrite, env.AUTH_SERVER_URL),
+    composio: new ComposioConnector(env.COMPOSIO_API_KEY),
+  };
+}
+
+async function sendOwnerAlert(env: McpEnv, deps: SyncEngineDeps, subject: string, body: string): Promise<{ sent: boolean; channel: string; error?: string }> {
+  const alertEmail = (env.ALERT_EMAIL || "").trim().toLowerCase();
+  if (!alertEmail) {
+    return { sent: false, channel: "none", error: "ALERT_EMAIL is not configured" };
+  }
+  const accts = await deps.composio.listConnectedAccounts("gmail", alertEmail).catch(() => null);
+  const acct = accts?.accounts?.find(
+    (a) => a.status === "ACTIVE" && a.toolkit === "gmail" && String(a.userId || "").toLowerCase() === alertEmail,
+  );
+  if (acct) {
+    try {
+      await deps.composio.executeTool({
+        toolSlug: "GMAIL_SEND_EMAIL",
+        connectedAccountId: String(acct.id),
+        userId: String(acct.userId),
+        arguments: {
+          recipient_email: alertEmail,
+          subject,
+          body,
+          is_html: false,
+        },
+      });
+      return { sent: true, channel: "composio_gmail" };
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : String(e);
+      await logAudit(deps.db, "scheduler", "alert", "owner_alert_failed", false, 0, { channel: "composio_gmail", subject, error: errMsg });
+      await updateSyncState(deps.db, "alerts", {
+        status: "error",
+        lastError: `Alert delivery failed (${subject}): ${errMsg}`,
+        summary: { subject, channel: "composio_gmail", error: errMsg },
+      }).catch(() => {});
+      return { sent: false, channel: "composio_gmail", error: errMsg };
+    }
+  }
+  const errMsg = `No active Composio Gmail account for ${alertEmail}`;
+  await logAudit(deps.db, "scheduler", "alert", "owner_alert_failed", false, 0, { channel: "composio_gmail", subject, error: errMsg });
+  await updateSyncState(deps.db, "alerts", {
+    status: "error",
+    lastError: `Alert delivery failed (${subject}): ${errMsg}`,
+    summary: { subject, error: errMsg },
+  }).catch(() => {});
+  return { sent: false, channel: "none", error: errMsg };
+}
+
+interface ActorContext {
+  userId: string;
+  actor: string;
+  email?: string;
+  role: "admin" | "member";
+}
+
+function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Promise<unknown>) => void) {
+  const server = new McpServer(
+    { name: "zenith-cloud-mcp", version: "1.0.0" },
+    {
+      instructions:
+        "Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
+    },
+  );
+  const reg = createRegistrar(server, env.DB, ctxActor.actor, waitUntil);
+
+  const deps = createEngineDeps(env, ctxActor.userId);
+  const cf = new CloudflareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
+  const ghAmare = new GitHubAmareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
+
+  reg("gateway_status", "gateway", "Compact health and connection status across every cloud service, vault entry, and always-on sync watermark. Always report times in Philippine time (Asia/Manila, GMT+8) using *PH fields.", {}, async () => {
+    const [vault, syncStates, pSt, mSt, cSt, wSt, awSt, cmsSt] = await Promise.allSettled([
+      listVaultSummaries(env.DB, ctxActor.userId),
+      listAllSyncStates(env.DB),
+      deps.pumble.status(),
+      deps.monday.status(),
+      deps.checkout.status(),
+      deps.wp.status(),
+      deps.amare.status(),
+      deps.cms.status(),
+    ]);
+    return {
+      ok: true,
+      actor: ctxActor.actor,
+      userId: ctxActor.userId,
+      email: ctxActor.email ?? null,
+      role: ctxActor.role,
+      fullAccess: true,
+      multiUser: true,
+      alwaysOnSync: true,
+      vault: vault.status === "fulfilled"
+        ? vault.value.map((v) => ({ service: v.service, connected: v.connected, scope: v.scope, kind: v.kind, expiresAt: v.expiresAt }))
+        : { error: String(vault.reason) },
+      syncStates: syncStates.status === "fulfilled" ? syncStates.value : { error: String(syncStates.reason) },
+      services: {
+        pumble: pSt.status === "fulfilled" ? pSt.value : { error: String(pSt.reason) },
+        monday: mSt.status === "fulfilled" ? mSt.value : { error: String(mSt.reason) },
+        checkout: cSt.status === "fulfilled" ? cSt.value : { error: String(cSt.reason) },
+        wordpress: wSt.status === "fulfilled"
+          ? { ok: wSt.value.ok, baseUrl: wSt.value.baseUrl, authVerified: wSt.value.authVerified, user: wSt.value.user, routeCount: wSt.value.routeCount }
+          : { error: String(wSt.reason) },
+        amare_work: awSt.status === "fulfilled"
+          ? {
+              oauthConnected: awSt.value.oauthConnected,
+              oauthExpiresAt: awSt.value.oauthExpiresAt,
+              nativeTools: awSt.value.nativeTools,
+              webAlive: awSt.value.webAlive,
+              user: (awSt.value.me as { user?: { name?: string; email?: string; role?: string } } | null)?.user || null,
+            }
+          : { error: String(awSt.reason) },
+        zenith_cms: cmsSt.status === "fulfilled" ? cmsSt.value : { error: String(cmsSt.reason) },
+      },
+    };
+  }, true);
+
+  reg("gateway_audit_log", "gateway", "Read recent MCP tool execution audit events.", {
+    limit: z.number().int().min(1).max(200).optional(),
+  }, async ({ limit }) => {
+    const rows = await env.DB.prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log ORDER BY id DESC LIMIT ?1").bind(limit ?? 30).all();
+    return { events: rows.results };
+  }, true);
+
+  reg("gateway_artifacts_list", "gateway", "List stored R2 digests, state snapshots, and artifacts.", {
+    prefix: z.string().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }, async ({ prefix, limit }) => {
+    const listed = await env.ARTIFACTS.list({ prefix: prefix || "digests/", limit: limit ?? 30 });
+    return { objects: listed.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })) };
+  }, true);
+
+  reg("gateway_artifact_get", "gateway", "Read an R2 artifact (digest markdown, JSON, or state.json) by key.", {
+    key: z.string(),
+    maxChars: z.number().int().optional(),
+  }, async ({ key, maxChars }) => {
+    const obj = await env.ARTIFACTS.get(key);
+    if (!obj) return { found: false, key };
+    const text = await obj.text();
+    const cap = Math.min(Math.max(maxChars ?? 30_000, 500), 120_000);
+    return { found: true, key, size: obj.size, truncated: text.length > cap, content: text.slice(0, cap) };
+  }, true);
+
+  reg("zenith_sync_run", "sync", "Force-refresh selected (or all 9) cloud sources on demand using the same always-on sync engine, then rebuild digests/latest.md and state.json in R2.", {
+    sources: z.array(z.enum(["pumble", "monday", "wordpress", "checkout", "amare", "cms", "gmail", "drive", "klaviyo"])).optional(),
+    keyword: z.string().optional(),
+    refreshLive: z.boolean().optional(),
+    maxGmailPages: z.number().int().min(1).max(10).optional(),
+  }, async ({ sources, keyword, refreshLive, maxGmailPages }) => {
+    const picked: SyncSourceName[] = sources?.length ? sources : [...ALL_SYNC_SOURCES];
+    const kw = keyword || "zenith";
+    const results = await runSyncSources(deps, picked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true });
+    const digest = await rebuildCloudDigest(deps, 24);
+    const ranAt = new Date().toISOString();
+    const allComplete = picked.every((s) => results[s]?.status === "complete");
+    const isFull = picked.length === ALL_SYNC_SOURCES.length && allComplete;
+    const scopeTag = isFull ? "" : `-${picked.slice(0, 3).join("-")}${allComplete ? "" : "-partial"}`;
+    const jsonKey = `digests/${ranAt.replace(/[:.]/g, "-")}${scopeTag}.json`;
+    await env.ARTIFACTS.put(jsonKey, JSON.stringify({ ranAt, keyword: kw, sources: picked, results }, null, 2));
+    return {
+      ranAt,
+      keyword: kw,
+      scoped: !isFull,
+      artifactKey: jsonKey,
+      markdownKey: digest.markdownKey,
+      dailyKey: digest.dailyKey,
+      stateKey: "digests/state.json",
+      eventsCount: digest.eventsCount,
+      openAsksCount: digest.openAsksCount,
+      results,
+    };
+  });
+
+  registerWordPressAndCmsTools(reg, deps.wp, deps.cms, env.BROWSER);
+  registerAmareWorkTools(reg, deps.amare);
+  registerPumbleTools(reg, deps.pumble, env.PUMBLE_WORKSPACE_ID || "");
+  registerMondayTools(reg, deps.monday);
+  registerCheckoutTools(reg, deps.checkout);
+  registerComposioTools(reg, deps.composio, ctxActor.email);
+  registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
+  registerIntelligenceTools(reg, deps, ctxActor.userId);
+
+  return server;
+}
+
+function readBearer(req: Request): string | null {
+  const auth = req.headers.get("authorization") || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const tok = auth.slice(7).trim();
+  return tok || null;
+}
+
+function matchSecret(candidate: string | null, secret: string | undefined): boolean {
+  const dummy = "0000000000000000000000000000000000000000";
+  const matched = timingSafeEqual(candidate || "", secret || dummy);
+  return Boolean(candidate && secret && matched);
+}
+
+function isIngestAuthorized(req: Request, env: McpEnv): boolean {
+  return matchSecret(readBearer(req), env.INGEST_TOKEN);
+}
+
+async function resolveDirectActor(req: Request, env: McpEnv): Promise<ActorContext | null> {
+  const tok = readBearer(req);
+  if (!tok) return null;
+  if (matchSecret(tok, env.INGEST_TOKEN)) {
+    return { userId: WORKSPACE_USER_ID, actor: "workspace-admin-token", email: env.ALERT_EMAIL, role: "admin" };
+  }
+  if (tok.startsWith("zmcp_")) {
+    const user = await resolveUserByApiToken(env.DB, tok);
+    if (user) {
+      return { userId: user.id, actor: user.email, email: user.email, role: user.role };
+    }
+  }
+  return null;
+}
+
+async function handleMcpRequest(
+  request: Request,
+  env: McpEnv,
+  ctxActor: ActorContext,
+  waitUntil?: (p: Promise<unknown>) => void,
+): Promise<Response> {
+  if (request.method === "GET" || request.method === "DELETE") {
+    return new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Stateless Streamable HTTP: use POST /mcp" } }), {
+      status: 405,
+      headers: { "Content-Type": "application/json", Allow: "POST" },
+    });
+  }
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+  const server = createMcpServer(env, ctxActor, waitUntil);
+  await server.connect(transport);
+  try {
+    return await transport.handleRequest(request);
+  } finally {
+    await server.close().catch(() => {});
+  }
+}
+
+function createResourceServer(env: McpEnv) {
+  return new OAuthResourceServer<McpEnv, AuthProps>({
+    resourceMetadata: {
+      resource: env.MCP_SERVER_URL,
+      authorization_servers: [env.AUTH_SERVER_URL],
+    },
+    requiredScopes: ["mcp:read"],
+    validateToken: (e) => (resource: string, token: string) => e.AUTH_SERVER.validateToken(resource, token),
+    handler: {
+      fetch(request, e, ctx) {
+        const userId = ctx.props?.userId || ctx.auth.userId || WORKSPACE_USER_ID;
+        const email = ctx.props?.email;
+        const role = ctx.props?.role || "member";
+        return handleMcpRequest(
+          request,
+          e,
+          { userId, actor: email || userId, email, role },
+          (p) => ctx.waitUntil(p),
+        );
+      },
+    },
+  });
+}
+
+export default {
+  async fetch(request: Request, env: McpEnv, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "zenith-cloud-mcp-gateway", version: "1.0.0", multiUser: true, alwaysOnSync: true, mcpUrl: env.MCP_SERVER_URL, authUrl: env.AUTH_SERVER_URL });
+    }
+
+    if (url.pathname === "/.well-known/oauth-protected-resource") {
+      return Response.json({
+        resource: env.MCP_SERVER_URL,
+        authorization_servers: [env.AUTH_SERVER_URL],
+        scopes_supported: ["mcp:full", "mcp:read", "mcp:write"],
+        bearer_methods_supported: ["header"],
+      });
+    }
+
+    // Lightweight authenticated HTTP endpoint for CLI scripts (e.g. scripts/angle/batch.mjs) to read the latest cloud brief & open asks
+    if (url.pathname === "/api/brief/latest" && request.method === "GET") {
+      const briefActor = await resolveDirectActor(request, env);
+      if (!briefActor) return new Response("Unauthorized", { status: 401 });
+      const format = url.searchParams.get("format") || "markdown";
+      const [latestObj, openAsks, states] = await Promise.all([
+        env.ARTIFACTS.get("digests/latest.md"),
+        env.DB
+          .prepare("SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' ORDER BY updated_at DESC LIMIT 30")
+          .all(),
+        listAllSyncStates(env.DB),
+      ]);
+      const markdown = latestObj ? await latestObj.text() : "";
+      if (format === "json") {
+        return Response.json(
+          attachPhTimestamps({
+            updatedAt: latestObj?.uploaded?.toISOString() ?? null,
+            markdown,
+            openAsks: openAsks.results,
+            sourceHealth: states,
+          }),
+        );
+      }
+      return new Response(markdown || "No cloud digest generated yet.", {
+        headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+
+    if (url.pathname.startsWith("/api/ingest/") && request.method === "POST") {
+      if (!isIngestAuthorized(request, env)) return new Response("Unauthorized", { status: 401 });
+      const target = url.pathname.slice("/api/ingest/".length);
+      if (target === "pumble") {
+        const pumble = new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER);
+        const body = (await request.json()) as PumbleIngestPayload;
+        const res = await pumble.ingestSnapshot(body);
+        ctx.waitUntil(logAudit(env.DB, "ingest-bridge", "pumble", "ingest", true, 0, res));
+        return Response.json({ ok: true, ...res });
+      }
+      if (target === "monday") {
+        const monday = new MondayConnector(env.DB, env.VAULT_KEY, env.MONDAY_BASE_URL, env.BROWSER);
+        const body = (await request.json()) as MondayIngestPayload;
+        const res = await monday.ingestSnapshot(body);
+        ctx.waitUntil(logAudit(env.DB, "ingest-bridge", "monday", "ingest", true, 0, res));
+        return Response.json({ ok: true, ...res });
+      }
+      if (target === "checkout") {
+        const checkout = new CheckoutConnector(env.DB, env.VAULT_KEY, env.BROWSER, env.AMARE_CHECKOUT_URL, env.AMARE_CHECKOUT_BRAND);
+        const body = (await request.json()) as { kind: string; payload: unknown };
+        const res = await checkout.ingestSnapshot(body.kind, body.payload);
+        ctx.waitUntil(logAudit(env.DB, "ingest-bridge", "checkout", "ingest", true, 0, { kind: body.kind }));
+        return Response.json(res);
+      }
+      return new Response("Unknown ingest target", { status: 404 });
+    }
+
+    if (url.pathname === "/mcp") {
+      const directActor = await resolveDirectActor(request, env);
+      if (directActor) {
+        return handleMcpRequest(request, env, directActor, (p) => ctx.waitUntil(p));
+      }
+    }
+
+    const resourceServer = createResourceServer(env);
+    return resourceServer.fetch(request, env, ctx);
+  },
+
+  async scheduled(controller: ScheduledController, env: McpEnv, _ctx: ExecutionContext): Promise<void> {
+    const deps = createEngineDeps(env);
+    const now = new Date(controller.scheduledTime || Date.now());
+    const { runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
+
+    if (toRun.length > 0) {
+      const results = await runSyncSources(deps, toRun, { keyword: "zenith", refreshLive: true, maxGmailPages: 4, useLease: true });
+      const totalInserted = Object.values(results).reduce((acc, r) => acc + Number((r as { feedInserted?: number }).feedInserted || 0), 0);
+
+      // Rebuild digests/latest.md + daily digest whenever new changes arrived or on the hourly tick
+      if (totalInserted > 0 || runHourly || runCheckout) {
+        await rebuildCloudDigest(deps, 24).catch(async (e) => {
+          await logAudit(env.DB, "scheduler", "digest", "rebuild_failed", false, 0, { error: String(e) });
+        });
+      }
+
+      // Check Amare Work 30-day SMS deadline alert (0..3 days remaining; mark KV sent ONLY after send succeeds, SE-23)
+      const awRes = results.amare as { daysUntilFullSignIn?: number | null; fullSignInBy?: string | null } | undefined;
+      if (
+        awRes?.daysUntilFullSignIn !== null &&
+        awRes?.daysUntilFullSignIn !== undefined &&
+        awRes.daysUntilFullSignIn >= 0 &&
+        awRes.daysUntilFullSignIn <= 3 &&
+        env.CACHE_KV
+      ) {
+        const deadlineKey = (awRes.fullSignInBy || now.toISOString()).slice(0, 10);
+        const alertKey = `alert:aw:fullsignin:${deadlineKey}:${Math.max(0, Math.floor(awRes.daysUntilFullSignIn))}`;
+        if (!(await env.CACHE_KV.get(alertKey))) {
+          const sent = await sendOwnerAlert(
+            env,
+            deps,
+            `[${env.BRAND_NAME || "Zenith"} Cloud MCP] Amare Work 30-day SMS renewal due in ${awRes.daysUntilFullSignIn}d`,
+            `Amare Work's 30-day full sign-in cap (${awRes.fullSignInBy}) is coming up. Open ${env.AUTH_SERVER_URL}/connections, click "1. Send SMS Code", and enter the 6-digit code to renew both web and OAuth for another 30 days.`,
+          );
+          if (sent.sent) {
+            await env.CACHE_KV.put(alertKey, "sent", { expirationTtl: 7 * 86400 });
+          }
+        }
+      }
+    }
+
+    if (runDaily) {
+      // Nightly full reconcile: refresh structured sources + rebuild FTS5 index and record lastFullReconcileAt
+      const reconcileAt = now.toISOString();
+      const recSources: SyncSourceName[] = ["monday", "wordpress", "cms", "klaviyo"];
+      await runSyncSources(deps, recSources, { keyword: "zenith", refreshLive: true, useLease: true }).catch(() => {});
+      await rebuildFtsFromStore(env.DB).catch(() => {});
+      const postRecStates = await listAllSyncStates(env.DB).catch(() => []);
+      for (const s of postRecStates) {
+        if (!recSources.includes(s.source as SyncSourceName)) continue;
+        const drift =
+          s.expectedCount !== null && s.fetchedCount !== null ? Math.abs(s.expectedCount - s.fetchedCount) : 0;
+        await updateSyncState(env.DB, s.source, {
+          status: (s.status as "complete" | "partial" | "blocked" | "error") || "complete",
+          newestAt: s.newestAt,
+          expectedCount: s.expectedCount,
+          fetchedCount: s.fetchedCount,
+          pagesFetched: s.pagesFetched,
+          reconcileAt,
+          reconcileDrift: drift,
+          summary: s.summary,
+          lastError: s.lastError,
+        }).catch(() => {});
+      }
+
+      // Prune audit_log > 30d and change_feed > 60d
+      const auditCutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
+      const feedCutoff = new Date(Date.now() - 60 * 86400_000).toISOString();
+      await Promise.allSettled([
+        env.DB.prepare("DELETE FROM audit_log WHERE ts < ?1").bind(auditCutoff).run(),
+        env.DB.prepare("DELETE FROM change_feed WHERE ts < ?1").bind(feedCutoff).run(),
+      ]);
+
+      // Prune old timestamped JSON artifacts in R2 older than 14 days with cursor pagination (SE-29)
+      const jsonCutoffMs = Date.now() - 14 * 86400_000;
+      let listCursor: string | undefined;
+      for (let page = 0; page < 15; page++) {
+        const listed = await env.ARTIFACTS.list({ prefix: "digests/", limit: 200, ...(listCursor ? { cursor: listCursor } : {}) }).catch(() => null);
+        if (!listed) break;
+        const oldKeys = listed.objects
+          .filter((o) => o.key.endsWith(".json") && o.key !== "digests/state.json" && o.uploaded.getTime() < jsonCutoffMs)
+          .map((o) => o.key);
+        if (oldKeys.length > 0) {
+          await env.ARTIFACTS.delete(oldKeys).catch(async (e) => {
+            await logAudit(env.DB, "scheduler", "r2_prune", "delete_failed", false, 0, { error: String(e), count: oldKeys.length });
+          });
+        }
+        if (!listed.truncated || !listed.cursor) break;
+        listCursor = listed.cursor;
+      }
+
+      // Send 1 daily digest alert if any source has >= 2 failures, count mismatch, stale sync, or vault entry expiring within 5d
+      const states = await listAllSyncStates(env.DB).catch(() => []);
+      const vaultRows = await listVaultSummaries(env.DB, WORKSPACE_USER_ID).catch(() => []);
+      const issues: string[] = [];
+      for (const s of states) {
+        const expectedInterval = s.source === "checkout" ? 240 : s.source === "pumble" || s.source === "amare" ? 15 : 60;
+        if (s.consecutiveFailures >= 2) {
+          issues.push(`- ${s.source}: ${s.consecutiveFailures} consecutive failures (${s.lastError || s.status})`);
+        } else if (s.expectedCount !== null && s.fetchedCount !== null && s.fetchedCount !== s.expectedCount) {
+          issues.push(`- ${s.source}: count mismatch (fetched ${s.fetchedCount} vs expected ${s.expectedCount})`);
+        } else if (s.ageMinutes !== null && s.ageMinutes > expectedInterval * 2) {
+          issues.push(`- ${s.source}: stale (${s.ageMinutes}m old, limit ${expectedInterval * 2}m)`);
+        }
+      }
+      for (const v of vaultRows) {
+        if (!v.expiresAt) continue;
+        const daysLeft = (Date.parse(v.expiresAt) - Date.now()) / 86400_000;
+        if (Number.isFinite(daysLeft) && daysLeft <= 5) {
+          issues.push(`- vault/${v.service}: expires in ${Math.max(0, Math.round(daysLeft * 10) / 10)}d (${v.expiresAt})`);
+        }
+      }
+      if (issues.length > 0 && env.CACHE_KV) {
+        const errAlertKey = `alert:sources:broken:${formatPhDateStamp(now)}`;
+        if (!(await env.CACHE_KV.get(errAlertKey))) {
+          const sent = await sendOwnerAlert(
+            env,
+            deps,
+            `[${env.BRAND_NAME || "Zenith"} Cloud MCP] ${issues.length} sync health issue(s) need attention`,
+            `Always-on sync health check flagged:\n\n${issues.join("\n")}\n\nInspect ${env.AUTH_SERVER_URL}/connections or run zenith_sync_verify.`,
+          );
+          if (sent.sent) {
+            await env.CACHE_KV.put(errAlertKey, "sent", { expirationTtl: 86400 });
+          }
+        }
+      }
+    }
+  },
+};

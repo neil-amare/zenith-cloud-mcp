@@ -1,0 +1,29 @@
+{
+  "name": "zenith-cloud-mcp",
+  "version": "1.0.0",
+  "description": "Official multi-user Zenith Cloud MCP gateway (shared workspace sync + per-user private vault & OAuth 2.1 for all AI agents)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:auth": "wrangler dev -c wrangler.auth.jsonc --port 8787",
+    "dev:mcp": "wrangler dev -c wrangler.mcp.jsonc --port 8788",
+    "deploy:auth": "wrangler deploy -c wrangler.auth.jsonc",
+    "deploy:mcp": "wrangler deploy -c wrangler.mcp.jsonc",
+    "deploy": "npm run deploy:auth && npm run deploy:mcp",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cloudflare/playwright": "^1.4.0",
+    "@cloudflare/workers-oauth-provider": "^1.4.2",
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "agents": "^0.36.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.152.0"
+  }
+}

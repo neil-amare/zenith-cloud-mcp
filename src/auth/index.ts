@@ -1,0 +1,541 @@
+import {
+  AuthorizationError,
+  OAuthAuthorizationServer,
+  type AuthRequest,
+} from "@cloudflare/workers-oauth-provider";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { hmacSign, hmacVerify, timingSafeEqual } from "../shared/crypto.js";
+import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
+import { humanHeaders } from "../shared/human.js";
+import { ALL_SCOPES } from "../shared/scopes.js";
+import {
+  createUser,
+  getUserByEmail,
+  getUserById,
+  isAllowedEmail,
+  listUserApiTokens,
+  mintUserApiToken,
+  normalizeEmail,
+  revokeUserApiToken,
+  touchUserLogin,
+  verifyPassword,
+  WORKSPACE_USER_ID,
+  type UserRecord,
+} from "../shared/users.js";
+import { getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
+import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareWork.js";
+import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderSignupPage } from "./html.js";
+
+export interface AuthEnv {
+  BRAND_NAME?: string;
+  ISSUER: string;
+  MCP_SERVER_URL: string;
+  ALLOWED_EMAIL_DOMAINS?: string;
+  ADMIN_EMAILS?: string;
+  TEAM_INVITE_CODE?: string;
+  AMARE_WORK_BASE_URL?: string;
+  ZENITH_CMS_URL?: string;
+  WORDPRESS_BASE_URL?: string;
+  AMARE_CHECKOUT_URL?: string;
+  PUMBLE_WORKSPACE_ID?: string;
+  OAUTH_KV: KVNamespace;
+  DB: D1Database;
+  ARTIFACTS: R2Bucket;
+  BROWSER?: Fetcher;
+  SESSION_SECRET: string;
+  VAULT_KEY: string;
+  INGEST_TOKEN: string;
+}
+
+const SESSION_COOKIE = "zenith_mcp_session";
+const SESSION_TTL_SEC = 7 * 86400;
+
+function getAuthServer(env: AuthEnv) {
+  return new OAuthAuthorizationServer<AuthEnv>({
+    issuer: env.ISSUER,
+    resources: [env.MCP_SERVER_URL],
+    defaultResource: env.MCP_SERVER_URL,
+    scopesSupported: [...ALL_SCOPES],
+    clientIdMetadataDocumentEnabled: true,
+    clientRegistrationEndpoint: "/oauth/register",
+    authorizeEndpoint: "/authorize",
+    tokenEndpoint: "/oauth/token",
+  });
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const out: Record<string, string> = {};
+  const raw = req.headers.get("cookie") || "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+async function createSessionCookie(env: AuthEnv, userId: string): Promise<string> {
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+  const payload = `${userId}.${exp}`;
+  const sig = await hmacSign(env.SESSION_SECRET, payload);
+  return `${SESSION_COOKIE}=${encodeURIComponent(payload + "." + sig)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`;
+}
+
+async function getSignedInUser(req: Request, env: AuthEnv): Promise<UserRecord | null> {
+  const raw = parseCookies(req)[SESSION_COOKIE];
+  if (!raw) return null;
+  const parts = raw.split(".");
+  if (parts.length !== 3) return null;
+  const [userId, expStr, sig] = parts;
+  const exp = Number(expStr);
+  if (!userId || !Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return null;
+  const valid = await hmacVerify(env.SESSION_SECRET, `${userId}.${expStr}`, sig);
+  if (!valid) return null;
+  const user = await getUserById(env.DB, userId);
+  if (!user || user.status !== "active") return null;
+  return user;
+}
+
+function isAdminEmail(email: string, adminEmailsCsv: string | undefined): boolean {
+  const target = normalizeEmail(email);
+  return String(adminEmailsCsv || "")
+    .split(",")
+    .map((e) => normalizeEmail(e))
+    .filter(Boolean)
+    .includes(target);
+}
+
+function isIngestAuthorized(req: Request, env: AuthEnv): boolean {
+  const auth = req.headers.get("authorization") || "";
+  if (!auth.startsWith("Bearer ")) return false;
+  const tok = auth.slice(7).trim();
+  const dummy = "0000000000000000000000000000000000000000";
+  const matched = timingSafeEqual(tok, env.INGEST_TOKEN || dummy);
+  return Boolean(env.INGEST_TOKEN) && matched;
+}
+
+function sanitizeNextPath(raw: string | null | undefined): string {
+  const v = String(raw || "/connections").trim();
+  if (!v.startsWith("/") || v.startsWith("//") || v.includes("\\")) return "/connections";
+  return v;
+}
+
+async function checkLoginRateLimit(req: Request, kv: KVNamespace): Promise<{ blocked: boolean; retryAfter: number }> {
+  const ip = req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for") || "unknown";
+  const raw = await kv.get(`rl:login:${ip}`);
+  const count = raw ? Number(raw) : 0;
+  if (count >= 8) return { blocked: true, retryAfter: 600 };
+  return { blocked: false, retryAfter: 0 };
+}
+
+async function recordLoginFailure(req: Request, kv: KVNamespace): Promise<void> {
+  const ip = req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for") || "unknown";
+  const key = `rl:login:${ip}`;
+  const raw = await kv.get(key);
+  await kv.put(key, String((raw ? Number(raw) : 0) + 1), { expirationTtl: 600 });
+}
+
+async function clearLoginFailures(req: Request, kv: KVNamespace): Promise<void> {
+  const ip = req.headers.get("cf-connecting-ip") || req.headers.get("x-forwarded-for") || "unknown";
+  await kv.delete(`rl:login:${ip}`);
+}
+
+export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const server = getAuthServer(this.env);
+    const oauth = server.getOAuthApi(this.env);
+    const brand = this.env.BRAND_NAME || "Zenith";
+    const allowedDomains = this.env.ALLOWED_EMAIL_DOMAINS || "amaregroup.ph";
+    const awBase = (this.env.AMARE_WORK_BASE_URL || "https://work.amaregroup.ph").replace(/\/+$/, "");
+
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "zenith-cloud-mcp-auth", multiUser: true, issuer: this.env.ISSUER });
+    }
+
+    if (url.pathname === "/oauth/client-metadata.json") {
+      return Response.json(
+        {
+          client_id: `${this.env.ISSUER}/oauth/client-metadata.json`,
+          client_name: `${brand} Cloud MCP Gateway`,
+          client_uri: this.env.ISSUER,
+          redirect_uris: [
+            `${this.env.ISSUER}/connect/amare-work/callback`,
+            `${this.env.ISSUER}/connect/zenith-cms/callback`,
+          ],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        },
+        { headers: { "Cache-Control": "public, max-age=3600" } },
+      );
+    }
+
+    // Signup
+    if (url.pathname === "/signup" && request.method === "GET") {
+      return renderSignupPage({
+        brand,
+        next: sanitizeNextPath(url.searchParams.get("next")),
+        allowedDomains,
+        requireInvite: Boolean(this.env.TEAM_INVITE_CODE),
+      });
+    }
+    if (url.pathname === "/signup" && request.method === "POST") {
+      const rl = await checkLoginRateLimit(request, this.env.OAUTH_KV);
+      if (rl.blocked) return new Response("Too many attempts. Try again later.", { status: 429 });
+      const form = await request.formData();
+      const name = String(form.get("name") || "").trim();
+      const email = normalizeEmail(String(form.get("email") || ""));
+      const password = String(form.get("password") || "");
+      const inviteCode = String(form.get("inviteCode") || "").trim();
+      const safeNext = sanitizeNextPath(String(form.get("next") || "/connections"));
+
+      if (!isAllowedEmail(email, allowedDomains)) {
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: `Email must belong to ${allowedDomains}.` });
+      }
+      if (password.length < 10) {
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: "Password must be at least 10 characters." });
+      }
+      if (this.env.TEAM_INVITE_CODE && !timingSafeEqual(inviteCode, this.env.TEAM_INVITE_CODE)) {
+        await recordLoginFailure(request, this.env.OAUTH_KV);
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: true, error: "Invalid team invite code." });
+      }
+      const existing = await getUserByEmail(this.env.DB, email);
+      if (existing) {
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: "An account with this email already exists. Sign in instead." });
+      }
+      const role = isAdminEmail(email, this.env.ADMIN_EMAILS) ? "admin" : "member";
+      const user = await createUser(this.env.DB, { email, name, password, role });
+      this.ctx.waitUntil(logAudit(this.env.DB, user.email, "auth", "user_signup", true, 0, { role }));
+      const cookie = await createSessionCookie(this.env, user.id);
+      return new Response(null, { status: 302, headers: { Location: safeNext, "Set-Cookie": cookie } });
+    }
+
+    // Login
+    if (url.pathname === "/login" && request.method === "GET") {
+      return renderLoginPage({ brand, next: sanitizeNextPath(url.searchParams.get("next")), allowedDomains });
+    }
+    if (url.pathname === "/login" && request.method === "POST") {
+      const rl = await checkLoginRateLimit(request, this.env.OAUTH_KV);
+      if (rl.blocked) return new Response("Too many failed attempts. Try again later.", { status: 429, headers: { "Retry-After": String(rl.retryAfter) } });
+      const form = await request.formData();
+      const email = normalizeEmail(String(form.get("email") || ""));
+      const password = String(form.get("password") || "");
+      const safeNext = sanitizeNextPath(String(form.get("next") || "/connections"));
+      const user = await getUserByEmail(this.env.DB, email);
+      const ok = user && user.status === "active" && (await verifyPassword(password, user.passwordSalt, user.passwordHash));
+      if (!ok || !user) {
+        await recordLoginFailure(request, this.env.OAUTH_KV);
+        this.ctx.waitUntil(logAudit(this.env.DB, email || "anonymous", "auth", "user_login", false, 0));
+        return renderLoginPage({ brand, next: safeNext, allowedDomains, error: "Invalid email or password." });
+      }
+      await clearLoginFailures(request, this.env.OAUTH_KV);
+      await touchUserLogin(this.env.DB, user.id);
+      this.ctx.waitUntil(logAudit(this.env.DB, user.email, "auth", "user_login", true, 0));
+      const cookie = await createSessionCookie(this.env, user.id);
+      return new Response(null, { status: 302, headers: { Location: safeNext, "Set-Cookie": cookie } });
+    }
+
+    if (url.pathname === "/logout" && request.method === "POST") {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: "/login",
+          "Set-Cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+        },
+      });
+    }
+
+    // OAuth 2.1 /authorize (ChatGPT web, Claude web, Claude Desktop, Composio)
+    if (url.pathname === "/authorize" && request.method === "GET") {
+      let authRequest: AuthRequest;
+      try {
+        authRequest = await oauth.parseAuthRequest(request);
+      } catch (error) {
+        if (!(error instanceof AuthorizationError)) throw error;
+        if (error.redirectTo) return Response.redirect(error.redirectTo, 302);
+        return new Response(error.description, { status: 400 });
+      }
+      const user = await getSignedInUser(request, this.env);
+      if (!user) {
+        const nextUrl = encodeURIComponent(url.pathname + url.search);
+        return Response.redirect(`${this.env.ISSUER}/login?next=${nextUrl}`, 302);
+      }
+      const [desc, tx] = await Promise.all([oauth.describeConsent(authRequest), oauth.beginConsent(authRequest)]);
+      const redirectHost = (() => {
+        try { return new URL(authRequest.redirectUri).host; } catch { return authRequest.redirectUri; }
+      })();
+      return renderConsentPage({
+        brand,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        userEmail: user.email,
+        handle: tx.handle,
+        clientName: desc.clientName || authRequest.clientId,
+        redirectHost,
+        requestedScopes: authRequest.scope,
+        allScopes: ALL_SCOPES,
+        headers: tx.headers,
+      });
+    }
+
+    if (url.pathname === "/authorize/decision" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return new Response("Unauthorized", { status: 401 });
+      const form = await request.formData();
+      const handle = String(form.get("handle") || "");
+      const decision = String(form.get("decision") || "deny");
+      if (decision !== "approve") {
+        const denied = await oauth.denyConsent(request, handle);
+        return new Response(null, { status: 302, headers: { Location: denied.redirectTo } });
+      }
+      const selectedScopes = form.getAll("scope").map(String).filter((s) => (ALL_SCOPES as readonly string[]).includes(s));
+      const grantedScopes = selectedScopes.length ? selectedScopes : ["mcp:full"];
+      const approved = await oauth.approveConsent(request, handle);
+      const { redirectTo } = await oauth.completeAuthorization({
+        request: approved.request,
+        userId: user.id,
+        metadata: { approvedAt: new Date().toISOString(), clientId: approved.request.clientId, email: user.email },
+        scope: grantedScopes,
+        props: { userId: user.id, email: user.email, role: user.role, scopes: grantedScopes },
+      });
+      await logAudit(this.env.DB, user.email, "auth", "oauth_consent_approve", true, 0, { clientId: approved.request.clientId });
+      return new Response(null, { status: 302, headers: { Location: redirectTo } });
+    }
+
+    // Admin machine-to-machine workspace credential seed (INGEST_TOKEN)
+    if (url.pathname === "/api/vault/put" && request.method === "POST") {
+      if (!isIngestAuthorized(request, this.env)) return new Response("Unauthorized", { status: 401 });
+      const body = (await request.json()) as {
+        userId?: string;
+        service: ServiceId;
+        kind: string;
+        data: unknown;
+        meta?: Record<string, unknown>;
+        expiresAt?: string | null;
+        merge?: boolean;
+      };
+      const targetUserId = body.userId || WORKSPACE_USER_ID;
+      let finalData = body.data;
+      let finalMeta = body.meta || {};
+      let finalExpires = body.expiresAt ?? null;
+      if (body.merge && body.data && typeof body.data === "object") {
+        const existing = await getCredential<Record<string, unknown>>(this.env.DB, this.env.VAULT_KEY, body.service, targetUserId);
+        if (existing) {
+          finalData = { ...existing.data, ...(body.data as Record<string, unknown>) };
+          finalMeta = { ...existing.meta, ...finalMeta };
+          if (body.expiresAt === undefined) finalExpires = existing.expiresAt;
+        }
+      }
+      await putCredential(this.env.DB, this.env.VAULT_KEY, body.service, body.kind, finalData, finalMeta, finalExpires, targetUserId);
+      await logAudit(this.env.DB, "ingest-cli", body.service, "vault_put", true, 0, { kind: body.kind, targetUserId });
+      return Response.json({ ok: true, service: body.service, userId: targetUserId });
+    }
+
+    // Personal API token mint / revoke
+    if (url.pathname === "/tokens/create" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const label = String(form.get("label") || "agent-cli").trim();
+      const minted = await mintUserApiToken(this.env.DB, user.id, label);
+      await logAudit(this.env.DB, user.email, "auth", "token_create", true, 0, { label, prefix: minted.prefix });
+      const [vault, tokens] = await Promise.all([
+        listVaultSummaries(this.env.DB, user.id),
+        listUserApiTokens(this.env.DB, user.id),
+      ]);
+      return renderConnectionsPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        wpUrl: this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph",
+        cmsUrl: this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph",
+        awUrl: awBase,
+        checkoutUrl: this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph",
+        pumbleWorkspaceId: this.env.PUMBLE_WORKSPACE_ID || "",
+        user,
+        editingScope: "personal",
+        vault,
+        tokens,
+        newToken: minted.token,
+      });
+    }
+
+    if (url.pathname === "/tokens/revoke" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return new Response("Unauthorized", { status: 401 });
+      const form = await request.formData();
+      const tokenId = String(form.get("tokenId") || "");
+      await revokeUserApiToken(this.env.DB, user.id, tokenId);
+      await logAudit(this.env.DB, user.email, "auth", "token_revoke", true, 0, { tokenId });
+      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Token revoked")}`, 302);
+    }
+
+    // Connections portal
+    if ((url.pathname === "/" || url.pathname === "/connections") && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const [vault, tokens] = await Promise.all([
+        listVaultSummaries(this.env.DB, targetUserId),
+        listUserApiTokens(this.env.DB, user.id),
+      ]);
+      return renderConnectionsPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        wpUrl: this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph",
+        cmsUrl: this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph",
+        awUrl: awBase,
+        checkoutUrl: this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph",
+        pumbleWorkspaceId: this.env.PUMBLE_WORKSPACE_ID || "",
+        user,
+        editingScope: reqScope,
+        vault,
+        tokens,
+        flash: url.searchParams.get("flash") || undefined,
+        error: url.searchParams.get("error") || undefined,
+      });
+    }
+
+    if (url.pathname === "/connections/save" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const service = String(form.get("service") || "") as ServiceId;
+
+      if (service === "wordpress") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "wordpress", "basic_auth", {
+          username: String(form.get("username") || "").trim(),
+          password: String(form.get("password") || "").trim(),
+        }, { username: String(form.get("username") || "").trim() }, null, targetUserId);
+      } else if (service === "zenith_cms") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "zenith_cms", "pat", {
+          tokenType: "pat",
+          accessToken: String(form.get("accessToken") || "").trim(),
+        }, {}, null, targetUserId);
+      } else if (service === "checkout") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "checkout", "password", {
+          email: String(form.get("email") || "").trim(),
+          password: String(form.get("password") || ""),
+        }, { email: String(form.get("email") || "").trim() }, null, targetUserId);
+      } else if (service === "monday") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "monday", "session_cookie", {
+          cookieHeader: String(form.get("cookieHeader") || "").trim(),
+        }, {}, null, targetUserId);
+      } else if (service === "pumble") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "pumble", "direct_token", {
+          workspaceId: String(form.get("workspaceId") || "").trim(),
+          authToken: String(form.get("authToken") || "").trim(),
+          selfUserId: String(form.get("selfUserId") || "").trim() || undefined,
+        }, { workspaceId: String(form.get("workspaceId") || "").trim() }, null, targetUserId);
+      } else if (service === "klaviyo_amare") {
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "klaviyo_amare", "api_key", {
+          apiKey: String(form.get("apiKey") || "").trim(),
+          revision: "2024-10-15",
+        }, {}, null, targetUserId);
+      } else if (service === "github_amare") {
+        const username = String(form.get("username") || "").trim();
+        await putCredential(this.env.DB, this.env.VAULT_KEY, "github_amare", "pat", {
+          token: String(form.get("token") || "").trim(),
+          username,
+        }, { username }, null, targetUserId);
+      }
+      await logAudit(this.env.DB, user.email, service, "portal_save_credential", true, 0, { scope: reqScope });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Saved ${service} (${reqScope})`)}`, 302);
+    }
+
+    // Per-user Amare Work 1-click SMS login + headless OAuth renewal
+    if (url.pathname === "/connect/amare-work/sms-start" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const stored = await getCredential<AmareWorkWebCreds>(this.env.DB, this.env.VAULT_KEY, "amare_work_web", targetUserId);
+      const email = String(form.get("email") || stored?.data.userEmail || user.email).trim();
+      const password = String(form.get("password") || stored?.data.password || "").trim();
+      if (!password) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("Enter your Amare Work password first")}`, 302);
+      }
+      const r1 = await fetch(`${awBase}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: humanHeaders(awBase, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ email, password }),
+      });
+      const m1 = mergeSetCookies("", extractSetCookies(r1.headers));
+      if (!r1.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Amare Work sign-in failed (${r1.status})`)}`, 302);
+      }
+      const r2 = await fetch(`${awBase}/api/auth/two-factor/send-otp`, {
+        method: "POST",
+        headers: humanHeaders(awBase, { Cookie: m1.header, "Content-Type": "application/json" }),
+        body: "{}",
+      });
+      const m2 = mergeSetCookies(m1.header, extractSetCookies(r2.headers));
+      if (!r2.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`SMS send failed (${r2.status})`)}`, 302);
+      }
+      await this.env.OAUTH_KV.put(
+        `pending:aw:sms:${targetUserId}`,
+        JSON.stringify({ cookieHeader: m2.header, email, password, targetUserId }),
+        { expirationTtl: 600 },
+      );
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent("SMS code sent. Enter the 6-digit code below.")}`, 302);
+    }
+
+    if (url.pathname === "/connect/amare-work/sms-verify" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const pendingRaw = await this.env.OAUTH_KV.get(`pending:aw:sms:${targetUserId}`);
+      if (!pendingRaw) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("SMS session expired. Click Send SMS Code again.")}`, 302);
+      }
+      const pending = JSON.parse(pendingRaw) as { cookieHeader: string; email: string; password: string };
+      const code = String(form.get("code") || "").replace(/\D/g, "").slice(0, 6);
+      const r3 = await fetch(`${awBase}/api/auth/two-factor/verify-otp`, {
+        method: "POST",
+        headers: humanHeaders(awBase, { Cookie: pending.cookieHeader, "Content-Type": "application/json" }),
+        body: JSON.stringify({ code }),
+      });
+      const merged = mergeSetCookies(pending.cookieHeader, extractSetCookies(r3.headers));
+      if (!r3.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`SMS code rejected (${r3.status})`)}`, 302);
+      }
+      await this.env.OAUTH_KV.delete(`pending:aw:sms:${targetUserId}`);
+      const meRes = await fetch(`${awBase}/api/me`, { headers: humanHeaders(awBase, { Cookie: merged.header }) });
+      const me = (meRes.ok ? await meRes.json().catch(() => null) : null) as { user?: { name?: string; email?: string }; session?: { fullSignInBy?: string } } | null;
+      const fullSignInBy = me?.session?.fullSignInBy || new Date(Date.now() + 30 * 86400_000).toISOString();
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "amare_work_web",
+        "session_cookie",
+        { cookieHeader: merged.header, userName: me?.user?.name, userEmail: pending.email, password: pending.password, fullSignInBy },
+        { fullSignInBy, signedInViaPortalAt: new Date().toISOString() },
+        fullSignInBy,
+        targetUserId,
+      );
+      const aw = new AmareWorkConnector(this.env.DB, this.env.VAULT_KEY, awBase, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
+      const oauthDiag = await aw.renewOAuthViaWebSessionDetailed().catch((e) => ({ creds: null, step: "exception", detail: String(e) }));
+      const oauthOk = Boolean(oauthDiag.creds);
+      await logAudit(this.env.DB, user.email, "amare_work_web", "portal_sms_renew", true, 0, { scope: reqScope, fullSignInBy, oauthRenewed: oauthOk, oauthStep: oauthDiag.step });
+      const flashMsg = oauthOk
+        ? `Amare Work web + OAuth renewed until ${fullSignInBy.slice(0, 10)}`
+        : `Amare Work web renewed until ${fullSignInBy.slice(0, 10)}, but OAuth renewal failed (${oauthDiag.step})`;
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(flashMsg)}`, 302);
+    }
+
+    return server.fetch(request, this.env, this.ctx);
+  }
+
+  // Called by zenith-cloud-mcp-gateway over private Service Binding
+  async validateToken(resource: string, token: string) {
+    const server = getAuthServer(this.env);
+    return server.validateToken(resource, token, this.env);
+  }
+}

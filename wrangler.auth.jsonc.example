@@ -1,0 +1,38 @@
+{
+  "name": "zenith-cloud-mcp-auth",
+  "account_id": "REPLACE_WITH_CLOUDFLARE_ACCOUNT_ID",
+  "main": "src/auth/index.ts",
+  "compatibility_date": "2026-10-27",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "routes": [
+    { "pattern": "auth.tryzenith.ph", "custom_domain": true }
+  ],
+  "vars": {
+    "BRAND_NAME": "Zenith",
+    "ISSUER": "https://auth.tryzenith.ph",
+    "MCP_SERVER_URL": "https://mcp.tryzenith.ph/mcp",
+    "ALLOWED_EMAIL_DOMAINS": "amaregroup.ph",
+    "ADMIN_EMAILS": "neil.d@amaregroup.ph",
+    "AMARE_WORK_BASE_URL": "https://work.amaregroup.ph",
+    "ZENITH_CMS_URL": "https://promo.tryzenith.ph",
+    "WORDPRESS_BASE_URL": "https://lp.tryzenith.ph",
+    "AMARE_CHECKOUT_URL": "https://app.amaregroup.ph",
+    "PUMBLE_WORKSPACE_ID": ""
+  },
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zenith-cloud-mcp",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "ARTIFACTS", "bucket_name": "zenith-cloud-mcp-artifacts" }
+  ],
+  "browser": {
+    "binding": "BROWSER"
+  }
+}
