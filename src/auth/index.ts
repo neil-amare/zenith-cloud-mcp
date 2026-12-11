@@ -20,14 +20,23 @@ import {
   revokeUserApiToken,
   touchUserLogin,
   updateUserAccess,
+  updateUserPassword,
   verifyPassword,
   WORKSPACE_USER_ID,
   type UserRecord,
 } from "../shared/users.js";
+import { listAllSyncStates } from "../shared/intelligence.js";
+import { GoogleDirectConnector } from "../connectors/googleDirect.js";
+import { KlaviyoConnector } from "../connectors/klaviyo.js";
+import { PumbleConnector } from "../connectors/pumble.js";
+import { WordPressConnector } from "../connectors/wordpress.js";
+import { ZenithCmsConnector } from "../connectors/zenithCms.js";
+import { GitHubAmareConnector } from "../connectors/githubAmare.js";
 import { getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
 import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareWork.js";
 import { MondayConnector } from "../connectors/monday.js";
-import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
+import { renderInstallerScript } from "./installerScript.js";
+import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderResetPasswordPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
 
 export interface AuthEnv {
   BRAND_NAME?: string;
@@ -166,6 +175,41 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     if (url.pathname === "/health") {
       return Response.json({ ok: true, service: "zenith-cloud-mcp-auth", multiUser: true, issuer: this.env.ISSUER });
+    }
+
+    // Hosted 1-line installer script (zero repo clone needed for coding agents)
+    if (url.pathname === "/install.mjs" && request.method === "GET") {
+      return new Response(renderInstallerScript(this.env.MCP_SERVER_URL, this.env.ISSUER), {
+        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=300" },
+      });
+    }
+
+    // One-time password reset page (admin-generated link, 30-min TTL)
+    if (url.pathname === "/reset-password" && request.method === "GET") {
+      const tok = url.searchParams.get("token") || "";
+      const raw = tok ? await this.env.OAUTH_KV.get(`pwreset:${tok}`) : null;
+      if (!raw) {
+        return renderLoginPage({ brand, next: "/connections", allowedDomains, error: "Reset link expired or already used. Ask your admin for a new reset link." });
+      }
+      const info = JSON.parse(raw) as { userId: string; email: string };
+      return renderResetPasswordPage({ brand, token: tok, email: info.email });
+    }
+    if (url.pathname === "/reset-password" && request.method === "POST") {
+      const form = await request.formData();
+      const tok = String(form.get("token") || "").trim();
+      const password = String(form.get("password") || "");
+      const raw = tok ? await this.env.OAUTH_KV.get(`pwreset:${tok}`) : null;
+      if (!raw) {
+        return renderLoginPage({ brand, next: "/connections", allowedDomains, error: "Reset link expired or already used." });
+      }
+      const info = JSON.parse(raw) as { userId: string; email: string };
+      if (password.length < 10) {
+        return renderResetPasswordPage({ brand, token: tok, email: info.email, error: "Password must be at least 10 characters." });
+      }
+      await this.env.OAUTH_KV.delete(`pwreset:${tok}`);
+      await updateUserPassword(this.env.DB, info.userId, password);
+      await logAudit(this.env.DB, info.email, "auth", "password_reset_complete", true, 0);
+      return renderLoginPage({ brand, next: "/connections", allowedDomains, info: `Password updated for ${info.email}. Sign in with your new password.` });
     }
 
     // CORS preflight for browser one-click session sync (Pumble / Google-SSO Monday)
@@ -513,9 +557,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
       const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
       const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
-      const [vault, tokens] = await Promise.all([
+      const [vault, tokens, syncStates] = await Promise.all([
         listVaultSummaries(this.env.DB, targetUserId),
         listUserApiTokens(this.env.DB, user.id),
+        listAllSyncStates(this.env.DB).catch(() => []),
       ]);
       const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
       // Mint a fresh 10-minute one-time import code so the user can 1-click sync Pumble from their browser tab without DevTools or owner perms
@@ -539,11 +584,98 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         vault,
         tokens,
         teamUsers,
+        syncStates,
         googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
         importCode,
         flash: url.searchParams.get("flash") || undefined,
         error: url.searchParams.get("error") || undefined,
       });
+    }
+
+    // Live 1-click Test Connection per service right from /connections
+    if (url.pathname === "/connections/test" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const service = String(form.get("service") || "");
+      try {
+        let summary = "";
+        if (service === "zenith_cms") {
+          const cms = new ZenithCmsConnector(this.env.DB, this.env.VAULT_KEY, `${(this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph").replace(/\/+$/, "")}/_emdash/api/mcp`, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
+          const st = await cms.status();
+          if (!st.connected) throw new Error(st.error || "Not connected");
+          summary = `Zenith CMS live (${st.totalTools} tools)`;
+        } else if (service === "wordpress") {
+          const wp = new WordPressConnector(this.env.DB, this.env.VAULT_KEY, this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph", targetUserId, this.env.ISSUER);
+          const st = await wp.status();
+          if (!st.authVerified) throw new Error("WordPress auth rejected");
+          summary = `WordPress live as ${(st.user as { name?: string } | null)?.name || "authenticated user"}`;
+        } else if (service === "amare_work_web") {
+          const aw = new AmareWorkConnector(this.env.DB, this.env.VAULT_KEY, awBase, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
+          const st = await aw.status(false);
+          if (!st.webAlive) throw new Error("Web session expired — send a fresh SMS code");
+          summary = `Amare Work live as ${(st.me as { user?: { name?: string } } | null)?.user?.name || user.email}`;
+        } else if (service === "monday") {
+          const mon = new MondayConnector(this.env.DB, this.env.VAULT_KEY, this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
+          const r = await mon.graphql("query { me { id name } }");
+          const me = (r.data as { data?: { me?: { name?: string } } } | null)?.data?.me;
+          if (!me?.name) throw new Error("Monday session rejected");
+          summary = `Monday live as ${me.name}`;
+        } else if (service === "pumble") {
+          const pum = new PumbleConnector(this.env.DB, this.env.VAULT_KEY, "https://api-ga.pumble.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
+          const st = await pum.status();
+          if (!st.credentialConnected) throw new Error("No Pumble session saved");
+          const cred = await getCredential<{ workspaceId?: string }>(this.env.DB, this.env.VAULT_KEY, "pumble", targetUserId, { allowWorkspaceFallback: true });
+          if (!cred?.data.workspaceId) throw new Error("Missing workspaceId");
+          const u = await pum.apiRequest(`/workspaces/${cred.data.workspaceId}/workspaceUsers`);
+          const count = Array.isArray(u.data) ? u.data.length : 0;
+          summary = `Pumble live (${count} workspace members reachable)`;
+        } else if (service === "klaviyo_amare") {
+          const kl = new KlaviyoConnector(this.env.DB, this.env.VAULT_KEY, targetUserId, false, this.env.ISSUER);
+          const lists = await kl.listLists();
+          summary = `Klaviyo live (${lists.count} lists)`;
+        } else if (service === "google_workspace") {
+          const gd = new GoogleDirectConnector(this.env.DB, this.env.VAULT_KEY, this.env.GOOGLE_CLIENT_ID, this.env.GOOGLE_CLIENT_SECRET, targetUserId, this.env.ISSUER);
+          const prof = await gd.getProfile();
+          summary = `Google Workspace live as ${prof.emailAddress}`;
+        } else if (service === "github_amare") {
+          const gh = new GitHubAmareConnector(this.env.DB, this.env.VAULT_KEY, targetUserId);
+          const st = await gh.status();
+          if (!st.ok) throw new Error("GitHub PAT rejected");
+          summary = `GitHub live as ${st.login || "authenticated"}`;
+        } else {
+          throw new Error(`No live probe for ${service}`);
+        }
+        await logAudit(this.env.DB, user.email, service, "portal_test_connection", true, 0, { scope: reqScope, summary });
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent("Verified: " + summary)}`, 302);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await logAudit(this.env.DB, user.email, service, "portal_test_connection", false, 0, { scope: reqScope, error: msg });
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Test failed (${service}): ${msg}`)}`, 302);
+      }
+    }
+
+    // Admin 1-time password reset link generator (30-min TTL, no email server needed)
+    if (url.pathname === "/admin/users/reset-link" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user || user.role !== "admin") return new Response("Forbidden", { status: 403 });
+      const form = await request.formData();
+      const targetUserId = String(form.get("targetUserId") || "").trim();
+      const target = targetUserId ? await getUserById(this.env.DB, targetUserId) : null;
+      if (!target) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("User not found")}`, 302);
+      }
+      const resetToken = randomToken(24);
+      await this.env.OAUTH_KV.put(
+        `pwreset:${resetToken}`,
+        JSON.stringify({ userId: target.id, email: target.email }),
+        { expirationTtl: 1800 },
+      );
+      const link = `${this.env.ISSUER}/reset-password?token=${resetToken}`;
+      await logAudit(this.env.DB, user.email, "auth", "admin_mint_reset_link", true, 0, { targetEmail: target.email });
+      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent(`30-min reset link for ${target.email}: ${link}`)}`, 302);
     }
 
     // Hosted Monday direct browser login (email + password -> Cloudflare Browser Run captures + verifies session cookie; zero owner API perms needed)

@@ -16,7 +16,7 @@ import { ZenithCmsConnector } from "../connectors/zenithCms.js";
 import { timingSafeEqual } from "../shared/crypto.js";
 import { listAllSyncStates, rebuildFtsFromStore, updateSyncState } from "../shared/intelligence.js";
 import { attachPhTimestamps, formatPhDateStamp, formatPhTime } from "../shared/timePh.js";
-import { resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
+import { listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
 import {
   ALL_SYNC_SOURCES,
   rebuildCloudDigest,
@@ -83,6 +83,7 @@ function createEngineDeps(env: McpEnv, userId: string = WORKSPACE_USER_ID): Sync
     cms: new ZenithCmsConnector(env.DB, env.VAULT_KEY, env.ZENITH_CMS_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
     klaviyo: new KlaviyoConnector(env.DB, env.VAULT_KEY, userId, allowSharedKlaviyoWrite, env.AUTH_SERVER_URL),
     composio: new ComposioConnector(env.COMPOSIO_API_KEY),
+    googleDirect: new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, userId, env.AUTH_SERVER_URL),
   };
 }
 
@@ -592,7 +593,7 @@ export default {
   async scheduled(controller: ScheduledController, env: McpEnv, _ctx: ExecutionContext): Promise<void> {
     const deps = createEngineDeps(env);
     const now = new Date(controller.scheduledTime || Date.now());
-    const { runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
+    const { runChat, runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
 
     if (toRun.length > 0) {
       const results = await runSyncSources(deps, toRun, { keyword: "zenith", refreshLive: true, maxGmailPages: 4, useLease: true });
@@ -604,29 +605,46 @@ export default {
           await logAudit(env.DB, "scheduler", "digest", "rebuild_failed", false, 0, { error: String(e) });
         });
       }
+    }
 
-      // Check Amare Work 30-day SMS deadline alert (0..3 days remaining; mark KV sent ONLY after send succeeds, SE-23)
-      const awRes = results.amare as { daysUntilFullSignIn?: number | null; fullSignInBy?: string | null } | undefined;
-      if (
-        awRes?.daysUntilFullSignIn !== null &&
-        awRes?.daysUntilFullSignIn !== undefined &&
-        awRes.daysUntilFullSignIn >= 0 &&
-        awRes.daysUntilFullSignIn <= 3 &&
-        env.CACHE_KV
-      ) {
-        const deadlineKey = (awRes.fullSignInBy || now.toISOString()).slice(0, 10);
-        const alertKey = `alert:aw:fullsignin:${deadlineKey}:${Math.max(0, Math.floor(awRes.daysUntilFullSignIn))}`;
-        if (!(await env.CACHE_KV.get(alertKey))) {
-          const sent = await sendOwnerAlert(
-            env,
-            deps,
-            `[${env.BRAND_NAME || "Zenith"} Cloud MCP] Amare Work 30-day SMS renewal due in ${awRes.daysUntilFullSignIn}d`,
-            `Amare Work's 30-day full sign-in cap (${awRes.fullSignInBy}) is coming up. Open ${env.AUTH_SERVER_URL}/connections, click "1. Send SMS Code", and enter the 6-digit code to renew both web and OAuth for another 30 days.`,
-          );
-          if (sent.sent) {
-            await env.CACHE_KV.put(alertKey, "sent", { expirationTtl: 7 * 86400 });
+    // Per-user private background sync (strictly scoped by owner_user_id so no cross-user data leaks)
+    if (runChat) {
+      const amareUsers = await listActiveUsersWithService(env.DB, ["amare_work_web", "amare_work_oauth"]).catch(() => []);
+      for (const u of amareUsers.slice(0, 15)) {
+        const userDeps = createEngineDeps(env, u.id);
+        const uRes = await runSyncSources(userDeps, ["amare"], { refreshLive: true, useLease: true }).catch(() => ({} as Record<string, Record<string, unknown>>));
+        // Check 30-day Amare Work SMS deadline alert for this user (0..3 days remaining)
+        const awRes = uRes.amare as { daysUntilFullSignIn?: number | null; fullSignInBy?: string | null } | undefined;
+        if (
+          awRes?.daysUntilFullSignIn !== null &&
+          awRes?.daysUntilFullSignIn !== undefined &&
+          awRes.daysUntilFullSignIn >= 0 &&
+          awRes.daysUntilFullSignIn <= 3 &&
+          env.CACHE_KV &&
+          u.email.toLowerCase() === (env.ALERT_EMAIL || "").trim().toLowerCase()
+        ) {
+          const deadlineKey = (awRes.fullSignInBy || now.toISOString()).slice(0, 10);
+          const alertKey = `alert:aw:fullsignin:${u.id}:${deadlineKey}:${Math.max(0, Math.floor(awRes.daysUntilFullSignIn))}`;
+          if (!(await env.CACHE_KV.get(alertKey))) {
+            const sent = await sendOwnerAlert(
+              env,
+              deps,
+              `[${env.BRAND_NAME || "Zenith"} Cloud MCP] Amare Work 30-day SMS renewal due in ${awRes.daysUntilFullSignIn}d`,
+              `Amare Work's 30-day full sign-in cap (${awRes.fullSignInBy}) is coming up. Open ${env.AUTH_SERVER_URL}/connections, click "1. Send SMS code", and enter the 6-digit code to renew both web and OAuth for another 30 days.`,
+            );
+            if (sent.sent) {
+              await env.CACHE_KV.put(alertKey, "sent", { expirationTtl: 7 * 86400 });
+            }
           }
         }
+      }
+    }
+
+    if (runHourly) {
+      const googleUsers = await listActiveUsersWithService(env.DB, ["google_workspace"]).catch(() => []);
+      for (const u of googleUsers.slice(0, 15)) {
+        const userDeps = createEngineDeps(env, u.id);
+        await runSyncSources(userDeps, ["gmail", "drive"], { refreshLive: true, useLease: true }).catch(() => {});
       }
     }
 

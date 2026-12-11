@@ -1076,5 +1076,31 @@ describe("accuracy & completeness fixes", () => {
     ]);
     expect(fake.openAsks.get("manual:alice1")?.owner_user_id).toBe("usr_alice");
   });
+
+  it("renders hosted universal installer script covering Claude Desktop, T3 Code, and legacy cleanup flags", async () => {
+    const { renderInstallerScript } = await import("../src/auth/installerScript.js");
+    const script = renderInstallerScript("https://mcp.tryzenith.ph/mcp", "https://auth.tryzenith.ph");
+    expect(script).toContain("https://mcp.tryzenith.ph/mcp");
+    expect(script).toContain("Claude Desktop");
+    expect(script).toContain("T3 Code");
+    expect(script).toContain("--detect-only");
+    expect(script).toContain("--cleanup-legacy-folders");
+    // Ensure generated ES module parses cleanly and executes --detect-only
+    const { execFileSync } = await import("node:child_process");
+    const { writeFileSync, unlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tmp = join(tmpdir(), `zenith-installer-syntax-${Date.now()}.mjs`);
+    writeFileSync(tmp, script, "utf8");
+    try {
+      execFileSync(process.execPath, ["--check", tmp], { stdio: "pipe" });
+      const out = execFileSync(process.execPath, [tmp, "--detect-only"], { encoding: "utf8" });
+      const parsed = JSON.parse(out);
+      expect(parsed.mode).toBe("detect-only");
+      expect(Array.isArray(parsed.clients)).toBe(true);
+    } finally {
+      try { unlinkSync(tmp); } catch {}
+    }
+  });
 });
 

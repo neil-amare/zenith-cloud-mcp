@@ -221,3 +221,29 @@ export async function resolveUserByApiToken(db: D1Database, rawToken: string): P
     lastLoginAt: row.last_login_at,
   };
 }
+export async function updateUserPassword(db: D1Database, userId: string, newPassword: string): Promise<void> {
+  const { hash, salt } = await hashPassword(newPassword);
+  await db
+    .prepare("UPDATE users SET password_hash = ?1, password_salt = ?2 WHERE id = ?3")
+    .bind(hash, salt, userId)
+    .run();
+}
+
+export async function listActiveUsersWithService(
+  db: D1Database,
+  services: readonly string[],
+): Promise<Array<{ id: string; email: string }>> {
+  if (services.length === 0) return [];
+  const placeholders = services.map((_, idx) => `?${idx + 1}`).join(", ");
+  const rows = await db
+    .prepare(
+      `SELECT DISTINCT u.id, u.email
+       FROM users u
+       JOIN user_credentials c ON c.user_id = u.id
+       WHERE u.status = 'active' AND c.service IN (${placeholders})
+       LIMIT 50`,
+    )
+    .bind(...services)
+    .all<{ id: string; email: string }>();
+  return rows.results;
+}

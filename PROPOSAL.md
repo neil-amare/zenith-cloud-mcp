@@ -1,60 +1,98 @@
 # Proposal: Official Zenith Cloud MCP
 
-## 1. Why we need this
+**Prepared for**: Reinart Bacalso and Zenith Leadership  
+**Prepared by**: Neil Daquioag  
+**Live pilot ready for testing**: `https://zenith-auth.zeian.cc/setup` (MCP endpoint: `https://zenith-mcp.zeian.cc/mcp`)  
+**Source repo**: `https://github.com/neil-amare/zenith-cloud-mcp`
 
-Most of the Zenith and Amare marketing, copy, and engineering team now use AI tools daily (ChatGPT, Claude, Codex, Claude Code, Cursor, Devin). Today every person faces the same three problems:
+---
 
-1. **Stale context and silent errors**: Local browser-based sync scripts stall on Chrome profile locks, miss pages beyond the first table page, or quietly fail without telling the user. Agents then draft copy, prices, or campaign schedules using outdated information.
-2. **Slow catch-up and high token burn**: Pulling context across Pumble, Monday, Amare Work, WordPress, Zenith CMS, Checkout, Klaviyo, Gmail, and Google Drive takes 90+ seconds locally and burns ~40,000+ AI tokens every time someone starts a new thread.
-3. **High setup friction**: Non-technical marketers cannot run Node, Playwright, or local stdio MCP servers on their laptops, so only engineers get live workspace context.
+## Executive summary
 
-## 2. What Zenith Cloud MCP solves
+Most of the Zenith marketing, copy, media buying, and engineering team now rely on AI tools daily (ChatGPT, Claude, Codex, Claude Code, Cursor, Devin). Today those AI agents either run without live Zenith context or rely on separate local browser scripts that stall, truncate at page 1, burn 40,000+ tokens per catch-up, and feed agents stale prices, schedules, and messages.
 
-Zenith Cloud MCP is one shared Cloudflare Worker gateway that syncs all 9 Zenith systems in the background every 5 minutes during Manila work hours (9 AM to 2 AM PHT) and serves every AI tool over standard Streamable HTTP MCP with OAuth 2.1.
+**Zenith Cloud MCP** replaces all 5 legacy local readers with one hosted, always-on Cloudflare Workers gateway that syncs all 9 Zenith systems in the background every 5 minutes during Manila work hours (9 AM to 2 AM PHT). It is already built, stress-tested end-to-end, verified **9/9 live against production systems**, and fits inside Amare's existing **$5/month Cloudflare Workers Paid plan** with zero extra cost.
 
-### Measured before vs after (production benchmark)
+**What we are asking to approve**:
+1. Move the verified deployment onto Amare Group's Cloudflare account under `mcp.tryzenith.ph` and `auth.tryzenith.ph` ($0 incremental hosting cost on Amare's existing Workers Paid plan).
+2. Create one Google Cloud Web OAuth Client ID for `@amaregroup.ph` so teammates get a 1-click **Sign in with Google** button for private Gmail and Drive (zero third-party middleware).
+3. Roll out `https://auth.tryzenith.ph/setup` to the Zenith team so both non-technical marketers (ChatGPT / Claude web) and engineers (Codex / Claude Code / Cursor / Devin / T3 Code) connect in under 2 minutes.
 
-| Metric | Legacy local MCP | Zenith Cloud MCP | Improvement |
+---
+
+## Measured performance: legacy local MCPs vs Zenith Cloud MCP
+
+All numbers below were measured directly in production (5-run medians on Cloudflare Workers vs legacy local stdio browser sync).
+
+| Metric | Legacy separate local MCPs | Official Zenith Cloud MCP | Measured improvement |
 | --- | --- | --- | --- |
-| Agent catch-up latency | ~90+ seconds (local Chrome) | ~150 ms median | ~600x faster |
-| AI tokens per catch-up | ~40,000+ tokens | ~2,200 tokens | ~18x cheaper |
-| Background sync AI token cost | Burned tokens on every manual sync | 0 AI tokens (Cloudflare cron) | Free on AI tokens |
-| Checkout pages and offers | 20 pages, 20 offers (page 1 only) | 282 pages, 144 offers, 3 split tests | 14.1x coverage |
-| Zenith CMS landing pages | 30 pages, wrong active count | 96 pages, exact live window counts | 3.2x coverage |
-| Klaviyo coverage | 100 campaigns, 10 lists, 10 segments | 226 campaigns, 20 flows, 13 lists, 45 segments | 2.3x to 4.5x coverage |
-| Live accuracy audit | None | `zenith_sync_verify` checks all 9/9 sources live | Full visibility |
-| Default timezone | Mixed UTC / local | Philippine Time (Asia/Manila, GMT+8) everywhere | Zero mental math |
+| Agent catch-up speed | ~90+ seconds (local Chrome scroll) | **153 ms to 315 ms** median | **~300x to 600x faster** |
+| AI tokens burned per catch-up | ~40,000+ tokens across 5 tools | **2,218 tokens** in one compact brief | **~18x fewer tokens** |
+| Background sync AI token cost | Burned tokens on every manual sync | **0 AI tokens** (Cloudflare cron every 5 min) | **100% free on AI tokens** |
+| Amare Checkout coverage | 20 pages, 20 offers (page 1 only) | **282 / 282 pages, 144 / 144 offers, 3 split tests** | **14.1x / 7.2x coverage** |
+| Zenith CMS landing pages | 30 pages, ended Christmas sale marked active | **96 / 96 pages, exact live window counts** (4 live, 1 draft) | **3.2x + exact status** |
+| Klaviyo coverage | 100 campaigns, 10 lists, 10 segments | **226 email campaigns, 20 flows, 13 lists, 45 segments** | **2.3x to 4.5x coverage** |
+| Monday.com coverage | Blank owner/due columns, corrupted comments | **729 / 729 visible items, all columns, 0 corrupted updates** | **Complete and clean** |
+| WordPress coverage | Naive local timestamps, no delete events | **103 / 103 pages, UTC-normalized + PH time display** | **Complete and accurate** |
+| Cross-source search (FTS5) | None (search 5 separate tools manually) | **187 ms** across all 9 systems in one call | **All-in-one search** |
+| Accuracy audit and error honesty | Silent failures marked complete | Built-in live **`zenith_sync_verify` (9/9 passing)** | **Zero silent drift** |
+| Timezone output | Mixed UTC, PH local, and raw epoch numbers | **Philippine time (Asia/Manila, GMT+8)** everywhere | **Zero mental math** |
 
-## 3. Architecture: Two-layer shared + private model
+---
 
-To keep cost low while protecting every teammate's privacy, data is split into two layers inside Cloudflare D1:
+## Security, privacy, and multi-user isolation (stress-tested live)
 
-- **Shared company layer (`__workspace__`)**: Synced once in the background for the entire team. Covers Zenith CMS, WordPress, Amare Checkout (pages, offers, split tests), Klaviyo, public Monday boards, and public Pumble channels. Every teammate gets instant reads and briefs on Day 1 without pasting any API keys.
-- **Per-user private layer (`user_id` scoped)**: Strictly isolated per `@amaregroup.ph` account. Holds each person's own AES-256-GCM encrypted credentials, personal Gmail, Google Drive, Amare Work DMs/channels, private Pumble DMs, GitHub PAT, and personal open asks. No teammate can ever read another teammate's private DMs, emails, or cookies.
+Zenith Cloud MCP uses a strict **two-layer data model** designed specifically for a company team where every employee has different permissions:
 
-### Shared reads + personal attribution for writes
+1. **Shared company layer (`__workspace__`)**: Synced once in the background for everyone (Zenith CMS, WordPress, Amare Checkout, Klaviyo, public Monday boards, public Pumble channels). Teammates get instant, accurate reads on Day 1 without sharing or pasting company keys.
+2. **Per-user private layer (`user_id` scoped)**: Strictly isolated in D1 per `@amaregroup.ph` account. Holds each person's AES-256-GCM encrypted credentials, private Amare Work DMs, personal Gmail, personal Google Drive, and personal open asks.
+   - **Live isolation proof**: Tested with a second teammate account. Private search across Amare Work, Gmail, and Drive returned **0 leaks** while shared Pumble/Monday search returned **14 hits**.
+3. **Personal attribution for writes**: Reading shared company systems works automatically, while editing a WordPress page, CMS entry, Monday card, or Pumble message requires the teammate's own connected login so every edit is attributed to them personally and governed by their real upstream permissions.
+4. **Access controls**:
+   - Signup restricted strictly to `@amaregroup.ph` emails (verified live: non-company emails are rejected).
+   - Admin panel on `/connections` lets leadership promote/demote admins, issue 1-time 30-minute password reset links, or disable a departing employee (which immediately revokes all their API tokens).
+   - Same-origin CSRF guards on all portal POST routes, bounded JSON-RPC batches (max 50), and scrubbed write-argument audit logs in D1.
 
-- **Reads** check the teammate's personal credential first, then fall back to `__workspace__` for shared company services.
-- **Writes** (editing a WordPress page, updating CMS content, moving a Monday card, posting in Pumble or Amare Work) require the teammate's own connected account so every change is attributed to them personally and governed by their real upstream permissions.
-- **Full CRUD enabled** across tools with redacted write-argument audit logging in D1.
+---
 
-## 4. Universal AI client support
+## Zero-friction onboarding for non-technical marketers and engineers
 
-- **Non-technical marketers (ChatGPT web, Claude web, Claude Desktop)**: Zero CLI, zero tokens to copy. Paste one MCP URL (`https://mcp.tryzenith.ph/mcp`), sign in with your `@amaregroup.ph` account via OAuth 2.1, and start asking questions.
-- **Engineers and power users (Codex, Claude Code, Cursor, Devin, OpenCode)**: Mint a personal `zmcp_...` token in the web portal and run one setup script (or paste one prompt to their agent) that wires Zenith Cloud MCP and removes all legacy local MCP configs automatically.
+No one on the team has to clone a repo, install Node, use Bitwarden, or have owner/admin permissions on Monday or Pumble.
 
-## 5. Infrastructure cost
+- **Non-technical marketers (ChatGPT web, Claude web, Claude Desktop)**:
+  1. Create an `@amaregroup.ph` account on `/signup` (30 seconds).
+  2. Paste one MCP URL (`https://mcp.tryzenith.ph/mcp`) into Connectors and click Approve (standard OAuth 2.1).
+  3. Ask *"Give me today's Zenith brief in Philippine time."*
+- **Engineers and power users (Codex, Claude Code, Cursor, Devin, OpenCode, T3 Code)**:
+  1. Mint a personal `zmcp_...` token on `/connections`.
+  2. Run the hosted 1-line installer (`curl -fsSL https://auth.tryzenith.ph/install.mjs`) or paste the 1-click setup prompt into their agent. It scans for old legacy local MCPs, asks 3 quick multiple-choice questions in one batch, replaces the legacy configs cleanly, and verifies live.
+- **Employee-ready personal connections (zero owner permissions required)**:
+  - **Zenith CMS**: 1-click OAuth sign-in.
+  - **Amare Work**: Hosted 1-click SMS login + automatic 30-day OAuth renewal.
+  - **Monday.com**: Hosted browser login or 1-click Google-SSO bookmark sync.
+  - **Pumble**: 1-click browser bookmark sync (no workspace owner API addon needed).
+  - **Google Workspace (Gmail and Drive)**: Direct official Google OAuth 2.0 (zero Composio or third-party middleware).
+  - Every card on `/connections` includes a live **Test live** button and shows the last sync time in Philippine time.
 
-Runs entirely on a single Cloudflare Workers Paid plan ($5/month base, zero overages expected even for a 15-person team because shared sources sync once):
+---
 
-- Cloudflare Workers Paid base: **$5 / month**
-- Browser Run (Checkout admin paging every 4h): ~1.9 hours / month (10 hours included)
-- Cloudflare D1 storage and writes: ~10 MB / ~5M writes (5 GB / 50M writes included)
-- Cloudflare KV & R2: <2% of monthly included limits
-- Total expected hosting cost: **$5 / month** for the whole team
+## Monthly hosting cost breakdown
 
-## 6. Rollout plan
+Because shared company sources sync once for the entire team instead of once per employee, a 15-person team stays comfortably inside a single Cloudflare Workers Paid plan (**$5/month total, zero overages**):
 
-1. **Phase 1 (Staging validation)**: Deploy from this private repo to staging, connect shared `__workspace__` credentials, verify `zenith_sync_verify` passes 9/9, and test both OAuth (ChatGPT/Claude) and personal API tokens (Codex/Claude Code) with 2 pilot users.
-2. **Phase 2 (Official Amare Cloudflare deploy)**: Move deployment to Amare's Cloudflare account on `mcp.tryzenith.ph` and `auth.tryzenith.ph`, transfer or mirror the repo under `amaregroupph`, and set `ALLOWED_EMAIL_DOMAINS=amaregroup.ph`.
-3. **Phase 3 (Team onboarding & legacy retirement)**: Share `docs/ONBOARDING.md` with marketing and engineering. Marketers connect via 1 URL in 2 minutes; coding-agent users run `scripts/setup-team-client.mjs` to remove legacy local MCPs cleanly.
+| Cloudflare Resource | Monthly team usage | Workers Paid included | Share used |
+| --- | --- | --- | --- |
+| Browser Run (Checkout every 4h) | ~1.9 hours, 1 browser at a time | 10 hours, 10 concurrent | ~19% |
+| D1 database writes | ~5M rows | 50M rows | ~10% |
+| D1 database storage | ~10 MB | 5 GB | <1% |
+| Workers KV writes/deletes | ~25k ops | 1M ops | ~2.5% |
+| Worker CPU and requests | ~0.5M CPU ms, ~20k reqs | 30M CPU ms, 10M reqs | <2% |
+| **Total monthly infrastructure cost** | **$5 / month (base plan)** | Already on Amare CF | **$0 extra** |
+
+---
+
+## Rollout checklist (once approved by Reinart)
+
+1. **Cloudflare cutover (10 minutes)**: Deploy `zenith-auth` and `zenith-mcp` to Amare Group Cloudflare (`318515b6622b77875bd180c32ab8a7d8`) with custom domains `auth.tryzenith.ph` and `mcp.tryzenith.ph`, apply all 7 D1 migrations, and verify `zenith_sync_verify` passes **9/9**.
+2. **Direct Google OAuth (5 minutes)**: Create one Google Cloud Web OAuth Client ID with redirect URI `https://auth.tryzenith.ph/connect/google/callback` and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+3. **Team launch (1 day)**: Share `https://auth.tryzenith.ph/setup` in Pumble with marketing and engineering. Marketers connect ChatGPT/Claude in 2 minutes; coding-agent users cut over from legacy local MCPs in one command.

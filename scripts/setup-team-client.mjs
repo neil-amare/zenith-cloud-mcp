@@ -47,10 +47,13 @@ const CODEX_FILES = [".codex", ".codex_api", ".codex_cliproxy", ".codex_devin", 
 
 const JSON_TARGETS = [
   { label: "Claude Code", file: path.join(home, ".claude.json"), rootKey: "mcpServers", kind: "http" },
+  ...(isWin && process.env.APPDATA ? [{ label: "Claude Desktop", file: path.join(process.env.APPDATA, "Claude", "claude_desktop_config.json"), rootKey: "mcpServers", kind: "http" }] : []),
+  ...(isMac ? [{ label: "Claude Desktop", file: path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"), rootKey: "mcpServers", kind: "http" }] : []),
   { label: "Cursor", file: path.join(home, ".cursor", "mcp.json"), rootKey: "mcpServers", kind: "http" },
   { label: "Devin", file: path.join(home, ".devin", "mcp_config.json"), rootKey: "mcpServers", kind: "http" },
   ...(isWin ? [{ label: "Devin (Windows AppData)", file: path.join(home, "AppData", "Roaming", "Devin", "mcp_config.json"), rootKey: "mcpServers", kind: "http" }] : []),
   { label: "OpenCode", file: path.join(home, ".config", "opencode", "opencode.json"), rootKey: "mcp", kind: "opencode" },
+  { label: "T3 Code", file: path.join(home, ".t3", "userdata", "settings.json"), rootKey: "mcpServers", kind: "http" },
 ];
 
 const LEGACY_PROFILE_DIRS = [

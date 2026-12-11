@@ -1,5 +1,6 @@
 import type { VaultSummary } from "../shared/vault.js";
 import type { UserRecord } from "../shared/users.js";
+import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
 
 function esc(v: unknown): string {
   return String(v ?? "")
@@ -367,6 +368,34 @@ export function renderSignupPage(opts: { brand: string; next: string; allowedDom
   );
 }
 
+export function renderResetPasswordPage(opts: { brand: string; token: string; email: string; error?: string }): Response {
+  return pageShell(
+    `Reset password | ${opts.brand} Cloud MCP`,
+    `${masthead(opts.brand, "login", null)}
+    <main id="main" class="section">
+      <div class="grid-12">
+        <div class="col-6 stack-3">
+          <h1 class="t-title">Set a new password</h1>
+          <p class="t-body">Resetting password for <span class="mono">${esc(opts.email)}</span>. This one-time link expires automatically after use.</p>
+        </div>
+        <div class="col-6">
+          <div class="surface">
+            ${opts.error ? `<div class="notice notice-err">${esc(opts.error)}</div>` : ""}
+            <form method="POST" action="/reset-password">
+              <input type="hidden" name="token" value="${esc(opts.token)}">
+              <div class="field">
+                <label for="password">New password (minimum 10 characters)</label>
+                <input id="password" name="password" type="password" autocomplete="new-password" minlength="10" required autofocus>
+              </div>
+              <button class="btn btn-primary" type="submit">Update password</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </main>`,
+  );
+}
+
 export function renderConsentPage(opts: {
   brand: string;
   mcpUrl: string;
@@ -420,7 +449,7 @@ export function renderSetupWizardPage(opts: {
   const connectedShared = opts.vault.filter((v) => v.connected && v.scope === "workspace").length;
   const agentPrompt = [
     `Set up ${opts.brand} Cloud MCP for me using ${opts.mcpUrl} (Portal: ${opts.issuer}).`,
-    `Important: Do NOT assume I have Bitwarden, 1Password CLI, or owner permissions on Monday or Pumble. Never ask me to paste passwords in chat — guide me step by step using the hosted buttons at ${opts.issuer}/connections.`,
+    `Important: Do NOT assume I have Bitwarden, 1Password CLI, or owner permissions on Monday or Pumble. Never ask me to paste passwords in chat. Guide me step by step using the hosted buttons at ${opts.issuer}/connections.`,
     `First, if you have local access, scan my AI configs (Codex, Claude Code, Claude Desktop, Cursor, Devin, OpenCode) to check if I have any old legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) or if this is a fresh setup. Do not edit files yet.`,
     `Before changing any files, ask me in ONE short interactive batch of multiple-choice questions:`,
     `1) Which AI tools I use (Claude Desktop/web, ChatGPT web, Codex, Claude Code, Cursor, Devin, OpenCode).`,
@@ -619,6 +648,13 @@ export function renderSetupWizardPage(opts: {
               <button class="btn btn-primary btn-sm" type="button" onclick="navigator.clipboard.writeText(document.getElementById('agentPromptBox').value);this.textContent='Copied prompt'">Copy agent prompt</button>
               <a class="btn btn-secondary btn-sm" href="/connections">Mint personal token</a>
             </div>
+            <details class="howto">
+              <summary>Or run the hosted 1-line CLI installer (zero repo clone)</summary>
+              <ol>
+                <li>Read-only scan for installed AI apps and old local MCPs:<br><code>curl -fsSL ${esc(opts.issuer)}/install.mjs | node -- --detect-only</code></li>
+                <li>Install across Codex, Claude Code, Claude Desktop, Cursor, Devin, OpenCode, and T3 Code:<br><code>ZENITH_MCP_TOKEN=zmcp_... curl -fsSL ${esc(opts.issuer)}/install.mjs -o /tmp/zenith-install.mjs &amp;&amp; node /tmp/zenith-install.mjs</code></li>
+              </ol>
+            </details>
           </div>
         </div>
       </section>
@@ -703,6 +739,7 @@ export function renderConnectionsPage(opts: {
   vault: VaultSummary[];
   tokens: Array<{ id: string; label: string; token_prefix: string; created_at: string; last_used_at: string | null; revoked_at: string | null }>;
   teamUsers?: UserRecord[];
+  syncStates?: Array<{ source: string; status: string; lastSyncAt: string | null; newestAt: string | null }>;
   googleOAuthReady?: boolean;
   importCode?: string;
   newToken?: string;
@@ -710,6 +747,16 @@ export function renderConnectionsPage(opts: {
   error?: string;
 }): Response {
   const byId = new Map(opts.vault.map((v) => [v.service, v]));
+  const syncBySrc = new Map((opts.syncStates || []).map((s) => [s.source, s]));
+  const syncMeta = (src: string) => {
+    const s = syncBySrc.get(src);
+    if (!s?.lastSyncAt) return "";
+    const ph = formatPhTime(s.lastSyncAt);
+    const rel = formatRelativeAge(s.lastSyncAt);
+    return `<p class="t-meta">Last synced: ${esc(rel || "-")} (${esc(ph || "-")}) &middot; status: ${esc(s.status)}</p>`;
+  };
+  const testBtn = (svc: VaultSummary["service"]) =>
+    `<form method="POST" action="/connections/test" style="margin:0"><input type="hidden" name="vaultScope" value="${esc(opts.editingScope)}"><input type="hidden" name="service" value="${esc(svc)}"><button class="btn btn-secondary btn-sm" type="submit">Test live</button></form>`;
   const statusEl = (id: VaultSummary["service"]) => {
     const v = byId.get(id);
     if (!v || !v.connected) {
@@ -785,6 +832,10 @@ export function renderConnectionsPage(opts: {
                                   <input type="hidden" name="role" value="${u.role === "admin" ? "member" : "admin"}">
                                   <button class="btn btn-secondary btn-sm" type="submit">${u.role === "admin" ? "Demote" : "Make admin"}</button>
                                 </form>
+                                <form method="POST" action="/admin/users/reset-link" style="margin:0">
+                                  <input type="hidden" name="targetUserId" value="${esc(u.id)}">
+                                  <button class="btn btn-secondary btn-sm" type="submit">Reset link</button>
+                                </form>
                                 <form method="POST" action="/admin/users/update" style="margin:0">
                                   <input type="hidden" name="targetUserId" value="${esc(u.id)}">
                                   <input type="hidden" name="status" value="${u.status === "active" ? "disabled" : "active"}">
@@ -848,10 +899,12 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Zenith CMS</h3>${statusEl("zenith_cms")}</div>
             <p class="t-compact">One-click official OAuth sign-in using your normal Zenith Studio editor account.</p>
+            ${syncMeta("cms")}
           </div>
           <div class="svc-form stack-3">
             <div class="row">
               <a class="btn btn-primary btn-sm" href="/connect/zenith-cms/start?scope=${esc(opts.editingScope)}">Sign in with Zenith CMS</a>
+              ${testBtn("zenith_cms")}
             </div>
             <details class="howto">
               <summary>Or save a personal access token manually</summary>
@@ -869,6 +922,7 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Amare Work</h3>${statusEl("amare_work_web")}</div>
             <p class="t-compact">Hosted SMS sign-in against <span class="mono">${esc(opts.awUrl)}</span>. Automatically captures your web cookie and renews 30-day OAuth.</p>
+            ${syncMeta("amare")}
           </div>
           <div class="svc-form stack-4">
             <form method="POST" action="/connect/amare-work/sms-start">
@@ -882,11 +936,14 @@ export function renderConnectionsPage(opts: {
                 <a class="btn btn-secondary btn-sm" href="/connect/amare-work/start?scope=${esc(opts.editingScope)}">OAuth login only</a>
               </div>
             </form>
-            <form method="POST" action="/connect/amare-work/sms-verify" class="row" style="padding-top:12px;border-top:1px solid var(--line-subtle)">
+            <div class="row" style="padding-top:12px;border-top:1px solid var(--line-subtle)">
+              <form method="POST" action="/connect/amare-work/sms-verify" class="row" style="margin:0">
               ${scopeInput}
               <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="6-digit SMS code" style="max-width:190px" required>
               <button class="btn btn-secondary btn-sm" type="submit">2. Verify code and connect</button>
-            </form>
+              </form>
+              ${testBtn("amare_work_web")}
+            </div>
           </div>
         </div>
 
@@ -894,11 +951,13 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Monday.com</h3>${statusEl("monday")}</div>
             <p class="t-compact">Hosted browser login using your normal employee email and password. Captures and auto-refreshes your session cookie with zero owner or developer permissions needed.</p>
+            ${syncMeta("monday")}
             ${
               mondaySyncSnippet
                 ? `<details class="howto">
                     <summary>Use Google Sign-In on Monday? Sync session in 1 click</summary>
                     <ol>
+                      <li>Press <code>Ctrl+Shift+B</code> (Windows) or <code>Cmd+Shift+B</code> (Mac) to show your browser bookmarks bar.</li>
                       <li>Drag this link to your bookmarks bar: <a class="link" href="${esc(mondaySyncSnippet)}">Sync Monday Session</a> (valid 10 min).</li>
                       <li>Open <a class="link" href="https://tryzenith.monday.com/" target="_blank" rel="noopener">tryzenith.monday.com</a> while signed in and click the bookmark once.</li>
                     </ol>
@@ -915,6 +974,7 @@ export function renderConnectionsPage(opts: {
               </div>
               <button class="btn btn-primary btn-sm" type="submit">Sign in to Monday</button>
             </form>
+            <div class="row">${testBtn("monday")}</div>
             <details class="howto">
               <summary>Advanced: paste session cookie or API v2 token</summary>
               <form method="POST" action="/connections/save" style="margin-top:10px">
@@ -932,15 +992,17 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Pumble</h3>${statusEl("pumble")}</div>
             <p class="t-compact">One-click browser session sync for employees. Works without workspace owner permissions or paid API addons.</p>
+            ${syncMeta("pumble")}
           </div>
           <div class="svc-form stack-3">
             ${
               pumbleSyncSnippet
                 ? `<div class="row">
-                    <a class="btn btn-primary btn-sm" href="${esc(pumbleSyncSnippet)}" onclick="alert('Drag this yellow button to your bookmarks bar, open app.pumble.com, and click it once.');return false;">Drag to bookmarks: Sync Pumble</a>
+                    <a class="btn btn-primary btn-sm" href="${esc(pumbleSyncSnippet)}" onclick="alert('Press Ctrl+Shift+B (or Cmd+Shift+B on Mac) to show your bookmarks bar, drag this yellow button onto it, open app.pumble.com, and click it once.');return false;">Drag to bookmarks: Sync Pumble</a>
                     <a class="btn btn-secondary btn-sm" href="https://app.pumble.com/" target="_blank" rel="noopener">Open Pumble Web</a>
+                    ${testBtn("pumble")}
                   </div>
-                  <p class="t-meta">One-time secure code embedded (expires in 10 min). Drag the yellow button to your bookmarks bar, switch to your signed-in Pumble tab, and click it once.</p>`
+                  <p class="t-meta">Tip: press <code>Ctrl+Shift+B</code> (Windows) or <code>Cmd+Shift+B</code> (Mac) to show your bookmarks bar. Drag the yellow button onto it, open your signed-in Pumble tab, and click it once (code expires in 10 min).</p>`
                 : '<p class="t-compact">Reload this page to generate a fresh Pumble sync link.</p>'
             }
             <details class="howto">
@@ -996,6 +1058,7 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">WordPress</h3>${statusEl("wordpress")}</div>
             <p class="t-compact">Application Password so WordPress page edits attribute to your own user account.</p>
+            ${syncMeta("wordpress")}
             <details class="howto">
               <summary>How to create an Application Password (30 sec)</summary>
               <ol>
@@ -1014,6 +1077,7 @@ export function renderConnectionsPage(opts: {
               </div>
               <button class="btn btn-secondary btn-sm" type="submit">Save WordPress</button>
             </form>
+            <div style="margin-top:10px">${testBtn("wordpress")}</div>
           </div>
         </div>
 
@@ -1021,6 +1085,7 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Amare Checkout</h3>${statusEl("checkout")}</div>
             <p class="t-compact">Hosted browser login for editing offers, prices, or split tests on <span class="mono">${esc(opts.checkoutUrl)}</span>.</p>
+            ${syncMeta("checkout")}
           </div>
           <div class="svc-form">
             <form method="POST" action="/connections/save">
@@ -1039,6 +1104,7 @@ export function renderConnectionsPage(opts: {
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Klaviyo</h3>${statusEl("klaviyo_amare")}</div>
             <p class="t-compact">Optional private API key for updating email templates, flows, or profiles.</p>
+            ${syncMeta("klaviyo")}
             <details class="howto">
               <summary>Where to find your Klaviyo API key</summary>
               <ol>
@@ -1053,6 +1119,7 @@ export function renderConnectionsPage(opts: {
               <div class="field"><label>Private API Key</label><input type="password" name="apiKey" placeholder="pk_..." required></div>
               <button class="btn btn-secondary btn-sm" type="submit">Save Klaviyo</button>
             </form>
+            <div style="margin-top:10px">${testBtn("klaviyo_amare")}</div>
           </div>
         </div>
 

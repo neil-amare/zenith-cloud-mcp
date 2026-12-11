@@ -93,4 +93,63 @@ export class GoogleDirectConnector {
     if (!res.ok) throw new Error(`Google API HTTP ${res.status}: ${raw.slice(0, 260)}`);
     return raw ? JSON.parse(raw) : { ok: true };
   }
+
+  async isConnected(): Promise<boolean> {
+    const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
+    return Boolean(cred?.data?.access_token);
+  }
+
+  async getProfile(): Promise<{ emailAddress: string; historyId?: string }> {
+    const res = (await this.api("https://gmail.googleapis.com/gmail/v1/users/me/profile")) as {
+      emailAddress?: string;
+      historyId?: string;
+    };
+    return { emailAddress: res.emailAddress || "", historyId: res.historyId };
+  }
+
+  async fetchGmailMessages(query: string, maxResults = 50, pageToken?: string): Promise<{
+    messages: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }>;
+    nextPageToken?: string;
+  }> {
+    const qs = new URLSearchParams({ q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) });
+    if (pageToken) qs.set("pageToken", pageToken);
+    const list = (await this.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as {
+      messages?: Array<{ id: string; threadId?: string }>;
+      nextPageToken?: string;
+    };
+    const ids = (list.messages || []).slice(0, 40);
+    const out: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }> = [];
+    for (let i = 0; i < ids.length; i += 8) {
+      const batch = ids.slice(i, i + 8);
+      const fetched = await Promise.all(
+        batch.map(async (item) => {
+          const msg = (await this.api(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
+          )) as {
+            id: string;
+            threadId?: string;
+            snippet?: string;
+            internalDate?: string;
+            labelIds?: string[];
+            payload?: { headers?: Array<{ name: string; value: string }> };
+          };
+          const hdr = (n: string) => msg.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value || "";
+          const labels = Array.isArray(msg.labelIds) ? msg.labelIds : [];
+          const ms = msg.internalDate ? Number(msg.internalDate) : Date.now();
+          return {
+            id: msg.id,
+            threadId: msg.threadId || "",
+            sender: hdr("from"),
+            subject: hdr("subject") || "(no subject)",
+            snippet: String(msg.snippet || "").replace(/\s+/g, " ").slice(0, 320),
+            ts: new Date(Number.isFinite(ms) && ms > 0 ? ms : Date.now()).toISOString(),
+            labels,
+            isUnread: labels.includes("UNREAD"),
+          };
+        }),
+      );
+      out.push(...fetched);
+    }
+    return { messages: out, nextPageToken: list.nextPageToken };
+  }
 }
