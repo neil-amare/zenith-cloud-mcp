@@ -26,6 +26,7 @@ import {
 } from "../shared/users.js";
 import { getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
 import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareWork.js";
+import { MondayConnector } from "../connectors/monday.js";
 import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
 
 export interface AuthEnv {
@@ -39,6 +40,7 @@ export interface AuthEnv {
   ZENITH_CMS_URL?: string;
   WORDPRESS_BASE_URL?: string;
   AMARE_CHECKOUT_URL?: string;
+  MONDAY_BASE_URL?: string;
   PUMBLE_WORKSPACE_ID?: string;
   OAUTH_KV: KVNamespace;
   DB: D1Database;
@@ -154,6 +156,94 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     if (url.pathname === "/health") {
       return Response.json({ ok: true, service: "zenith-cloud-mcp-auth", multiUser: true, issuer: this.env.ISSUER });
+    }
+
+    // CORS preflight for browser one-click session sync (Pumble / Google-SSO Monday)
+    if (url.pathname === "/api/me/session-import" && request.method === "OPTIONS") {
+      const origin = request.headers.get("origin") || "";
+      const allowed = /^https:\/\/(app\.pumble\.com|tryzenith\.monday\.com)$/i.test(origin);
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...(allowed ? { "Access-Control-Allow-Origin": origin } : {}),
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Max-Age": "600",
+        },
+      });
+    }
+
+    // One-time code exchange for employee browser session capture (zero owner permissions needed)
+    if (url.pathname === "/api/me/session-import" && request.method === "POST") {
+      const origin = request.headers.get("origin") || "";
+      const corsHeaders: Record<string, string> = /^https:\/\/(app\.pumble\.com|tryzenith\.monday\.com)$/i.test(origin)
+        ? { "Access-Control-Allow-Origin": origin }
+        : {};
+      const body = (await request.json().catch(() => null)) as {
+        code?: string;
+        service?: "pumble" | "monday";
+        workspaceId?: string;
+        authToken?: string;
+        refreshToken?: string;
+        selfUserId?: string;
+        cookieHeader?: string;
+      } | null;
+      const code = String(body?.code || "").trim();
+      if (!code || !body?.service) {
+        return Response.json({ ok: false, error: "Missing import code or service" }, { status: 400, headers: corsHeaders });
+      }
+      const pendingRaw = await this.env.OAUTH_KV.get(`session:import:${code}`);
+      if (!pendingRaw) {
+        return Response.json({ ok: false, error: "Import code expired or already used. Generate a new one on /connections." }, { status: 401, headers: corsHeaders });
+      }
+      await this.env.OAUTH_KV.delete(`session:import:${code}`);
+      const pending = JSON.parse(pendingRaw) as { userId: string; email: string; scope: "personal" | "workspace" };
+      const targetUserId = pending.scope === "workspace" ? WORKSPACE_USER_ID : pending.userId;
+      if (body.service === "pumble") {
+        const workspaceId = String(body.workspaceId || this.env.PUMBLE_WORKSPACE_ID || "").trim();
+        const authToken = String(body.authToken || "").trim();
+        const cookieHeader = String(body.cookieHeader || "").trim();
+        if (!workspaceId || (!authToken && !cookieHeader)) {
+          return Response.json({ ok: false, error: "Could not find Pumble workspaceId or authToken in this tab. Make sure app.pumble.com is signed in." }, { status: 400, headers: corsHeaders });
+        }
+        await putCredential(
+          this.env.DB,
+          this.env.VAULT_KEY,
+          "pumble",
+          "session_vault",
+          {
+            workspaceId,
+            ...(authToken ? { authToken } : {}),
+            ...(body.refreshToken ? { refreshToken: String(body.refreshToken).trim() } : {}),
+            ...(body.selfUserId ? { selfUserId: String(body.selfUserId).trim() } : {}),
+            ...(cookieHeader ? { cookieHeader } : {}),
+          },
+          { workspaceId, connectedVia: "browser_one_click_sync" },
+          null,
+          targetUserId,
+        );
+        await logAudit(this.env.DB, pending.email, "pumble", "session_import", true, 0, { scope: pending.scope });
+        return Response.json({ ok: true, service: "pumble", message: "Pumble session synced to your encrypted Zenith vault." }, { headers: corsHeaders });
+      }
+      if (body.service === "monday") {
+        const cookieHeader = String(body.cookieHeader || "").trim();
+        if (!cookieHeader) {
+          return Response.json({ ok: false, error: "No Monday cookie header provided." }, { status: 400, headers: corsHeaders });
+        }
+        await putCredential(
+          this.env.DB,
+          this.env.VAULT_KEY,
+          "monday",
+          "session_cookie",
+          { cookieHeader, baseUrl: this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com" },
+          { connectedVia: "browser_one_click_sync" },
+          null,
+          targetUserId,
+        );
+        await logAudit(this.env.DB, pending.email, "monday", "session_import", true, 0, { scope: pending.scope });
+        return Response.json({ ok: true, service: "monday", message: "Monday session synced to your encrypted Zenith vault." }, { headers: corsHeaders });
+      }
+      return Response.json({ ok: false, error: "Unsupported service" }, { status: 400, headers: corsHeaders });
     }
 
     // Public turnkey setup wizard (no login required to see instructions; personalizes once signed in)
@@ -361,6 +451,12 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         listUserApiTokens(this.env.DB, user.id),
       ]);
       const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
+      const importCode = randomToken(18);
+      await this.env.OAUTH_KV.put(
+        `session:import:${importCode}`,
+        JSON.stringify({ userId: user.id, email: user.email, scope: "personal" }),
+        { expirationTtl: 600 },
+      ).catch(() => {});
       return renderConnectionsPage({
         brand,
         issuer: this.env.ISSUER,
@@ -376,6 +472,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         tokens,
         teamUsers,
         googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
+        importCode,
         newToken: minted.token,
       });
     }
@@ -401,6 +498,13 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         listUserApiTokens(this.env.DB, user.id),
       ]);
       const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
+      // Mint a fresh 10-minute one-time import code so the user can 1-click sync Pumble from their browser tab without DevTools or owner perms
+      const importCode = randomToken(18);
+      await this.env.OAUTH_KV.put(
+        `session:import:${importCode}`,
+        JSON.stringify({ userId: user.id, email: user.email, scope: reqScope }),
+        { expirationTtl: 600 },
+      ).catch(() => {});
       return renderConnectionsPage({
         brand,
         issuer: this.env.ISSUER,
@@ -416,9 +520,206 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         tokens,
         teamUsers,
         googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
+        importCode,
         flash: url.searchParams.get("flash") || undefined,
         error: url.searchParams.get("error") || undefined,
       });
+    }
+
+    // Hosted Monday direct browser login (email + password -> Cloudflare Browser Run captures + verifies session cookie; zero owner API perms needed)
+    if (url.pathname === "/connect/monday/login" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const email = String(form.get("email") || user.email).trim();
+      const password = String(form.get("password") || "");
+      if (!email || !password) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("Enter your Monday email and password")}`, 302);
+      }
+      const monday = new MondayConnector(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com",
+        this.env.BROWSER,
+        targetUserId,
+        this.env.ISSUER,
+      );
+      const loginRes = await monday.loginWithCredentials(email, password).catch((e) => ({ ok: false, error: String(e), userName: undefined }));
+      await logAudit(this.env.DB, user.email, "monday", "hosted_browser_login", loginRes.ok, 0, { scope: reqScope, error: loginRes.error });
+      if (!loginRes.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(loginRes.error || "Monday login failed")}`, 302);
+      }
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Connected Monday as ${loginRes.userName || email}`)}`, 302);
+    }
+
+    // Hosted 1-click Zenith CMS OAuth (official EmDash DCR — works for every employee with a CMS login, zero PAT hunting)
+    if (url.pathname === "/connect/zenith-cms/start" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connect/zenith-cms/start`, 302);
+      const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const cmsOrigin = (this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph").replace(/\/+$/, "");
+      let cmsClientId = await this.env.OAUTH_KV.get("cache:zenith_cms:dcr_client_id");
+      if (!cmsClientId) {
+        const regRes = await fetch(`${cmsOrigin}/_emdash/api/oauth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_name: `${brand} Cloud MCP Gateway`,
+            redirect_uris: [`${this.env.ISSUER}/connect/zenith-cms/callback`],
+            grant_types: ["authorization_code", "refresh_token"],
+            response_types: ["code"],
+            token_endpoint_auth_method: "none",
+          }),
+        });
+        if (!regRes.ok) {
+          return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Zenith CMS OAuth register failed (${regRes.status})`)}`, 302);
+        }
+        const reg = (await regRes.json()) as { client_id: string };
+        cmsClientId = reg.client_id;
+        await this.env.OAUTH_KV.put("cache:zenith_cms:dcr_client_id", cmsClientId).catch(() => {});
+      }
+      const state = randomToken(24);
+      const verifier = randomToken(48);
+      const challenge = await pkceChallenge(verifier);
+      await this.env.OAUTH_KV.put(
+        `upstream:cms:${state}`,
+        JSON.stringify({ verifier, clientId: cmsClientId, userId: user.id, email: user.email, scope: reqScope }),
+        { expirationTtl: 600 },
+      );
+      const authUrl = new URL(`${cmsOrigin}/_emdash/oauth/authorize`);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", cmsClientId);
+      authUrl.searchParams.set("redirect_uri", `${this.env.ISSUER}/connect/zenith-cms/callback`);
+      authUrl.searchParams.set("scope", "content:read content:write media:read media:write schema:read settings:read mcp:tools");
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      return Response.redirect(authUrl.toString(), 302);
+    }
+
+    if (url.pathname === "/connect/zenith-cms/callback" && request.method === "GET") {
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      const savedRaw = state ? await this.env.OAUTH_KV.get(`upstream:cms:${state}`) : null;
+      if (!code || !savedRaw) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Zenith CMS OAuth expired. Try connecting again.")}`, 302);
+      }
+      await this.env.OAUTH_KV.delete(`upstream:cms:${state}`).catch(() => {});
+      const saved = JSON.parse(savedRaw) as { verifier: string; clientId: string; userId: string; email: string; scope: "personal" | "workspace" };
+      const targetUserId = saved.scope === "workspace" ? WORKSPACE_USER_ID : saved.userId;
+      const cmsOrigin = (this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph").replace(/\/+$/, "");
+      const res = await fetch(`${cmsOrigin}/_emdash/api/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: `${this.env.ISSUER}/connect/zenith-cms/callback`,
+          client_id: saved.clientId,
+          code_verifier: saved.verifier,
+        }).toString(),
+      });
+      if (!res.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&error=${encodeURIComponent(`Zenith CMS token exchange failed (${res.status})`)}`, 302);
+      }
+      const tok = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+      const expMs = Date.now() + (tok.expires_in ?? 3600) * 1000;
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "zenith_cms",
+        "oauth",
+        {
+          mcpUrl: `${cmsOrigin}/_emdash/api/mcp`,
+          tokenType: "oauth",
+          accessToken: tok.access_token,
+          refreshToken: tok.refresh_token,
+          expiresAtMs: expMs,
+          clientId: saved.clientId,
+        },
+        { clientId: saved.clientId, connectedVia: "oauth2" },
+        new Date(expMs).toISOString(),
+        targetUserId,
+      );
+      await logAudit(this.env.DB, saved.email, "zenith_cms", "oauth_connect", true, 0, { scope: saved.scope });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&flash=${encodeURIComponent("Zenith CMS connected via OAuth")}`, 302);
+    }
+
+    // Hosted 1-click Amare Work OAuth (official OAuth 2.1 link alongside 1-click SMS)
+    if (url.pathname === "/connect/amare-work/start" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connect/amare-work/start`, 302);
+      const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const state = randomToken(24);
+      const verifier = randomToken(48);
+      const challenge = await pkceChallenge(verifier);
+      const clientId = `${this.env.ISSUER}/oauth/client-metadata.json`;
+      await this.env.OAUTH_KV.put(
+        `upstream:amare:${state}`,
+        JSON.stringify({ verifier, clientId, userId: user.id, email: user.email, scope: reqScope }),
+        { expirationTtl: 600 },
+      );
+      const authUrl = new URL(`${awBase}/api/auth/oauth2/authorize`);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", clientId);
+      authUrl.searchParams.set("redirect_uri", `${this.env.ISSUER}/connect/amare-work/callback`);
+      authUrl.searchParams.set("scope", "reports:read offline_access");
+      authUrl.searchParams.set("resource", `${awBase}/mcp`);
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      return Response.redirect(authUrl.toString(), 302);
+    }
+
+    if (url.pathname === "/connect/amare-work/callback" && request.method === "GET") {
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      const savedRaw = state ? await this.env.OAUTH_KV.get(`upstream:amare:${state}`) : null;
+      if (!code || !savedRaw) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Amare Work OAuth expired. Try connecting again.")}`, 302);
+      }
+      await this.env.OAUTH_KV.delete(`upstream:amare:${state}`).catch(() => {});
+      const saved = JSON.parse(savedRaw) as { verifier: string; clientId: string; userId: string; email: string; scope: "personal" | "workspace" };
+      const targetUserId = saved.scope === "workspace" ? WORKSPACE_USER_ID : saved.userId;
+      const res = await fetch(`${awBase}/api/auth/oauth2/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: `${this.env.ISSUER}/connect/amare-work/callback`,
+          client_id: saved.clientId,
+          code_verifier: saved.verifier,
+          resource: `${awBase}/mcp`,
+        }).toString(),
+      });
+      if (!res.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&error=${encodeURIComponent(`Amare Work token exchange failed (${res.status})`)}`, 302);
+      }
+      const tok = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number; scope?: string };
+      const expMs = Date.now() + (tok.expires_in ?? 3600) * 1000;
+      const connExp = new Date(Date.now() + 30 * 86400_000).toISOString();
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "amare_work_oauth",
+        "oauth2",
+        {
+          access_token: tok.access_token,
+          refresh_token: tok.refresh_token,
+          expires_at_ms: expMs,
+          client_id: saved.clientId,
+          scope: tok.scope,
+          connection_expires_at: connExp,
+        },
+        { scope: tok.scope, connectedVia: "oauth2" },
+        new Date(expMs).toISOString(),
+        targetUserId,
+      );
+      await logAudit(this.env.DB, saved.email, "amare_work_oauth", "oauth_connect", true, 0, { scope: saved.scope });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&flash=${encodeURIComponent("Amare Work OAuth connected")}`, 302);
     }
 
     // Admin user role / disable management

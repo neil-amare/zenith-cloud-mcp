@@ -86,6 +86,68 @@ export class MondayConnector {
     return this.reloginPromise;
   }
 
+  async loginWithCredentials(email: string, password: string): Promise<{ ok: boolean; userName?: string; error?: string }> {
+    if (!this.browserBinding) return { ok: false, error: "Cloudflare Browser Run binding is not configured" };
+    const baseUrl = this.defaultBaseUrl.replace(/\/+$/, "");
+    const { launch } = await import("@cloudflare/playwright");
+    const browser = await launch(this.browserBinding as never);
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 1366, height: 900 },
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      });
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}/auth/login_monday`, { waitUntil: "domcontentloaded", timeout: 25_000 });
+      await humanPause(700, 1200);
+      const emailInp = page.locator('input[type="email"], input[name="email"], input#user_email').first();
+      if ((await emailInp.count()) > 0) {
+        await emailInp.fill(email);
+        const nextBtn = page.locator('button[type="submit"], button:has-text("Next")').first();
+        if ((await nextBtn.count()) > 0) await nextBtn.click();
+        await humanPause(900, 1400);
+      }
+      const pwInp = page.locator('input[type="password"]').first();
+      if ((await pwInp.count()) > 0) {
+        await pwInp.fill(password);
+        const submitBtn = page.locator('button[type="submit"]').first();
+        if ((await submitBtn.count()) > 0) await submitBtn.click();
+        await humanPause(2600, 3600);
+      }
+      const cookies = await context.cookies([baseUrl, "https://monday.com", "https://auth.monday.com"]);
+      const relevant = cookies.filter((c) => /monday\.com$/i.test(c.domain) && c.name && c.value);
+      if (relevant.length === 0) return { ok: false, error: "No Monday session cookies returned (check email/password or if your account uses Google Sign-In)" };
+      const map = new Map<string, string>();
+      for (const c of relevant) map.set(c.name, c.value);
+      const cookieHeader = [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+      const verifyRes = await fetch(`${baseUrl}/v2`, {
+        method: "POST",
+        headers: humanHeaders(baseUrl, { Cookie: cookieHeader, "Content-Type": "application/json", "api-version": "2025-04" }),
+        body: JSON.stringify({ query: "query { me { id name email } }" }),
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => null);
+      const verifyJson = verifyRes && verifyRes.ok
+        ? ((await verifyRes.json().catch(() => null)) as { data?: { me?: { id?: string; name?: string } }; errors?: unknown[] } | null)
+        : null;
+      if (!verifyJson?.data?.me?.id || (Array.isArray(verifyJson.errors) && verifyJson.errors.length > 0)) {
+        return { ok: false, error: "Monday login did not complete (wrong password, 2FA, or Google Sign-In required). Use Browser Session Sync below if you sign in with Google." };
+      }
+      const updated: MondayCreds = { email, password, baseUrl, cookieHeader, csrfToken: undefined };
+      await putCredential(
+        this.db,
+        this.vaultKey,
+        "monday",
+        "session_cookie",
+        updated,
+        { email, userName: verifyJson.data.me.name, connectedVia: "hosted_browser_login", cookieCount: relevant.length },
+        null,
+        this.userId,
+      );
+      return { ok: true, userName: verifyJson.data.me.name || email };
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
   private async reLoginViaBrowserImpl(): Promise<MondayCreds | null> {
     if (!this.browserBinding) return null;
     const cred = await resolveCredentialForActor<MondayCreds>(this.db, this.vaultKey, "monday", this.userId, "read");

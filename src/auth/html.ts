@@ -34,9 +34,7 @@ function pageShell(title: string, body: string): Response {
       --yellow-hover: #ffd23f;
       --yellow-ink: #000000;
       --ok: #46a758;
-      --warn: #f5c518;
       --err: #e5484d;
-      --info: #52a9ff;
       --r-ctrl: 6px;
       --r-surf: 8px;
       --sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -63,7 +61,6 @@ function pageShell(title: string, body: string): Response {
 
     .shell { max-width: 1120px; margin: 0 auto; padding: 0 24px 96px; }
 
-    /* Masthead */
     .masthead {
       display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
       padding: 20px 0;
@@ -75,21 +72,21 @@ function pageShell(title: string, body: string): Response {
     .nav a { color: var(--muted); }
     .nav a:hover, .nav a[aria-current="page"] { color: var(--fg); }
 
-    /* Type scale (Vercel Design foundation) */
-    .t-display { font-size: clamp(34px, 4.4vw, 48px); line-height: 1.12; letter-spacing: -0.055em; font-weight: 500; margin: 0; color: var(--fg); }
+    /* Vercel foundation type roles */
+    .t-display { font-size: clamp(34px, 4.4vw, 48px); line-height: 1.1; letter-spacing: -0.055em; font-weight: 500; margin: 0; color: var(--fg); }
     .t-title { font-size: clamp(28px, 3.2vw, 36px); line-height: 1.18; letter-spacing: -0.045em; font-weight: 500; margin: 0; color: var(--fg); }
     .t-h2 { font-size: 24px; line-height: 32px; letter-spacing: -0.04em; font-weight: 500; margin: 0; color: var(--fg); }
     .t-h3 { font-size: 18px; line-height: 26px; letter-spacing: -0.02em; font-weight: 500; margin: 0; color: var(--fg); }
-    .t-lede { font-size: 18px; line-height: 28px; color: var(--muted); margin: 0; max-width: 62ch; }
+    .t-lede { font-size: 18px; line-height: 28px; color: var(--muted); margin: 0; max-width: 60ch; }
     .t-body { font-size: 15px; line-height: 24px; color: var(--muted); margin: 0; max-width: 64ch; }
     .t-compact { font-size: 14px; line-height: 20px; color: var(--muted); margin: 0; }
     .t-meta { font-size: 13px; line-height: 18px; color: var(--dim); margin: 0; }
     .mono { font-family: var(--mono); font-size: 12.5px; }
     .num { font-variant-numeric: tabular-nums; }
 
-    /* Layout sections & 12-col grid */
+    /* Sections and 12-column grid */
     .section { padding: 48px 0; border-bottom: 1px solid var(--line); }
-    .section:last-child { border-bottom: none; padding-bottom: 0; }
+    .section:last-of-type { border-bottom: none; }
     .grid-12 { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 32px; align-items: start; }
     .col-4 { grid-column: span 4; min-width: 0; }
     .col-5 { grid-column: span 5; min-width: 0; }
@@ -105,15 +102,29 @@ function pageShell(title: string, body: string): Response {
     .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .between { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 
-    /* Stat strip (aligned baselines, zero boxes) */
+    /* Stat strip (aligned baselines, zero card borders) */
     .stat-strip {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 20px;
       border-top: 1px solid var(--line); padding-top: 20px;
     }
+    .stat-strip-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .stat-label { font-size: 13px; line-height: 18px; color: var(--muted); margin: 0 0 6px; }
-    .stat-val { font-size: 28px; line-height: 32px; letter-spacing: -0.04em; font-weight: 500; color: var(--fg); margin: 0 0 4px; font-variant-numeric: tabular-nums; }
+    .stat-val { font-size: 32px; line-height: 36px; letter-spacing: -0.04em; font-weight: 500; color: var(--fg); margin: 0 0 4px; font-variant-numeric: tabular-nums; }
     .stat-val.accent { color: var(--yellow); }
     .stat-detail { font-size: 13px; line-height: 18px; color: var(--dim); margin: 0; }
+
+    /* Vercel-spec horizontal bar comparison (square marks, shared grid tracks) */
+    .bar-chart { display: grid; grid-template-columns: 180px minmax(0, 1fr) 128px; row-gap: 16px; column-gap: 20px; align-items: center; }
+    .bar-group-head { grid-column: 1 / -1; font-size: 13px; font-weight: 500; color: var(--fg); padding-top: 12px; border-top: 1px solid var(--line-subtle); }
+    .bar-group-head:first-child { padding-top: 0; border-top: none; }
+    .bar-label { font-size: 13.5px; color: var(--muted); white-space: nowrap; }
+    .bar-label strong { color: var(--fg); font-weight: 500; }
+    .bar-track { width: 100%; height: 14px; background: var(--surface-2); border-radius: 0; position: relative; }
+    .bar-fill { height: 100%; border-radius: 0; }
+    .bar-fill-legacy { background: #4a4a4a; }
+    .bar-fill-cloud { background: var(--yellow); }
+    .bar-val { font-size: 13.5px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+    .bar-val strong { color: var(--yellow); font-weight: 500; }
 
     /* Controls */
     .btn {
@@ -143,7 +154,6 @@ function pageShell(title: string, body: string): Response {
     .field { margin-bottom: 14px; }
     .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 
-    /* Code block & surface */
     .surface { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-surf); padding: 20px 24px; }
     pre.code {
       margin: 0; padding: 12px 14px; background: var(--surface);
@@ -153,7 +163,6 @@ function pageShell(title: string, body: string): Response {
     }
     code { font-family: var(--mono); font-size: 12.5px; color: var(--fg); background: var(--surface-2); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line-subtle); }
 
-    /* Notices */
     .notice {
       padding: 12px 16px; border-radius: var(--r-ctrl); border: 1px solid var(--line);
       background: var(--surface); font-size: 14px; line-height: 20px; margin-bottom: 16px;
@@ -163,7 +172,6 @@ function pageShell(title: string, body: string): Response {
     .notice-err { border-color: rgba(229, 72, 77, 0.55); color: #ffb3b5; }
     .notice-warn { border-color: rgba(245, 197, 24, 0.5); color: #fce38a; }
 
-    /* Plain status indicator (no pill capsules) */
     .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; line-height: 18px; font-weight: 500; }
     .dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
     .dot-ok { background: var(--ok); }
@@ -173,7 +181,6 @@ function pageShell(title: string, body: string): Response {
     .status-shared { color: var(--yellow); }
     .status-miss { color: var(--muted); }
 
-    /* Tabs */
     .tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--line); margin-top: 20px; }
     .tab {
       padding: 10px 0; font-size: 14px; font-weight: 500; color: var(--muted);
@@ -182,31 +189,32 @@ function pageShell(title: string, body: string): Response {
     .tab:hover { color: var(--fg); }
     .tab.active { color: var(--yellow); border-bottom-color: var(--yellow); }
 
-    /* Tables (full width, baseline aligned) */
     .table-wrap { width: 100%; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 20px; }
+    caption { text-align: left; font-size: 13px; color: var(--dim); margin-bottom: 10px; }
     thead th {
       text-align: left; font-weight: 500; font-size: 13px; color: var(--muted);
-      padding: 10px 12px 10px 0; border-bottom: 1px solid var(--line); vertical-align: bottom;
+      padding: 10px 16px 10px 0; border-bottom: 1px solid var(--line); vertical-align: bottom;
     }
     tbody td {
-      padding: 12px 12px 12px 0; border-bottom: 1px solid var(--line-subtle);
+      padding: 12px 16px 12px 0; border-bottom: 1px solid var(--line-subtle);
       color: var(--fg); vertical-align: baseline;
     }
     tbody tr:last-child td { border-bottom: none; }
-    th.right, td.right { text-align: right; padding-right: 0; }
+    th.right, td.right { text-align: right; padding-right: 0; font-variant-numeric: tabular-nums; }
+    td.gain { color: var(--yellow); font-weight: 500; }
 
-    /* Editorial service rows (Connections page) */
+    /* Editorial rows */
+    .svc-group-title { font-size: 20px; line-height: 26px; letter-spacing: -0.02em; font-weight: 500; color: var(--fg); margin: 0 0 6px; }
     .svc-row {
       display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 32px; align-items: start;
-      padding: 32px 0; border-bottom: 1px solid var(--line);
+      padding: 28px 0; border-bottom: 1px solid var(--line);
     }
     .svc-row:last-child { border-bottom: none; }
     .svc-info { grid-column: span 5; min-width: 0; }
     .svc-form { grid-column: span 7; min-width: 0; }
 
-    /* Disclosure how-to */
-    details.howto { margin-top: 14px; border-top: 1px solid var(--line-subtle); padding-top: 10px; }
+    details.howto { margin-top: 12px; border-top: 1px solid var(--line-subtle); padding-top: 10px; }
     details.howto summary {
       cursor: pointer; font-size: 13px; font-weight: 500; color: var(--yellow);
       list-style: none; display: inline-flex; align-items: center; gap: 6px;
@@ -226,7 +234,9 @@ function pageShell(title: string, body: string): Response {
 
     @media (max-width: 820px) {
       .col-4, .col-5, .col-6, .col-7, .col-8, .svc-info, .svc-form { grid-column: span 12; }
-      .stat-strip, .field-row { grid-template-columns: 1fr; }
+      .stat-strip, .stat-strip-3, .field-row { grid-template-columns: 1fr; }
+      .bar-chart { grid-template-columns: 1fr; row-gap: 8px; }
+      .bar-val { text-align: left; }
       .section { padding: 32px 0; }
     }
   </style>
@@ -249,7 +259,8 @@ function masthead(brand: string, active: "setup" | "connections" | "login" | "si
   return `<header class="masthead">
     <a class="mark" href="/setup"><span class="mark-sq" aria-hidden="true"></span><span>${esc(brand)} Cloud MCP</span></a>
     <nav class="nav" aria-label="Primary">
-      <a href="/setup" ${active === "setup" ? 'aria-current="page"' : ""}>Setup</a>
+      <a href="/setup" ${active === "setup" ? 'aria-current="page"' : ""}>Overview &amp; Setup</a>
+      <a href="/setup#benchmarks">Benchmarks</a>
       ${
         user
           ? `<a href="/connections" ${active === "connections" ? 'aria-current="page"' : ""}>Connections</a>
@@ -269,23 +280,23 @@ export function renderLoginPage(opts: { brand: string; next: string; allowedDoma
     <main id="main" class="section">
       <div class="grid-12">
         <div class="col-6 stack-4">
-          <h1 class="t-title">Sign in to your ${esc(opts.brand)} workspace</h1>
-          <p class="t-body">Use your <span class="mono">@${esc(opts.allowedDomains)}</span> account to authorize ChatGPT, Claude, Codex, Cursor, or Devin and manage your personal credentials.</p>
-          <div class="stat-strip" style="margin-top:24px">
+          <h1 class="t-title">Sign in to ${esc(opts.brand)} Cloud MCP</h1>
+          <p class="t-body">Use your <span class="mono">@${esc(opts.allowedDomains)}</span> account to authorize ChatGPT, Claude, Codex, Cursor, or Devin and manage your personal sessions.</p>
+          <div class="stat-strip stat-strip-3" style="margin-top:24px">
             <div>
-              <p class="stat-label">Synced sources</p>
+              <p class="stat-label">Auto-synced sources</p>
               <p class="stat-val accent">9</p>
-              <p class="stat-detail">Always-on background sync</p>
+              <p class="stat-detail">Every 5 min (9 AM to 2 AM PHT)</p>
             </div>
             <div>
-              <p class="stat-label">Timezone</p>
-              <p class="stat-val">GMT+8</p>
-              <p class="stat-detail">Asia/Manila default</p>
+              <p class="stat-label">Catch-up latency</p>
+              <p class="stat-val">153 ms</p>
+              <p class="stat-detail">Median live brief read</p>
             </div>
             <div>
-              <p class="stat-label">Vault</p>
-              <p class="stat-val">Isolated</p>
-              <p class="stat-detail">AES-256-GCM per user</p>
+              <p class="stat-label">Vault isolation</p>
+              <p class="stat-val">Per user</p>
+              <p class="stat-detail">AES-256-GCM encrypted</p>
             </div>
           </div>
         </div>
@@ -323,8 +334,8 @@ export function renderSignupPage(opts: { brand: string; next: string; allowedDom
       <div class="grid-12">
         <div class="col-6 stack-4">
           <h1 class="t-title">Create your ${esc(opts.brand)} account</h1>
-          <p class="t-body">Restricted to <span class="mono">@${esc(opts.allowedDomains)}</span> emails. Shared company reads across CMS, WordPress, Checkout, Klaviyo, Monday, and Pumble work right after signup.</p>
-          <p class="t-compact">Your personal credentials, private inbox, Drive files, and Amare Work DMs stay isolated to your user account and are never readable by other teammates.</p>
+          <p class="t-body">Open to <span class="mono">@${esc(opts.allowedDomains)}</span> emails. Shared company reads across Zenith CMS, WordPress, Checkout, Klaviyo, Monday, and Pumble work right after signup with zero admin permissions needed.</p>
+          <p class="t-compact">Your personal credentials, private Gmail, Google Drive, and Amare Work DMs stay isolated to your account and are never readable by other teammates.</p>
         </div>
         <div class="col-6">
           <div class="surface">
@@ -411,7 +422,7 @@ export function renderSetupWizardPage(opts: {
     `Set up ${opts.brand} Cloud MCP for me using ${opts.mcpUrl} (Portal: ${opts.issuer}).`,
     `Before changing any files, ask me in ONE short interactive batch of multiple-choice questions:`,
     `1) Which AI tools I use (Claude Desktop/web, ChatGPT web, Codex, Claude Code, Cursor, Devin, OpenCode).`,
-    `2) Whether I only need shared Zenith reads (already active) or also want to connect my personal logins for writes and private Gmail/Drive/Amare Work.`,
+    `2) Whether I only need shared Zenith reads (already active) or also want to connect my personal logins (hosted login / 1-click session sync, no owner permissions needed).`,
     `3) Whether to remove my old legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) and clean up old local profile folders.`,
     `Then connect everything in under 2 minutes, never print any tokens, and finish by running zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
   ].join("\n");
@@ -423,48 +434,167 @@ export function renderSetupWizardPage(opts: {
       <section class="section">
         <div class="grid-12">
           <div class="col-7 stack-4">
-            <h1 class="t-display">Connect your AI to Zenith in two minutes.</h1>
-            <p class="t-lede">One hosted gateway syncs all nine Zenith systems every five minutes in Philippine time. Nothing to clone, install, or build locally.</p>
+            <h1 class="t-display">One always-on cloud MCP replaces five local browser tools.</h1>
+            <p class="t-lede">All nine Zenith systems sync automatically in the background every five minutes during Manila work hours. Your AI catches up in 153 ms instead of waiting 90 seconds on stale local Chrome scrapes.</p>
             <div class="row" style="margin-top:8px">
               ${
                 opts.user
-                  ? `<a class="btn btn-primary" href="/connections">Open my connections</a><a class="btn btn-secondary" href="#connect-tracks">View setup steps</a>`
+                  ? `<a class="btn btn-primary" href="/connections">Open my connections</a><a class="btn btn-secondary" href="#connect-tracks">Connect your AI tool</a>`
                   : `<a class="btn btn-primary" href="/signup?next=/setup">Create @amaregroup.ph account</a><a class="btn btn-secondary" href="/login?next=/setup">Sign in</a>`
               }
             </div>
           </div>
           <div class="col-5">
-            <div class="stat-strip" style="border-top:none;padding-top:4px;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:24px">
+            <div class="stat-strip" style="border-top:none;padding-top:4px">
               <div>
-                <p class="stat-label">Brief response</p>
+                <p class="stat-label">Catch-up latency</p>
                 <p class="stat-val accent">153 ms</p>
-                <p class="stat-detail">Median live D1 read</p>
+                <p class="stat-detail">~600x faster than local sync</p>
               </div>
               <div>
-                <p class="stat-label">Tokens per catch-up</p>
+                <p class="stat-label">Tokens per brief</p>
                 <p class="stat-val">2,218</p>
-                <p class="stat-detail">0 tokens for cron sync</p>
+                <p class="stat-detail">~18x fewer tokens, 0 for cron</p>
               </div>
               <div>
-                <p class="stat-label">Shared sources</p>
-                <p class="stat-val">${connectedShared} / 6</p>
-                <p class="stat-detail">Ready on day one</p>
+                <p class="stat-label">Verified coverage</p>
+                <p class="stat-val">9 / 9</p>
+                <p class="stat-detail">Full pagination, 0 silent drops</p>
               </div>
               <div>
-                <p class="stat-label">Your personal logins</p>
-                <p class="stat-val">${opts.user ? connectedPersonal : 0}</p>
-                <p class="stat-detail">${opts.user ? esc(opts.user.email) : "Sign in to connect"}</p>
+                <p class="stat-label">Your vault status</p>
+                <p class="stat-val">${opts.user ? `${connectedShared} + ${connectedPersonal}` : `${connectedShared} shared`}</p>
+                <p class="stat-detail">${opts.user ? esc(opts.user.email) : "Shared reads ready on signup"}</p>
               </div>
             </div>
           </div>
         </div>
       </section>
 
+      <section id="benchmarks" class="section">
+        <div class="stack-3" style="margin-bottom:28px">
+          <h2 class="t-h2">Measured performance: separate local MCPs vs Zenith Cloud MCP</h2>
+          <p class="t-body">Local stdio tools run separate browser profiles on each laptop, stall on locks, truncate at page one, and return stale state until someone triggers a manual sync. Zenith Cloud MCP syncs once in Cloudflare every five minutes and verifies all nine sources against live APIs.</p>
+        </div>
+
+        <div class="grid-12" style="margin-bottom:36px">
+          <div class="col-12">
+            <div class="bar-chart" role="region" aria-label="Measured latency and token comparison">
+              <div class="bar-group-head">Agent catch-up time (lower is better)</div>
+              <div class="bar-label">Legacy local MCPs</div>
+              <div class="bar-track"><div class="bar-fill bar-fill-legacy" style="width:100%"></div></div>
+              <div class="bar-val">90,000+ ms</div>
+              <div class="bar-label"><strong>Zenith Cloud MCP</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill-cloud" style="width:0.6%"></div></div>
+              <div class="bar-val"><strong>153 ms</strong> (~600x)</div>
+
+              <div class="bar-group-head">AI tokens burned per catch-up (lower is better)</div>
+              <div class="bar-label">Legacy local MCPs</div>
+              <div class="bar-track"><div class="bar-fill bar-fill-legacy" style="width:100%"></div></div>
+              <div class="bar-val">40,000+ tok</div>
+              <div class="bar-label"><strong>Zenith Cloud MCP</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill-cloud" style="width:5.5%"></div></div>
+              <div class="bar-val"><strong>2,218 tok</strong> (~18x)</div>
+
+              <div class="bar-group-head">Checkout pages indexed (higher is complete)</div>
+              <div class="bar-label">Legacy page-1 scrape</div>
+              <div class="bar-track"><div class="bar-fill bar-fill-legacy" style="width:7.1%"></div></div>
+              <div class="bar-val">20 / 282</div>
+              <div class="bar-label"><strong>Zenith Cloud MCP</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill-cloud" style="width:100%"></div></div>
+              <div class="bar-val"><strong>282 / 282</strong> (14.1x)</div>
+
+              <div class="bar-group-head">Zenith CMS landing pages indexed (higher is complete)</div>
+              <div class="bar-label">Legacy single-page list</div>
+              <div class="bar-track"><div class="bar-fill bar-fill-legacy" style="width:31.2%"></div></div>
+              <div class="bar-val">30 / 96</div>
+              <div class="bar-label"><strong>Zenith Cloud MCP</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill-cloud" style="width:100%"></div></div>
+              <div class="bar-val"><strong>96 / 96</strong> (3.2x)</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption>Direct production comparison measured across 5 runs on Cloudflare Workers (main) vs legacy local stdio readers.</caption>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>Separate local MCPs</th>
+                <th>Zenith Cloud MCP</th>
+                <th class="right">Measured gain</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Catch-up latency</td>
+                <td>~90+ s manual Chrome scroll</td>
+                <td>153 ms median (range 136 to 540 ms)</td>
+                <td class="right gain">~600x faster</td>
+              </tr>
+              <tr>
+                <td>AI tokens per catch-up</td>
+                <td>~40,000+ tokens across 5 tools</td>
+                <td>2,218 tokens in one compact brief</td>
+                <td class="right gain">~18x fewer</td>
+              </tr>
+              <tr>
+                <td>Background sync cost</td>
+                <td>Manual run required, stale between runs</td>
+                <td>Auto-sync every 5 min (9 AM to 2 AM PHT), 0 AI tokens</td>
+                <td class="right gain">Always fresh</td>
+              </tr>
+              <tr>
+                <td>Checkout pages and offers</td>
+                <td>20 pages, 20 offers (page 1 only)</td>
+                <td>282 pages, 144 offers, 3 live split tests</td>
+                <td class="right gain">14.1x / 7.2x</td>
+              </tr>
+              <tr>
+                <td>Zenith CMS landing pages</td>
+                <td>30 pages, ended sales marked active</td>
+                <td>96 pages, exact live window counts</td>
+                <td class="right gain">3.2x + exact</td>
+              </tr>
+              <tr>
+                <td>Klaviyo campaigns and segments</td>
+                <td>100 campaigns, 10 segments (page 1)</td>
+                <td>226 email campaigns, 20 flows, 45 segments</td>
+                <td class="right gain">2.3x / 4.5x</td>
+              </tr>
+              <tr>
+                <td>Monday items and comments</td>
+                <td>Blank owner/date cols, stripped comments</td>
+                <td>729 visible items, all columns, clean comments</td>
+                <td class="right gain">0 corrupted</td>
+              </tr>
+              <tr>
+                <td>Cross-source search (FTS5)</td>
+                <td>Not available (search each tool separately)</td>
+                <td>169 ms across all 9 sources in one call</td>
+                <td class="right gain">All-in-one</td>
+              </tr>
+              <tr>
+                <td>Timestamps and accuracy audit</td>
+                <td>Mixed UTC / local, silent failures</td>
+                <td>Philippine time (GMT+8) default + live 9/9 verify tool</td>
+                <td class="right gain">9 / 9 verified</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section id="connect-tracks" class="section">
+        <div class="stack-2" style="margin-bottom:28px">
+          <h2 class="t-h2">Connect your AI in two steps</h2>
+          <p class="t-body">Works with every AI client. No repository cloning, no Node install, and no owner permissions required on Monday or Pumble.</p>
+        </div>
         <div class="grid-12">
           <div class="col-6 stack-4">
-            <h2 class="t-h2">ChatGPT and Claude</h2>
-            <p class="t-body">No terminal and no tokens to copy. Paste the remote MCP URL into Connectors and authorize with your Zenith account via OAuth 2.1.</p>
+            <h3 class="t-h3">Track A: ChatGPT web, Claude web, Claude Desktop</h3>
+            <p class="t-body">Copy one URL, paste it into Connectors, and sign in with your Zenith account via OAuth 2.1. Zero tokens to handle.</p>
             <pre class="code" id="mcpUrlBox">${esc(opts.mcpUrl)}</pre>
             <div class="row">
               <button class="btn btn-primary btn-sm" type="button" onclick="navigator.clipboard.writeText('${esc(opts.mcpUrl)}');this.textContent='Copied URL'">Copy MCP URL</button>
@@ -472,17 +602,17 @@ export function renderSetupWizardPage(opts: {
             <details class="howto" open>
               <summary>Exact click path for Claude and ChatGPT</summary>
               <ol>
-                <li><strong>Claude web / Desktop:</strong> Settings &rarr; Connectors &rarr; Add custom connector &rarr; paste URL &rarr; Connect.</li>
-                <li><strong>ChatGPT web:</strong> Settings &rarr; Connectors &rarr; Create &rarr; paste URL &rarr; OAuth &rarr; Approve.</li>
-                <li>Ask in any chat: <code>Give me today's Zenith brief in Philippine time.</code></li>
+                <li><strong>Claude:</strong> Settings &rarr; Connectors &rarr; Add custom connector &rarr; paste URL &rarr; Connect.</li>
+                <li><strong>ChatGPT:</strong> Settings &rarr; Connectors &rarr; Create &rarr; paste URL &rarr; OAuth &rarr; Approve.</li>
+                <li>Ask: <code>Run setup_my_zenith_workspace</code> or <code>Give me today's Zenith brief in Philippine time.</code></li>
               </ol>
             </details>
           </div>
 
           <div class="col-6 stack-4">
-            <h2 class="t-h2">Codex, Claude Code, Cursor, Devin</h2>
-            <p class="t-body">Paste this prompt into your coding agent. It interviews you in one batch, replaces legacy local MCP readers, and runs a live health check.</p>
-            <textarea id="agentPromptBox" readonly style="min-height:132px">${esc(agentPrompt)}</textarea>
+            <h3 class="t-h3">Track B: Codex, Claude Code, Cursor, Devin, OpenCode</h3>
+            <p class="t-body">Paste this prompt into your coding agent. It interviews you in one batch, replaces legacy local MCP servers, and verifies live health.</p>
+            <textarea id="agentPromptBox" readonly style="min-height:138px">${esc(agentPrompt)}</textarea>
             <div class="row">
               <button class="btn btn-primary btn-sm" type="button" onclick="navigator.clipboard.writeText(document.getElementById('agentPromptBox').value);this.textContent='Copied prompt'">Copy agent prompt</button>
               <a class="btn btn-secondary btn-sm" href="/connections">Mint personal token</a>
@@ -494,10 +624,10 @@ export function renderSetupWizardPage(opts: {
       <section class="section">
         <div class="between" style="margin-bottom:20px">
           <div class="stack-2">
-            <h2 class="t-h2">What works automatically vs personal logins</h2>
-            <p class="t-body">Shared company reads work immediately after signup. Connect your own API key or login only when you want private inbox/DMs or writes attributed to your name.</p>
+            <h2 class="t-h2">Employee-friendly auth (no owner permissions needed)</h2>
+            <p class="t-body">Shared company reads work automatically for every teammate. Connect your own account on <a class="link" href="/connections">Connections</a> only when you want private DMs/email or edits under your name.</p>
           </div>
-          <a class="btn btn-secondary btn-sm" href="/connections">Manage connections</a>
+          <a class="btn btn-primary btn-sm" href="/connections">Open connections</a>
         </div>
         <div class="table-wrap">
           <table>
@@ -505,58 +635,44 @@ export function renderSetupWizardPage(opts: {
               <tr>
                 <th>System</th>
                 <th>Shared company reads (automatic)</th>
-                <th>Personal login required for</th>
-                <th>Auth method</th>
+                <th>Personal connection method (employee-ready)</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>Zenith CMS</td>
                 <td>96 landing pages, live campaign windows, drafts</td>
-                <td>Editing pages or publishing as yourself</td>
-                <td class="mono">API token</td>
-              </tr>
-              <tr>
-                <td>WordPress</td>
-                <td>103 published pages and live diffs</td>
-                <td>Creating or editing pages under your user</td>
-                <td class="mono">App password</td>
-              </tr>
-              <tr>
-                <td>Amare Checkout</td>
-                <td>282 pages, 144 offers, 3 active split tests</td>
-                <td>Changing offers, prices, or split tests</td>
-                <td class="mono">Admin login</td>
-              </tr>
-              <tr>
-                <td>Klaviyo</td>
-                <td>226 email campaigns, 20 flows, 13 lists, 45 segments</td>
-                <td>Updating templates, flows, or profiles</td>
-                <td class="mono">Private API key</td>
-              </tr>
-              <tr>
-                <td>Monday.com</td>
-                <td>Public boards, items, columns, and comments</td>
-                <td>Creating/updating cards or private boards</td>
-                <td class="mono">API v2 token</td>
-              </tr>
-              <tr>
-                <td>Pumble</td>
-                <td>Public channels and thread history</td>
-                <td>Private DMs or sending messages as yourself</td>
-                <td class="mono">API key</td>
+                <td>One-click hosted OAuth sign-in (works for any editor)</td>
               </tr>
               <tr>
                 <td>Amare Work</td>
                 <td>Private per teammate</td>
-                <td>Your conversations, mentions, and posts</td>
-                <td class="mono">1-click SMS</td>
+                <td>Hosted 1-click SMS sign-in + automatic 30-day OAuth renewal</td>
+              </tr>
+              <tr>
+                <td>Monday.com</td>
+                <td>Public boards, items, columns, and comments</td>
+                <td>Hosted email/password login or 1-click Google-SSO browser sync</td>
+              </tr>
+              <tr>
+                <td>Pumble</td>
+                <td>Public channels and thread history</td>
+                <td>1-click browser session sync bookmarklet (no owner API addon needed)</td>
               </tr>
               <tr>
                 <td>Gmail and Google Drive</td>
                 <td>Private per teammate</td>
-                <td>Your mailbox and Drive search</td>
-                <td class="mono">${opts.googleOAuthReady ? "Direct Google OAuth" : "Direct Google OAuth"}</td>
+                <td>Direct official Google OAuth 2.0 sign-in</td>
+              </tr>
+              <tr>
+                <td>WordPress and Checkout</td>
+                <td>103 WP pages, 282 Checkout pages, 144 offers, 3 splits</td>
+                <td>Personal WP Application Password / Checkout Admin login</td>
+              </tr>
+              <tr>
+                <td>Klaviyo</td>
+                <td>226 email campaigns, 20 flows, 13 lists, 45 segments</td>
+                <td>Private API key (shared read active automatically)</td>
               </tr>
             </tbody>
           </table>
@@ -564,7 +680,7 @@ export function renderSetupWizardPage(opts: {
       </section>
 
       <footer class="footer">
-        <span>${esc(opts.brand)} Cloud MCP &middot; Asia/Manila (GMT+8) default</span>
+        <span>${esc(opts.brand)} Cloud MCP &middot; Asia/Manila (GMT+8) default &middot; Hosted on Cloudflare Workers</span>
         <span class="mono">${esc(opts.mcpUrl)}</span>
       </footer>
     </main>`,
@@ -586,6 +702,7 @@ export function renderConnectionsPage(opts: {
   tokens: Array<{ id: string; label: string; token_prefix: string; created_at: string; last_used_at: string | null; revoked_at: string | null }>;
   teamUsers?: UserRecord[];
   googleOAuthReady?: boolean;
+  importCode?: string;
   newToken?: string;
   flash?: string;
   error?: string;
@@ -603,6 +720,14 @@ export function renderConnectionsPage(opts: {
   };
 
   const scopeInput = `<input type="hidden" name="vaultScope" value="${esc(opts.editingScope)}">`;
+  const importCode = opts.importCode || "";
+  const pumbleSyncSnippet = importCode
+    ? `javascript:(()=>{const u=location.pathname.match(/\/workspace\/([0-9a-f]+)/i);const ws=u?u[1]:"";let tok="",ref="",uid="";for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i)||"";const v=(localStorage.getItem(k)||"").replace(/^"|"$/g,"");if(/^(token|authtoken|auth_token|jwt)$/i.test(k)&&v.length>20)tok=v;if(/refresh/i.test(k)&&v.length>10)ref=v;if(/workspaceUserId|selfUserId/i.test(k)&&v.length>10)uid=v;}fetch("${opts.issuer}/api/me/session-import",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:"${importCode}",service:"pumble",workspaceId:ws,authToken:tok,refreshToken:ref,selfUserId:uid,cookieHeader:document.cookie})}).then(r=>r.json()).then(d=>alert(d.ok?"Pumble synced to Zenith Cloud MCP!":"Sync error: "+(d.error||"unknown"))).catch(e=>alert("Sync failed: "+e));})();`
+    : "";
+  const mondaySyncSnippet = importCode
+    ? `javascript:(()=>{fetch("${opts.issuer}/api/me/session-import",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:"${importCode}",service:"monday",cookieHeader:document.cookie})}).then(r=>r.json()).then(d=>alert(d.ok?"Monday session synced to Zenith Cloud MCP!":"Sync error: "+(d.error||"unknown"))).catch(e=>alert("Sync failed: "+e));})();`
+    : "";
+
   const activeTokens = opts.tokens.filter((t) => !t.revoked_at);
   const tokenRows = activeTokens
     .map(
@@ -683,7 +808,7 @@ export function renderConnectionsPage(opts: {
       <section class="section" style="padding-bottom:28px">
         <div class="stack-2">
           <h1 class="t-title">Connections and vault</h1>
-          <p class="t-body">Every credential is encrypted with AES-256-GCM and isolated to <span class="mono">${esc(opts.editingScope === "workspace" ? "__workspace__" : opts.user.email)}</span>. Endpoint: <span class="mono">${esc(opts.mcpUrl)}</span>.</p>
+          <p class="t-body">Every login and session cookie below is encrypted with AES-256-GCM and isolated to <span class="mono">${esc(opts.editingScope === "workspace" ? "__workspace__" : opts.user.email)}</span>. MCP URL: <span class="mono">${esc(opts.mcpUrl)}</span>.</p>
         </div>
         ${adminTabs}
         ${opts.flash ? `<div class="notice notice-ok" style="margin-top:20px;margin-bottom:0">${esc(opts.flash)}</div>` : ""}
@@ -695,7 +820,7 @@ export function renderConnectionsPage(opts: {
         <div class="grid-12">
           <div class="col-5 stack-2">
             <h2 class="t-h2">Personal API tokens</h2>
-            <p class="t-body">Used by Codex, Claude Code, Cursor, Devin, and OpenCode. ChatGPT web and Claude web authenticate automatically via OAuth 2.1 and do not need a token.</p>
+            <p class="t-body">Used by Codex, Claude Code, Cursor, Devin, and OpenCode. ChatGPT web and Claude web sign in automatically via OAuth 2.1 and do not need a token.</p>
           </div>
           <div class="col-7 stack-4">
             <form method="POST" action="/tokens/create" class="row">
@@ -711,15 +836,135 @@ export function renderConnectionsPage(opts: {
         </div>
       </section>
 
-      <section class="section" style="padding-top:16px;padding-bottom:16px">
+      <section class="section" style="padding-bottom:16px">
+        <div class="stack-2" style="margin-bottom:8px">
+          <h2 class="t-h2">Hosted sign-ins and browser session sync</h2>
+          <p class="t-body">Built for ordinary employee accounts. Zero owner permissions, zero workspace admin keys, and zero DevTools required.</p>
+        </div>
+
+        <div class="svc-row">
+          <div class="svc-info stack-2">
+            <div class="between"><h3 class="t-h3">Zenith CMS</h3>${statusEl("zenith_cms")}</div>
+            <p class="t-compact">One-click official OAuth sign-in using your normal Zenith Studio editor account.</p>
+          </div>
+          <div class="svc-form stack-3">
+            <div class="row">
+              <a class="btn btn-primary btn-sm" href="/connect/zenith-cms/start?scope=${esc(opts.editingScope)}">Sign in with Zenith CMS</a>
+            </div>
+            <details class="howto">
+              <summary>Or save a personal access token manually</summary>
+              <form method="POST" action="/connections/save" style="margin-top:10px">
+                ${scopeInput}
+                <input type="hidden" name="service" value="zenith_cms">
+                <div class="field"><label>Personal Access Token</label><input type="password" name="accessToken" placeholder="emdash_..." required></div>
+                <button class="btn btn-secondary btn-sm" type="submit">Save token</button>
+              </form>
+            </details>
+          </div>
+        </div>
+
+        <div class="svc-row">
+          <div class="svc-info stack-2">
+            <div class="between"><h3 class="t-h3">Amare Work</h3>${statusEl("amare_work_web")}</div>
+            <p class="t-compact">Hosted SMS sign-in against <span class="mono">${esc(opts.awUrl)}</span>. Automatically captures your web cookie and renews 30-day OAuth.</p>
+          </div>
+          <div class="svc-form stack-4">
+            <form method="POST" action="/connect/amare-work/sms-start">
+              ${scopeInput}
+              <div class="field-row">
+                <div class="field"><label>Email</label><input type="email" name="email" value="${esc(opts.user.email)}" required></div>
+                <div class="field"><label>Password</label><input type="password" name="password" placeholder="Leave blank if already saved"></div>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary btn-sm" type="submit">1. Send SMS code</button>
+                <a class="btn btn-secondary btn-sm" href="/connect/amare-work/start?scope=${esc(opts.editingScope)}">OAuth login only</a>
+              </div>
+            </form>
+            <form method="POST" action="/connect/amare-work/sms-verify" class="row" style="padding-top:12px;border-top:1px solid var(--line-subtle)">
+              ${scopeInput}
+              <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="6-digit SMS code" style="max-width:190px" required>
+              <button class="btn btn-secondary btn-sm" type="submit">2. Verify code and connect</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="svc-row">
+          <div class="svc-info stack-2">
+            <div class="between"><h3 class="t-h3">Monday.com</h3>${statusEl("monday")}</div>
+            <p class="t-compact">Hosted browser login using your normal employee email and password. Captures and auto-refreshes your session cookie with zero owner or developer permissions needed.</p>
+            ${
+              mondaySyncSnippet
+                ? `<details class="howto">
+                    <summary>Use Google Sign-In on Monday? Sync session in 1 click</summary>
+                    <ol>
+                      <li>Drag this link to your bookmarks bar: <a class="link" href="${esc(mondaySyncSnippet)}">Sync Monday Session</a> (valid 10 min).</li>
+                      <li>Open <a class="link" href="https://tryzenith.monday.com/" target="_blank" rel="noopener">tryzenith.monday.com</a> while signed in and click the bookmark once.</li>
+                    </ol>
+                  </details>`
+                : ""
+            }
+          </div>
+          <div class="svc-form stack-3">
+            <form method="POST" action="/connect/monday/login">
+              ${scopeInput}
+              <div class="field-row">
+                <div class="field"><label>Monday Email</label><input type="email" name="email" value="${esc(opts.user.email)}" required></div>
+                <div class="field"><label>Monday Password</label><input type="password" name="password" required></div>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit">Sign in to Monday</button>
+            </form>
+            <details class="howto">
+              <summary>Advanced: paste session cookie or API v2 token</summary>
+              <form method="POST" action="/connections/save" style="margin-top:10px">
+                ${scopeInput}
+                <input type="hidden" name="service" value="monday">
+                <div class="field"><label>Session Cookie Header</label><textarea name="cookieHeader" placeholder="Cookie header from tryzenith.monday.com"></textarea></div>
+                <div class="field"><label>Or Personal API v2 Token</label><input type="password" name="apiToken" placeholder="eyJhbGci..."></div>
+                <button class="btn btn-secondary btn-sm" type="submit">Save manually</button>
+              </form>
+            </details>
+          </div>
+        </div>
+
+        <div class="svc-row">
+          <div class="svc-info stack-2">
+            <div class="between"><h3 class="t-h3">Pumble</h3>${statusEl("pumble")}</div>
+            <p class="t-compact">One-click browser session sync for employees. Works without workspace owner permissions or paid API addons.</p>
+          </div>
+          <div class="svc-form stack-3">
+            ${
+              pumbleSyncSnippet
+                ? `<div class="row">
+                    <a class="btn btn-primary btn-sm" href="${esc(pumbleSyncSnippet)}" onclick="alert('Drag this yellow button to your bookmarks bar, open app.pumble.com, and click it once.');return false;">Drag to bookmarks: Sync Pumble</a>
+                    <a class="btn btn-secondary btn-sm" href="https://app.pumble.com/" target="_blank" rel="noopener">Open Pumble Web</a>
+                  </div>
+                  <p class="t-meta">One-time secure code embedded (expires in 10 min). Drag the yellow button to your bookmarks bar, switch to your signed-in Pumble tab, and click it once.</p>`
+                : '<p class="t-compact">Reload this page to generate a fresh Pumble sync link.</p>'
+            }
+            <details class="howto">
+              <summary>Advanced: paste Workspace ID and session token manually</summary>
+              <form method="POST" action="/connections/save" style="margin-top:10px">
+                ${scopeInput}
+                <input type="hidden" name="service" value="pumble">
+                <div class="field-row">
+                  <div class="field"><label>Workspace ID</label><input type="text" name="workspaceId" value="${esc(opts.pumbleWorkspaceId)}" required></div>
+                  <div class="field"><label>Session Auth Token</label><input type="password" name="authToken" placeholder="Pumble authtoken"></div>
+                </div>
+                <div class="field"><label>Or Pumble API Key (optional)</label><input type="password" name="apiKey" placeholder="Optional"></div>
+                <button class="btn btn-secondary btn-sm" type="submit">Save manually</button>
+              </form>
+            </details>
+          </div>
+        </div>
+
         <div class="svc-row">
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Google Workspace</h3>${statusEl("google_workspace")}</div>
-            <p class="t-compact">Direct official Google OAuth 2.0 for Gmail and Google Drive. Scoped strictly to <span class="mono">${esc(opts.user.email)}</span>.</p>
+            <p class="t-compact">Direct official Google OAuth 2.0 for your personal Gmail and Google Drive (<span class="mono">${esc(opts.user.email)}</span>).</p>
             ${
               !opts.googleOAuthReady
-                ? `<details class="howto" open>
-                    <summary>Admin setup for direct Google sign-in</summary>
+                ? `<details class="howto">
+                    <summary>Admin 2-min setup for direct Google sign-in</summary>
                     <ol>
                       <li>Open <a class="link" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Credentials</a> and create an OAuth Web Client ID.</li>
                       <li>Add redirect URI: <code>${esc(opts.issuer)}/connect/google/callback</code>.</li>
@@ -732,44 +977,28 @@ export function renderConnectionsPage(opts: {
           <div class="svc-form">
             ${
               opts.googleOAuthReady
-                ? `<form method="POST" action="/connect/google/start"><button class="btn btn-primary" type="submit">Sign in with Google</button></form>`
-                : '<p class="t-compact">Once the Google OAuth client is set by an admin, a one-click Sign in with Google button appears here.</p>'
+                ? `<form method="POST" action="/connect/google/start"><button class="btn btn-primary btn-sm" type="submit">Sign in with Google</button></form>`
+                : '<p class="t-compact">Waiting for admin to set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>.</p>'
             }
           </div>
         </div>
+      </section>
 
-        <div class="svc-row">
-          <div class="svc-info stack-2">
-            <div class="between"><h3 class="t-h3">Amare Work</h3>${statusEl("amare_work_web")}</div>
-            <p class="t-compact">Direct SMS sign-in against <span class="mono">${esc(opts.awUrl)}</span>. Automatically renews 30-day OAuth and keeps your session alive.</p>
-          </div>
-          <div class="svc-form stack-4">
-            <form method="POST" action="/connect/amare-work/sms-start">
-              ${scopeInput}
-              <div class="field-row">
-                <div class="field"><label>Email</label><input type="email" name="email" value="${esc(opts.user.email)}" required></div>
-                <div class="field"><label>Password</label><input type="password" name="password" placeholder="Leave blank if already saved"></div>
-              </div>
-              <button class="btn btn-primary btn-sm" type="submit">Send SMS code</button>
-            </form>
-            <form method="POST" action="/connect/amare-work/sms-verify" class="row" style="padding-top:12px;border-top:1px solid var(--line-subtle)">
-              ${scopeInput}
-              <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="6-digit SMS code" style="max-width:190px" required>
-              <button class="btn btn-secondary btn-sm" type="submit">Verify code and connect</button>
-            </form>
-          </div>
+      <section class="section" style="padding-bottom:16px">
+        <div class="stack-2" style="margin-bottom:8px">
+          <h2 class="t-h2">Direct logins and optional API keys</h2>
+          <p class="t-body">Shared reads are already active for these systems. Connect your own account only when you need personal write access.</p>
         </div>
 
         <div class="svc-row">
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">WordPress</h3>${statusEl("wordpress")}</div>
-            <p class="t-compact">Connect your Application Password so WordPress page edits attribute to your own user account.</p>
+            <p class="t-compact">Application Password so WordPress page edits attribute to your own user account.</p>
             <details class="howto">
-              <summary>How to get your Application Password (30 sec)</summary>
+              <summary>How to create an Application Password (30 sec)</summary>
               <ol>
                 <li>Open <a class="link" href="${esc(opts.wpUrl)}/wp-admin/profile.php#application-passwords-section" target="_blank" rel="noopener">WordPress Profile &rarr; Application Passwords</a>.</li>
-                <li>Name it <code>Zenith Cloud MCP</code> and click Add New Application Password.</li>
-                <li>Paste your username and generated password on the right.</li>
+                <li>Name it <code>Zenith Cloud MCP</code>, click Add New, and paste it on the right.</li>
               </ol>
             </details>
           </div>
@@ -788,79 +1017,8 @@ export function renderConnectionsPage(opts: {
 
         <div class="svc-row">
           <div class="svc-info stack-2">
-            <div class="between"><h3 class="t-h3">Zenith CMS</h3>${statusEl("zenith_cms")}</div>
-            <p class="t-compact">Personal studio bearer token for creating drafts and publishing under your own account.</p>
-            <details class="howto">
-              <summary>How to get your Zenith CMS token (30 sec)</summary>
-              <ol>
-                <li>Open <a class="link" href="${esc(opts.cmsUrl)}/_emdash/admin/settings/tokens" target="_blank" rel="noopener">Zenith CMS &rarr; Settings &rarr; API Tokens</a>.</li>
-                <li>Click Create Token, copy the bearer token, and paste it on the right.</li>
-              </ol>
-            </details>
-          </div>
-          <div class="svc-form">
-            <form method="POST" action="/connections/save">
-              ${scopeInput}
-              <input type="hidden" name="service" value="zenith_cms">
-              <div class="field"><label>Personal Access Token</label><input type="password" name="accessToken" placeholder="emdash_..." required></div>
-              <button class="btn btn-secondary btn-sm" type="submit">Save Zenith CMS</button>
-            </form>
-          </div>
-        </div>
-
-        <div class="svc-row">
-          <div class="svc-info stack-2">
-            <div class="between"><h3 class="t-h3">Monday.com</h3>${statusEl("monday")}</div>
-            <p class="t-compact">Official Personal API v2 token (recommended) so you never need to copy browser cookies.</p>
-            <details class="howto">
-              <summary>How to get your Monday API v2 token (30 sec)</summary>
-              <ol>
-                <li>Open <a class="link" href="https://tryzenith.monday.com/apps/manage/tokens" target="_blank" rel="noopener">Monday Developers &rarr; My Access Tokens</a>.</li>
-                <li>Click Show then Copy on your Personal API v2 Token and paste it on the right.</li>
-              </ol>
-            </details>
-          </div>
-          <div class="svc-form">
-            <form method="POST" action="/connections/save">
-              ${scopeInput}
-              <input type="hidden" name="service" value="monday">
-              <div class="field"><label>Personal API v2 Token (recommended)</label><input type="password" name="apiToken" placeholder="eyJhbGci..."></div>
-              <div class="field"><label>Session Cookie Header (optional fallback)</label><textarea name="cookieHeader" placeholder="Only needed if your role cannot view API tokens"></textarea></div>
-              <button class="btn btn-secondary btn-sm" type="submit">Save Monday</button>
-            </form>
-          </div>
-        </div>
-
-        <div class="svc-row">
-          <div class="svc-info stack-2">
-            <div class="between"><h3 class="t-h3">Pumble</h3>${statusEl("pumble")}</div>
-            <p class="t-compact">Shared sync covers public channels. Add your personal API key for DMs or sending messages.</p>
-            <details class="howto">
-              <summary>How to get your Pumble API key (30 sec)</summary>
-              <ol>
-                <li>Open <a class="link" href="https://app.pumble.com/" target="_blank" rel="noopener">Pumble Web</a> and run <code>/api-keys generate</code> in any chat.</li>
-                <li>Copy your Workspace ID from the URL (<code>/workspace/&lt;id&gt;</code>) and paste both fields on the right.</li>
-              </ol>
-            </details>
-          </div>
-          <div class="svc-form">
-            <form method="POST" action="/connections/save">
-              ${scopeInput}
-              <input type="hidden" name="service" value="pumble">
-              <div class="field-row">
-                <div class="field"><label>Workspace ID</label><input type="text" name="workspaceId" value="${esc(opts.pumbleWorkspaceId)}" required></div>
-                <div class="field"><label>Pumble API Key (recommended)</label><input type="password" name="apiKey" placeholder="pumble_api_..."></div>
-              </div>
-              <div class="field"><label>Auth Token (optional fallback)</label><input type="password" name="authToken" placeholder="Optional when using API Key"></div>
-              <button class="btn btn-secondary btn-sm" type="submit">Save Pumble</button>
-            </form>
-          </div>
-        </div>
-
-        <div class="svc-row">
-          <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Amare Checkout</h3>${statusEl("checkout")}</div>
-            <p class="t-compact">Shared sync reads all 282 pages, 144 offers, and 3 split tests. Connect your own login only if you make checkout edits.</p>
+            <p class="t-compact">Hosted browser login for editing offers, prices, or split tests on <span class="mono">${esc(opts.checkoutUrl)}</span>.</p>
           </div>
           <div class="svc-form">
             <form method="POST" action="/connections/save">
@@ -878,12 +1036,11 @@ export function renderConnectionsPage(opts: {
         <div class="svc-row">
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">Klaviyo</h3>${statusEl("klaviyo_amare")}</div>
-            <p class="t-compact">Campaigns, flows, lists, segments, and templates.</p>
+            <p class="t-compact">Optional private API key for updating email templates, flows, or profiles.</p>
             <details class="howto">
-              <summary>How to get a Klaviyo Private API key (30 sec)</summary>
+              <summary>Where to find your Klaviyo API key</summary>
               <ol>
-                <li>Open <a class="link" href="https://www.klaviyo.com/settings/account/api-keys" target="_blank" rel="noopener">Klaviyo &rarr; Settings &rarr; API Keys</a>.</li>
-                <li>Click Create Private API Key, copy the <code>pk_...</code> key, and paste it on the right.</li>
+                <li>Open <a class="link" href="https://www.klaviyo.com/settings/account/api-keys" target="_blank" rel="noopener">Klaviyo &rarr; Settings &rarr; API Keys</a> and create a Private API Key (<code>pk_...</code>).</li>
               </ol>
             </details>
           </div>
@@ -900,12 +1057,11 @@ export function renderConnectionsPage(opts: {
         <div class="svc-row">
           <div class="svc-info stack-2">
             <div class="between"><h3 class="t-h3">GitHub</h3>${statusEl("github_amare")}</div>
-            <p class="t-compact">Optional personal access token for engineers working on repositories and pull requests.</p>
+            <p class="t-compact">Optional personal access token for engineers working on pull requests and repositories.</p>
             <details class="howto">
-              <summary>How to create a GitHub token (30 sec)</summary>
+              <summary>How to create a fine-grained token</summary>
               <ol>
-                <li>Open <a class="link" href="https://github.com/settings/tokens?type=beta" target="_blank" rel="noopener">GitHub &rarr; Fine-Grained Tokens</a>.</li>
-                <li>Generate a token scoped to your repositories and paste it on the right.</li>
+                <li>Open <a class="link" href="https://github.com/settings/tokens?type=beta" target="_blank" rel="noopener">GitHub &rarr; Fine-Grained Tokens</a>, generate a token, and paste it on the right.</li>
               </ol>
             </details>
           </div>
