@@ -1,6 +1,7 @@
 # Team Onboarding Guide: Zenith Cloud MCP
 
 Live production endpoints:
+- **2-Minute Setup Wizard**: `https://zenith-auth.getmysched.workers.dev/setup`
 - **Auth & Connections Portal**: `https://zenith-auth.getmysched.workers.dev`
 - **Remote MCP Server URL**: `https://zenith-mcp.getmysched.workers.dev/mcp`
 
@@ -10,10 +11,11 @@ Live production endpoints:
 
 ## Step 1 (Everyone): Create your account (1 minute)
 
-1. Open `https://zenith-auth.getmysched.workers.dev/signup`.
+1. Open `https://zenith-auth.getmysched.workers.dev/setup` (or go straight to `/signup`).
 2. Sign up with your `@amaregroup.ph` email and a strong password (10+ characters).
 3. Right away you have read access to all shared Zenith company data (WordPress, Zenith CMS, Checkout split tests, Klaviyo, public Monday boards, public Pumble channels).
 4. Optional: on `/connections`, connect any personal accounts you want your AI to write with or read privately (Amare Work 1-click SMS, your WordPress Application Password, your Zenith CMS token, or your personal Monday/Pumble login).
+5. Once connected to Claude, ChatGPT, Codex, Cursor, or Devin, just say **"Help me set up my Zenith workspace"** (or run the built-in `setup_my_zenith_workspace` prompt). Your AI calls `zenith_onboarding_guide`, asks you 3 quick multiple-choice questions in one batch, and finishes setup for your role automatically.
 
 ---
 

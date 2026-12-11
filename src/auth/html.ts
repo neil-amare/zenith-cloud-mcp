@@ -146,6 +146,85 @@ export function renderConsentPage(opts: {
   opts.headers.forEach((v, k) => resp.headers.append(k, v));
   return resp;
 }
+export function renderSetupWizardPage(opts: {
+  brand: string;
+  issuer: string;
+  mcpUrl: string;
+  user: UserRecord | null;
+  vault: VaultSummary[];
+  composioEnabled: boolean;
+}): Response {
+  const connectedPersonal = opts.vault.filter((v) => v.connected && v.scope === "personal").map((v) => v.service);
+  const connectedShared = opts.vault.filter((v) => v.connected && v.scope === "workspace").map((v) => v.service);
+  const agentPrompt = [
+    `Set up ${opts.brand} Cloud MCP for me using ${opts.mcpUrl} (Auth portal: ${opts.issuer}).`,
+    `Before changing any files, ask me in ONE short interactive batch of multiple-choice questions:`,
+    `1) Which AI tools I use (Claude Desktop/web, ChatGPT web, Codex, Claude Code, Cursor, Devin, OpenCode).`,
+    `2) Whether I only need shared Zenith reads (already ready) or also want to connect my personal logins for writes and private DMs/Gmail/Drive.`,
+    `3) Whether to remove my old legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) and clean up old local profile folders.`,
+    `Then walk me through connecting in under 2 minutes, never print any tokens, and finish by running zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
+  ].join("\n");
+
+  return pageShell(
+    `Quick Setup Wizard | ${opts.brand} Cloud MCP`,
+    `<div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <h1>${esc(opts.brand)} Cloud MCP Setup (2 Minutes)</h1>
+          <p>Nothing to clone or build. Pick your AI tool below, connect once, and your agent immediately knows every Zenith campaign, page, split test, board, and channel in Philippine time.</p>
+        </div>
+        <div class="row">
+          ${opts.user ? `<a class="btn" href="/connections">Open Connections (${esc(opts.user.email)})</a>` : `<a class="btn" href="/signup?next=/setup">1. Create @amaregroup.ph Account</a><a class="btn secondary" href="/login?next=/setup">Sign In</a>`}
+        </div>
+      </div>
+      ${
+        opts.user
+          ? `<div class="okbox">Signed in as <strong>${esc(opts.user.email)}</strong>. Shared company sources ready: <strong>${connectedShared.length}</strong> | Your personal logins connected: <strong>${connectedPersonal.length}</strong>.</div>`
+          : `<div class="err">Step 1: Click <strong>Create @amaregroup.ph Account</strong> above so your AI tool can sign in under your own name.</div>`
+      }
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Option 1: ChatGPT Web / Claude Web / Claude Desktop (Zero CLI)</h2>
+        <p>No terminal, no tokens to copy. Just paste this single URL into your connector settings and click Connect:</p>
+        <pre id="mcpUrlBox">${esc(opts.mcpUrl)}</pre>
+        <div class="row" style="margin-top:8px">
+          <button class="btn" type="button" onclick="navigator.clipboard.writeText('${esc(opts.mcpUrl)}');this.textContent='Copied URL!'">Copy MCP URL</button>
+        </div>
+        <p style="margin-top:12px"><strong>Claude:</strong> Settings &rarr; Connectors &rarr; Add custom connector &rarr; paste URL &rarr; sign in.<br><strong>ChatGPT:</strong> Settings &rarr; Connectors &rarr; Create &rarr; paste URL &rarr; OAuth sign in.</p>
+      </div>
+
+      <div class="card">
+        <h2>Option 2: Codex / Claude Code / Cursor / Devin (1-Paste Agent Prompt)</h2>
+        <p>Paste this into your AI coding agent. It will grill you with 3 quick choices, wire up the cloud MCP, remove old local MCPs, and verify everything live:</p>
+        <textarea id="agentPromptBox" readonly style="min-height:150px">${esc(agentPrompt)}</textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('agentPromptBox').value);this.textContent='Copied Prompt!'">Copy Agent Setup Prompt</button>
+          <a class="btn secondary" href="/connections">Mint Personal Token</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Step 2 (Optional): Connect Your Personal Accounts</h2>
+      <p>Shared company reads (CMS, WordPress, Checkout, Klaviyo, public Monday, public Pumble) already work automatically. Connect your own accounts on <a href="/connections" style="color:var(--gold)">/connections</a> if you want your AI to also read your private inbox/DMs or make edits under your own name:</p>
+      <div class="row" style="margin-top:10px">
+        ${opts.composioEnabled ? '<a class="btn" href="/connections">Connect Gmail &amp; Google Drive (1-Click)</a>' : ""}
+        <a class="btn secondary" href="/connections">Connect Amare Work (1-Click SMS)</a>
+        <a class="btn secondary" href="/connections">Connect WordPress / CMS / Monday / Pumble</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Step 3: First Things to Ask Your AI</h2>
+      <pre>1. "Run zenith_onboarding_guide and help me finish setting up my Zenith tools."
+2. "Give me today's Zenith brief in Philippine time."
+3. "Search everything for Core Body Lotion."
+4. "Check zenith_sync_verify to confirm all 9 sources are live and accurate."</pre>
+    </div>`,
+  );
+}
 
 export function renderConnectionsPage(opts: {
   brand: string;
@@ -240,7 +319,10 @@ export function renderConnectionsPage(opts: {
           <h1>${esc(opts.brand)} Cloud MCP Connections</h1>
           <p>Signed in as <strong>${esc(opts.user.email)}</strong> (${esc(opts.user.role)}). Your personal vault is AES-256-GCM encrypted and isolated to your account.</p>
         </div>
-        <form method="POST" action="/logout"><button class="btn secondary" type="submit">Sign Out</button></form>
+        <div class="row">
+          <a class="btn secondary" href="/setup">Quick Setup Wizard</a>
+          <form method="POST" action="/logout" style="margin:0"><button class="btn secondary" type="submit">Sign Out</button></form>
+        </div>
       </div>
       ${adminTabs}
       ${opts.flash ? `<div class="okbox">${esc(opts.flash)}</div>` : ""}

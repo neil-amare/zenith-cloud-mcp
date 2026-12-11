@@ -26,7 +26,7 @@ import {
 } from "../shared/users.js";
 import { getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
 import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareWork.js";
-import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderSignupPage } from "./html.js";
+import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
 
 export interface AuthEnv {
   BRAND_NAME?: string;
@@ -153,6 +153,20 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     if (url.pathname === "/health") {
       return Response.json({ ok: true, service: "zenith-cloud-mcp-auth", multiUser: true, issuer: this.env.ISSUER });
+    }
+
+    // Public turnkey setup wizard (no login required to see instructions; personalizes once signed in)
+    if (url.pathname === "/setup" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      const vault = await listVaultSummaries(this.env.DB, user ? user.id : WORKSPACE_USER_ID);
+      return renderSetupWizardPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        user,
+        vault,
+        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
+      });
     }
 
     if (url.pathname === "/oauth/client-metadata.json") {

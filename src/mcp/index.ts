@@ -138,10 +138,96 @@ function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Pr
     { name: "zenith-cloud-mcp", version: "1.0.0" },
     {
       instructions:
-        "Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
+        [
+          "You are connected to Zenith Cloud MCP, the official always-on workspace gateway covering 9 Zenith sources (Pumble, Monday, Amare Work, Zenith CMS, WordPress, Amare Checkout, Klaviyo, Gmail, Google Drive).",
+          "TIMEZONE RULE: Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
+          "FAST CATCH-UP: Start catch-up or status questions with zenith_latest_brief (compact, ~150ms) and zenith_search_all for cross-source lookup. Run zenith_sync_verify if the user asks whether data is accurate.",
+          "ONBOARDING RULE: If the user asks how to set up Zenith Cloud MCP, or if any tool returns a 'Connect your personal ... at /connections' error, call zenith_onboarding_guide first and ask the user in ONE short interactive batch of multiple-choice questions which personal tools they want to connect and whether to remove any legacy local MCP servers.",
+          "WRITES & PRIVACY: Shared company reads work automatically. Personal writes (WordPress, CMS, Monday, Pumble, Checkout) and private DMs/Gmail/Drive use the user's own connected credentials at " + env.AUTH_SERVER_URL + "/connections.",
+        ].join(" "),
     },
   );
   const reg = createRegistrar(server, env.DB, ctxActor.actor, waitUntil);
+
+  // Built-in MCP Prompt so ChatGPT / Claude / Codex / Cursor users can invoke /setup_my_zenith_workspace directly
+  server.registerPrompt(
+    "setup_my_zenith_workspace",
+    {
+      title: "Set up my Zenith Cloud MCP workspace",
+      description: "Interactive onboarding interview that checks what is already connected for you, grills you in one short batch on what you need, and sets up your AI tools with zero manual guesswork.",
+    },
+    async () => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              "Help me set up Zenith Cloud MCP for my role on the Zenith team.",
+              "Step 1: Call zenith_onboarding_guide right now to inspect my connected shared and personal services.",
+              "Step 2: Ask me in ONE short interactive batch of multiple-choice questions:",
+              "  - What my role is (Marketing/Copy, Media Buying/Funnel Ops, Design, or Engineering)",
+              "  - Which personal accounts I want to connect (Gmail/Drive, Amare Work, WordPress, Zenith CMS, Monday, Pumble) vs sticking to shared reads",
+              "  - If I am on a coding agent, whether you should also clean up my old legacy local MCP servers.",
+              "Step 3: Give me exact 1-click links for only the services I picked, then run zenith_latest_brief in Philippine time (Asia/Manila, GMT+8) to prove everything works.",
+            ].join("\n"),
+          },
+        },
+      ],
+    }),
+  );
+
+  reg(
+    "zenith_onboarding_guide",
+    "gateway",
+    "Inspect what is already connected for the current teammate (shared reads vs personal logins), return missing connections, exact portal links, and a ready-to-ask interactive onboarding checklist so any AI agent can guide setup in one batch.",
+    {},
+    async () => {
+      const [vault, syncStates] = await Promise.all([
+        listVaultSummaries(env.DB, ctxActor.userId),
+        listAllSyncStates(env.DB),
+      ]);
+      const sharedReady = vault.filter((v) => v.connected && v.scope === "workspace").map((v) => v.service);
+      const personalReady = vault.filter((v) => v.connected && v.scope === "personal").map((v) => v.service);
+      const missingPersonal = vault.filter((v) => v.scope !== "personal").map((v) => v.service);
+      const healthySources = syncStates.filter((s) => s.status === "complete").map((s) => s.source);
+      return {
+        user: { userId: ctxActor.userId, email: ctxActor.email ?? null, role: ctxActor.role },
+        urls: {
+          setupWizard: `${env.AUTH_SERVER_URL}/setup`,
+          connectionsPortal: `${env.AUTH_SERVER_URL}/connections`,
+          mcpEndpoint: env.MCP_SERVER_URL,
+        },
+        sharedReadsReady: sharedReady,
+        personalAccountsConnected: personalReady,
+        optionalPersonalToConnect: missingPersonal,
+        healthySyncedSources: healthySources,
+        recommendedQuestionsToAskUser: [
+          {
+            id: "role",
+            question: "What is your main role on the Zenith team?",
+            options: ["Marketing / Copywriting", "Media Buying / Funnel Ops", "Engineering / Dev", "Leadership / Strategy"],
+          },
+          {
+            id: "write_access",
+            question: "Do you want your AI to only read shared Zenith updates, or also edit/post under your own account?",
+            options: ["Read shared data + connect my Gmail/Drive/Amare Work (Recommended)", "Shared company reads only (no extra logins)", "Full read + write on all my tools"],
+          },
+          {
+            id: "legacy_cleanup",
+            question: "If you used older local Zenith MCP tools on this computer, should I remove them and switch everything to Zenith Cloud MCP?",
+            options: ["Yes, replace legacy local MCPs (Recommended)", "No, this is a fresh setup / web client only"],
+          },
+        ],
+        quickStartCommands: {
+          catchUp: "Call zenith_latest_brief({ hours: 24 })",
+          searchAll: "Call zenith_search_all({ query: '...' })",
+          verifyAccuracy: "Call zenith_sync_verify({})",
+        },
+      };
+    },
+    true,
+  );
 
   const deps = createEngineDeps(env, ctxActor.userId);
   const cf = new CloudflareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
