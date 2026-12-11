@@ -59,7 +59,7 @@ export function registerIntelligenceTools(
         tasks.push(
           (async () => {
             try {
-              let ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length);
+              let ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length, actorUserId);
               if (ftsRows.length === 0) {
                 // Self-heal if FTS table is empty OR an earlier rebuild crashed mid-flight (SE-11, SE-31)
                 const [ftsCount, rebuildState] = await Promise.all([
@@ -68,7 +68,7 @@ export function registerIntelligenceTools(
                 ]);
                 if (!ftsCount?.c || rebuildState?.payload?.status === "in_progress") {
                   await rebuildFtsFromStore(deps.db);
-                  ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length);
+                  ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length, actorUserId);
                 }
               }
               const seenPerSrc = new Map<string, number>();
@@ -404,12 +404,12 @@ export function registerIntelligenceTools(
       const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap] = await Promise.all([
         listAllSyncStates(deps.db),
         deps.db
-          .prepare("SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE ts >= ?1 ORDER BY ts DESC LIMIT 60")
-          .bind(sinceIso)
+          .prepare("SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE owner_user_id IN (?1, ?2) AND ts >= ?3 ORDER BY ts DESC LIMIT 60")
+          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso)
           .all<{ ts: string; source: string; kind: string; ref_id: string; container: string; actor: string; title: string; summary: string; link: string | null }>(),
         deps.db
-          .prepare("SELECT COUNT(*) as c FROM change_feed WHERE ts >= ?1")
-          .bind(sinceIso)
+          .prepare("SELECT COUNT(*) as c FROM change_feed WHERE owner_user_id IN (?1, ?2) AND ts >= ?3")
+          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso)
           .first<{ c: number }>(),
         deps.pumble.messagesSince(sinceMs, 40),
         deps.monday.itemsSince(sinceIso, 30),
@@ -671,6 +671,7 @@ export function registerIntelligenceTools(
         await upsertOpenAsks(deps.db, [
           {
             id,
+            ownerUserId: actorUserId,
             source: a.source || "manual",
             sourceRef: a.sourceRef,
             askText: a.askText,
@@ -686,8 +687,8 @@ export function registerIntelligenceTools(
         if (!a.id) throw new Error("id is required to clear an open ask");
         const now = new Date().toISOString();
         await deps.db
-          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?1, updated_at = ?1 WHERE id = ?2")
-          .bind(now, a.id)
+          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?1, updated_at = ?1 WHERE id = ?2 AND owner_user_id IN (?3, ?4)")
+          .bind(now, a.id, actorUserId, WORKSPACE_USER_ID)
           .run();
         return { ok: true, id: a.id, status: "cleared", clearedAt: now };
       }
@@ -695,8 +696,8 @@ export function registerIntelligenceTools(
       const lim = a.limit ?? 40;
       const rows =
         st === "all"
-          ? await deps.db.prepare("SELECT * FROM open_asks ORDER BY updated_at DESC LIMIT ?1").bind(lim).all()
-          : await deps.db.prepare("SELECT * FROM open_asks WHERE status = ?1 ORDER BY updated_at DESC LIMIT ?2").bind(st, lim).all();
+          ? await deps.db.prepare("SELECT * FROM open_asks WHERE owner_user_id IN (?1, ?2) ORDER BY updated_at DESC LIMIT ?3").bind(actorUserId, WORKSPACE_USER_ID, lim).all()
+          : await deps.db.prepare("SELECT * FROM open_asks WHERE owner_user_id IN (?1, ?2) AND status = ?3 ORDER BY updated_at DESC LIMIT ?4").bind(actorUserId, WORKSPACE_USER_ID, st, lim).all();
       return { count: rows.results.length, asks: rows.results };
     },
   );

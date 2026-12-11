@@ -28,6 +28,7 @@ import {
 } from "./intelligence.js";
 import { acquireD1Lock, releaseD1Lock } from "./locks.js";
 import { attachPhTimestamps, formatPhDateStamp, formatPhTime, formatRelativeAge } from "./timePh.js";
+import { WORKSPACE_USER_ID } from "./users.js";
 
 export type SyncSourceName =
   | "pumble"
@@ -1289,18 +1290,20 @@ export async function rebuildCloudDigest(deps: SyncEngineDeps, hours = 24) {
   const [states, feedRows, feedTotalRow, openAsks, openAsksTotalRow, chkDiff, cmsSnap, klavSnap, wpDiff] = await Promise.all([
     listAllSyncStates(deps.db),
     deps.db
-      .prepare("SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE ts >= ?1 ORDER BY ts DESC LIMIT 80")
-      .bind(sinceIso)
+      .prepare("SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE owner_user_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 80")
+      .bind(WORKSPACE_USER_ID, sinceIso)
       .all<{ ts: string; source: string; kind: string; ref_id: string; container: string; actor: string; title: string; summary: string; link: string | null }>(),
     deps.db
-      .prepare("SELECT COUNT(*) as c FROM change_feed WHERE ts >= ?1")
-      .bind(sinceIso)
+      .prepare("SELECT COUNT(*) as c FROM change_feed WHERE owner_user_id = ?1 AND ts >= ?2")
+      .bind(WORKSPACE_USER_ID, sinceIso)
       .first<{ c: number }>(),
     deps.db
-      .prepare("SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' ORDER BY COALESCE(due_date, '9999-12-31') ASC, created_at DESC LIMIT 30")
+      .prepare("SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE owner_user_id = ?1 AND status = 'open' ORDER BY COALESCE(due_date, '9999-12-31') ASC, created_at DESC LIMIT 30")
+      .bind(WORKSPACE_USER_ID)
       .all<{ id: string; source: string; source_ref: string | null; ask_text: string; owner: string | null; due_date: string | null; status: string; evidence_url: string | null; updated_at: string }>(),
     deps.db
-      .prepare("SELECT COUNT(*) as c FROM open_asks WHERE status = 'open'")
+      .prepare("SELECT COUNT(*) as c FROM open_asks WHERE owner_user_id = ?1 AND status = 'open'")
+      .bind(WORKSPACE_USER_ID)
       .first<{ c: number }>(),
     getSourceSnapshot<{ splitDeltas?: Array<{ name: string; status: string; leader: string; day: string; visitors: number; orders: number; visitorsDelta: number; ordersDelta: number; leaderChanged: boolean }> }>(deps.db, "checkout_diff"),
     getSourceSnapshot<{ campaignsCount?: number; landingPagesCount?: number; publishedLandingPages?: number; draftLandingPages?: number; activeCampaigns?: Array<{ slug?: string; status?: string; startAt?: string; endAt?: string }>; draftCampaignsInWindow?: Array<{ slug?: string }> }>(deps.db, "cms_summary"),

@@ -160,6 +160,8 @@ export function renderConnectionsPage(opts: {
   editingScope: "personal" | "workspace";
   vault: VaultSummary[];
   tokens: Array<{ id: string; label: string; token_prefix: string; created_at: string; last_used_at: string | null; revoked_at: string | null }>;
+  teamUsers?: UserRecord[];
+  composioEnabled?: boolean;
   newToken?: string;
   flash?: string;
   error?: string;
@@ -190,6 +192,43 @@ export function renderConnectionsPage(opts: {
       ? `<div class="tabs">
           <a class="btn ${opts.editingScope === "personal" ? "" : "secondary"}" href="/connections?scope=personal">My Personal Vault (${esc(opts.user.email)})</a>
           <a class="btn ${opts.editingScope === "workspace" ? "" : "secondary"}" href="/connections?scope=workspace">Workspace Shared Sync Vault (__workspace__)</a>
+        </div>`
+      : "";
+
+  const adminUsersCard =
+    opts.user.role === "admin" && opts.teamUsers
+      ? `<div class="card">
+          <h2>Team Members (Admin)</h2>
+          <p>Manage team accounts. Disabling a member immediately revokes their API tokens.</p>
+          ${opts.teamUsers
+            .map(
+              (u) =>
+                `<div class="row" style="justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
+                  <div>
+                    <strong>${esc(u.email)}</strong>
+                    <span class="badge ${u.status === "active" ? "ok" : "miss"}">${esc(u.status)}</span>
+                    <span class="badge shared">${esc(u.role)}</span>
+                    <span style="color:var(--muted);font-size:12px"> ${esc(u.name)}</span>
+                  </div>
+                  ${
+                    u.id !== opts.user.id
+                      ? `<div class="row">
+                          <form method="POST" action="/admin/users/update" style="margin:0">
+                            <input type="hidden" name="targetUserId" value="${esc(u.id)}">
+                            <input type="hidden" name="role" value="${u.role === "admin" ? "member" : "admin"}">
+                            <button class="btn secondary" style="padding:5px 10px;font-size:12px" type="submit">${u.role === "admin" ? "Demote" : "Make Admin"}</button>
+                          </form>
+                          <form method="POST" action="/admin/users/update" style="margin:0">
+                            <input type="hidden" name="targetUserId" value="${esc(u.id)}">
+                            <input type="hidden" name="status" value="${u.status === "active" ? "disabled" : "active"}">
+                            <button class="btn ${u.status === "active" ? "danger" : "secondary"}" style="padding:5px 10px;font-size:12px" type="submit">${u.status === "active" ? "Disable" : "Re-enable"}</button>
+                          </form>
+                        </div>`
+                      : '<span style="color:var(--muted);font-size:12px">(you)</span>'
+                  }
+                </div>`,
+            )
+            .join("")}
         </div>`
       : "";
 
@@ -320,6 +359,19 @@ export function renderConnectionsPage(opts: {
         </form>
       </div>
 
+      ${
+        opts.composioEnabled
+          ? `<div class="card">
+              <div class="row" style="justify-content:space-between"><h2>Google Workspace (Gmail &amp; Drive)</h2><span class="badge shared">Per-user OAuth</span></div>
+              <p>Connect your personal <code>${esc(opts.user.email)}</code> Gmail and Google Drive via Composio OAuth so your agents only read your mailbox and Drive.</p>
+              <div class="row" style="margin-top:10px">
+                <form method="POST" action="/connect/composio/start" style="margin:0"><input type="hidden" name="toolkit" value="gmail"><button class="btn" type="submit">Connect Gmail</button></form>
+                <form method="POST" action="/connect/composio/start" style="margin:0"><input type="hidden" name="toolkit" value="googledrive"><button class="btn secondary" type="submit">Connect Google Drive</button></form>
+              </div>
+            </div>`
+          : ""
+      }
+
       <div class="card">
         <div class="row" style="justify-content:space-between"><h2>GitHub (Personal PAT)</h2>${badge("github_amare")}</div>
         <p>Private to your account for repository, issue, and PR tools.</p>
@@ -333,6 +385,7 @@ export function renderConnectionsPage(opts: {
           <button class="btn" style="margin-top:12px" type="submit">Save GitHub</button>
         </form>
       </div>
-    </div>`,
+    </div>
+    ${adminUsersCard}`,
   );
 }

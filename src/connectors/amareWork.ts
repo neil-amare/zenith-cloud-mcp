@@ -818,7 +818,8 @@ export class AmareWorkConnector {
           fetchedPosts
             .filter((p) => p.body.length > 0)
             .map((p) => ({
-              docKey: `amare:${p.id}`,
+              docKey: `amare:${this.userId}:${p.id}`,
+              ownerUserId: this.userId,
               source: "amare",
               refId: p.id,
               container: p.convName,

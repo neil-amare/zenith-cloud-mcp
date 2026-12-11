@@ -23,10 +23,10 @@ npx wrangler kv namespace create ZENITH_MCP_KV
 npx wrangler r2 bucket create zenith-cloud-mcp-artifacts
 ```
 
-3. Apply all 6 D1 migrations in order:
+3. Apply all 7 D1 migrations in order:
 
 ```bash
-for f in migrations/0001_init.sql migrations/0002_intelligence.sql migrations/0003_always_on_sync.sql migrations/0004_locks_and_reliability.sql migrations/0005_amare_pumble_reliability.sql migrations/0006_multi_user.sql; do
+for f in migrations/0001_init.sql migrations/0002_intelligence.sql migrations/0003_always_on_sync.sql migrations/0004_locks_and_reliability.sql migrations/0005_amare_pumble_reliability.sql migrations/0006_multi_user.sql migrations/0007_fts_and_feed_isolation.sql; do
   npx wrangler d1 execute zenith-cloud-mcp --remote --file="$f"
 done
 ```

@@ -119,6 +119,37 @@ export async function touchUserLogin(db: D1Database, userId: string): Promise<vo
   await db.prepare("UPDATE users SET last_login_at = ?1 WHERE id = ?2").bind(new Date().toISOString(), userId).run().catch(() => {});
 }
 
+export async function listAllUsers(db: D1Database): Promise<UserRecord[]> {
+  const rows = await db
+    .prepare("SELECT id, email, name, role, status, created_at, last_login_at FROM users ORDER BY created_at ASC LIMIT 200")
+    .all<{ id: string; email: string; name: string; role: string; status: string; created_at: string; last_login_at: string | null }>();
+  return rows.results.map((r) => ({
+    id: r.id,
+    email: r.email,
+    name: r.name,
+    role: r.role === "admin" ? "admin" : "member",
+    status: r.status === "disabled" ? "disabled" : "active",
+    createdAt: r.created_at,
+    lastLoginAt: r.last_login_at,
+  }));
+}
+
+export async function updateUserAccess(
+  db: D1Database,
+  targetUserId: string,
+  patch: { role?: "admin" | "member"; status?: "active" | "disabled" },
+): Promise<void> {
+  if (patch.role) {
+    await db.prepare("UPDATE users SET role = ?1 WHERE id = ?2").bind(patch.role, targetUserId).run();
+  }
+  if (patch.status) {
+    await db.prepare("UPDATE users SET status = ?1 WHERE id = ?2").bind(patch.status, targetUserId).run();
+    if (patch.status === "disabled") {
+      await db.prepare("UPDATE user_api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL").bind(new Date().toISOString(), targetUserId).run();
+    }
+  }
+}
+
 export async function mintUserApiToken(
   db: D1Database,
   userId: string,

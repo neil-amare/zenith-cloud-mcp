@@ -42,6 +42,7 @@ Run in order on a fresh D1 database:
 4. `migrations/0004_locks_and_reliability.sql` - Atomic `distributed_locks` table.
 5. `migrations/0005_amare_pumble_reliability.sql` - Soft-delete column on `amare_posts`.
 6. `migrations/0006_multi_user.sql` - `users`, `user_api_tokens`, `user_credentials` (composite PK `(user_id, service)`), and `owner_user_id` columns on private tables.
+7. `migrations/0007_fts_and_feed_isolation.sql` - `owner_user_id` isolation on `change_feed` and `search_fts` so private user docs never leak into another teammate's search or brief.
 
 ## Tiered sync schedule (Manila work hours)
 

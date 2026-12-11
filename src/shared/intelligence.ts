@@ -1,8 +1,10 @@
 import { acquireD1Lock, releaseD1Lock } from "./locks.js";
 import { extractLinks } from "./redaction.js";
+import { WORKSPACE_USER_ID } from "./users.js";
 
 export interface FtsDoc {
   docKey: string;
+  ownerUserId?: string;
   source: string;
   refId: string;
   container: string;
@@ -152,9 +154,9 @@ export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<num
     stmts.push(
       db
         .prepare(
-          "INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+          "INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
-        .bind(d.docKey, d.source, d.refId, d.container, d.author, d.ts, d.title, d.body.slice(0, 4000)),
+        .bind(d.docKey, d.ownerUserId || WORKSPACE_USER_ID, d.source, d.refId, d.container, d.author, d.ts, d.title, d.body.slice(0, 4000)),
     );
   }
   for (let i = 0; i < stmts.length; i += 60) {
@@ -184,14 +186,14 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
       .prepare("SELECT id, item_id, item_name, author_name, body, created_at FROM monday_updates ORDER BY created_at DESC LIMIT 500")
       .all<{ id: string; item_id: string; item_name: string; author_name: string; body: string; created_at: string }>(),
     db
-      .prepare("SELECT id, conv_id, conv_name, author_name, body, created_at FROM amare_posts WHERE COALESCE(deleted, 0) = 0 ORDER BY created_at DESC LIMIT 2000")
-      .all<{ id: string; conv_id: string; conv_name: string; author_name: string; body: string; created_at: string }>(),
+      .prepare("SELECT id, owner_user_id, conv_id, conv_name, author_name, body, created_at FROM amare_posts WHERE COALESCE(deleted, 0) = 0 ORDER BY created_at DESC LIMIT 2000")
+      .all<{ id: string; owner_user_id: string; conv_id: string; conv_name: string; author_name: string; body: string; created_at: string }>(),
     db
-      .prepare("SELECT id, account_email, sender, subject, snippet, ts FROM gmail_messages ORDER BY ts DESC LIMIT 800")
-      .all<{ id: string; account_email: string; sender: string; subject: string; snippet: string; ts: string }>(),
+      .prepare("SELECT id, owner_user_id, account_email, sender, subject, snippet, ts FROM gmail_messages ORDER BY ts DESC LIMIT 800")
+      .all<{ id: string; owner_user_id: string; account_email: string; sender: string; subject: string; snippet: string; ts: string }>(),
     db
-      .prepare("SELECT id, account_email, name, mime_type, modified_at, web_view_link FROM drive_files WHERE trashed = 0 ORDER BY modified_at DESC LIMIT 1200")
-      .all<{ id: string; account_email: string; name: string; mime_type: string; modified_at: string; web_view_link: string | null }>(),
+      .prepare("SELECT id, owner_user_id, account_email, name, mime_type, modified_at, web_view_link FROM drive_files WHERE trashed = 0 ORDER BY modified_at DESC LIMIT 1200")
+      .all<{ id: string; owner_user_id: string; account_email: string; name: string; mime_type: string; modified_at: string; web_view_link: string | null }>(),
   ]);
 
   const peopleById = new Map(pplRows.results.map((p) => [p.id, p.name]));
@@ -201,43 +203,43 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     const cleanText = resolvePumbleMentions(m.text, peopleById);
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`pumble:${m.id}`, "pumble", m.id, m.ch, m.author, m.ts ? new Date(m.ts).toISOString() : "", m.ch, cleanText.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`pumble:${m.id}`, WORKSPACE_USER_ID, "pumble", m.id, m.ch, m.author, m.ts ? new Date(m.ts).toISOString() : "", m.ch, cleanText.slice(0, 3000)),
     );
   }
   for (const it of monRows.results) {
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`monday:${it.id}`, "monday", it.id, it.board, it.creator, it.updated_at, it.name, it.search_text.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`monday:${it.id}`, WORKSPACE_USER_ID, "monday", it.id, it.board, it.creator, it.updated_at, it.name, it.search_text.slice(0, 3000)),
     );
   }
   for (const u of monUpdRows.results) {
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`monday_update:${u.id}`, "monday_update", u.item_id, u.item_name, u.author_name, u.created_at, u.item_name, u.body.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`monday_update:${u.id}`, WORKSPACE_USER_ID, "monday_update", u.item_id, u.item_name, u.author_name, u.created_at, u.item_name, u.body.slice(0, 3000)),
     );
   }
   for (const a of awRows.results) {
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`amare:${a.id}`, "amare", a.id, a.conv_name || a.conv_id, a.author_name, a.created_at, a.conv_name, a.body.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`amare:${a.id}`, a.owner_user_id || WORKSPACE_USER_ID, "amare", a.id, a.conv_name || a.conv_id, a.author_name, a.created_at, a.conv_name, a.body.slice(0, 3000)),
     );
   }
   for (const g of gmailRows.results) {
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`gmail:${g.id}`, "gmail", g.id, g.account_email, g.sender, g.ts, g.subject, `${g.subject} ${g.snippet}`.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`gmail:${g.id}`, g.owner_user_id || WORKSPACE_USER_ID, "gmail", g.id, g.account_email, g.sender, g.ts, g.subject, `${g.subject} ${g.snippet}`.slice(0, 3000)),
     );
   }
   for (const d of driveRows.results) {
     stmts.push(
       db
-        .prepare("INSERT INTO search_fts (doc_key, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-        .bind(`drive:${d.id}`, "drive", d.id, d.account_email, "", d.modified_at, d.name, `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000)),
+        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
+        .bind(`drive:${d.id}`, d.owner_user_id || WORKSPACE_USER_ID, "drive", d.id, d.account_email, "", d.modified_at, d.name, `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000)),
     );
   }
 
@@ -260,27 +262,27 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
   }
 }
 
-export async function queryFts(db: D1Database, query: string, sources?: string[], limit = 30) {
+export async function queryFts(db: D1Database, query: string, sources?: string[], limit = 30, actorUserId: string = WORKSPACE_USER_ID) {
   const match = sanitizeFtsQuery(query);
   if (!match) return [];
   const cap = Math.min(Math.max(limit, 1), 100);
-  // Filter sources inside SQL WHERE so one noisy source never crowds out other sources before LIMIT (SE-32)
+  // Filter by owner_user_id (user's own private docs + shared __workspace__) AND source inside SQL WHERE
   if (sources && sources.length > 0) {
-    const placeholders = sources.map((_, idx) => `?${idx + 2}`).join(", ");
-    const limitParam = `?${sources.length + 2}`;
+    const placeholders = sources.map((_, idx) => `?${idx + 4}`).join(", ");
+    const limitParam = `?${sources.length + 4}`;
     const rows = await db
       .prepare(
-        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
+        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND owner_user_id IN (?2, ?3) AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
       )
-      .bind(match, ...sources, cap)
+      .bind(match, actorUserId, WORKSPACE_USER_ID, ...sources, cap)
       .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();
     return rows.results;
   }
   const rows = await db
     .prepare(
-      "SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 ORDER BY ts DESC LIMIT ?2",
+      "SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND owner_user_id IN (?2, ?3) ORDER BY ts DESC LIMIT ?4",
     )
-    .bind(match, cap)
+    .bind(match, actorUserId, WORKSPACE_USER_ID, cap)
     .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();
   return rows.results;
 }
@@ -421,7 +423,7 @@ export function extractAskCandidates(items: Array<{ id: string; source: string; 
 
 export async function upsertOpenAsks(
   db: D1Database,
-  asks: Array<{ id: string; source: string; sourceRef?: string; askText: string; owner?: string; dueDate?: string; status?: string; evidenceUrl?: string | null; ts?: string }>,
+  asks: Array<{ id: string; ownerUserId?: string; source: string; sourceRef?: string; askText: string; owner?: string; dueDate?: string; status?: string; evidenceUrl?: string | null; ts?: string }>,
 ): Promise<number> {
   if (asks.length === 0) return 0;
   const now = new Date().toISOString();
@@ -430,8 +432,8 @@ export async function upsertOpenAsks(
     stmts.push(
       db
         .prepare(
-          `INSERT INTO open_asks (id, source, source_ref, ask_text, owner, due_date, status, evidence_url, created_at, updated_at, cleared_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          `INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, created_at, updated_at, cleared_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
            ON CONFLICT(id) DO UPDATE SET
              ask_text = excluded.ask_text,
              owner = COALESCE(excluded.owner, open_asks.owner),
@@ -442,6 +444,7 @@ export async function upsertOpenAsks(
         )
         .bind(
           a.id,
+          a.ownerUserId || WORKSPACE_USER_ID,
           a.source,
           a.sourceRef || null,
           a.askText,
@@ -473,6 +476,7 @@ export function parseGoogleDocOrSheetUrl(url: string): { kind: "doc" | "sheet" |
 
 export interface ChangeFeedEvent {
   ts: string;
+  ownerUserId?: string;
   source: string;
   kind: string;
   refId: string;
@@ -491,8 +495,8 @@ export async function recordChangeFeed(db: D1Database, events: ChangeFeedEvent[]
     stmts.push(
       db
         .prepare(
-          `INSERT INTO change_feed (ts, source, kind, ref_id, container, actor, title, summary, link, dedupe_key)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+          `INSERT INTO change_feed (ts, owner_user_id, source, kind, ref_id, container, actor, title, summary, link, dedupe_key)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
            ON CONFLICT(dedupe_key) DO UPDATE SET
              title = excluded.title,
              summary = excluded.summary,
@@ -501,6 +505,7 @@ export async function recordChangeFeed(db: D1Database, events: ChangeFeedEvent[]
         )
         .bind(
           e.ts,
+          e.ownerUserId || WORKSPACE_USER_ID,
           e.source,
           e.kind,
           e.refId,

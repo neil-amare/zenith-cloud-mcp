@@ -93,17 +93,32 @@ function createFakeDb() {
       return { first: l ?? null };
     }
     if (q.startsWith("INSERT OR IGNORE INTO change_feed") || q.startsWith("INSERT INTO change_feed")) {
-      const dedupeKey = String(args[9]);
+      const hasOwner = q.includes("owner_user_id");
+      const dedupeKey = String(hasOwner ? args[10] : args[9]);
+      const titleVal = hasOwner ? args[7] : args[6];
+      const summaryVal = hasOwner ? args[8] : args[7];
       const existingIdx = changeFeed.findIndex((e) => e.dedupe_key === dedupeKey);
       if (existingIdx < 0) {
-        changeFeed.push({ ts: args[0], source: args[1], kind: args[2], ref_id: args[3], container: args[4], actor: args[5], title: args[6], summary: args[7], link: args[8], dedupe_key: dedupeKey });
+        changeFeed.push({
+          ts: args[0],
+          owner_user_id: hasOwner ? args[1] : "__workspace__",
+          source: hasOwner ? args[2] : args[1],
+          kind: hasOwner ? args[3] : args[2],
+          ref_id: hasOwner ? args[4] : args[3],
+          container: hasOwner ? args[5] : args[4],
+          actor: hasOwner ? args[6] : args[5],
+          title: titleVal,
+          summary: summaryVal,
+          link: hasOwner ? args[9] : args[8],
+          dedupe_key: dedupeKey,
+        });
         return { meta: { changes: 1 } };
       }
       if (q.includes("ON CONFLICT(dedupe_key) DO UPDATE")) {
         const prev = changeFeed[existingIdx];
-        if (prev.summary !== args[7] || prev.title !== args[6]) {
-          prev.title = args[6];
-          prev.summary = args[7];
+        if (prev.summary !== summaryVal || prev.title !== titleVal) {
+          prev.title = titleVal;
+          prev.summary = summaryVal;
           return { meta: { changes: 1 } };
         }
       }
@@ -111,12 +126,25 @@ function createFakeDb() {
     }
     if (q.startsWith("INSERT INTO open_asks")) {
       const id = String(args[0]);
+      const hasOwner = q.includes("owner_user_id");
       const prev = openAsks.get(id);
+      const statusArg = hasOwner ? args[7] : args[6];
       const nextStatus =
-        prev && ["cleared", "answered", "likely_cleared"].includes(String(prev.status)) && args[6] === "open"
+        prev && ["cleared", "answered", "likely_cleared"].includes(String(prev.status)) && statusArg === "open"
           ? prev.status
-          : args[6];
-      openAsks.set(id, { id, source: args[1], source_ref: args[2], ask_text: args[3], owner: args[4], status: nextStatus, evidence_url: args[7] || prev?.evidence_url || null, created_at: prev?.created_at || args[8], updated_at: args[9] });
+          : statusArg;
+      openAsks.set(id, {
+        id,
+        owner_user_id: hasOwner ? args[1] : "__workspace__",
+        source: hasOwner ? args[2] : args[1],
+        source_ref: hasOwner ? args[3] : args[2],
+        ask_text: hasOwner ? args[4] : args[3],
+        owner: hasOwner ? args[5] : args[4],
+        status: nextStatus,
+        evidence_url: (hasOwner ? args[8] : args[7]) || prev?.evidence_url || null,
+        created_at: prev?.created_at || (hasOwner ? args[9] : args[8]),
+        updated_at: hasOwner ? args[10] : args[9],
+      });
       return { meta: { changes: 1 } };
     }
     if (q.startsWith("SELECT id, source, source_ref,") && q.includes("FROM open_asks")) {
@@ -1013,6 +1041,22 @@ describe("accuracy & completeness fixes", () => {
     expect(await verifyPassword("WrongPassword", salt, hash)).toBe(false);
     expect(isAllowedEmail("kinah@amaregroup.ph", "amaregroup.ph")).toBe(true);
     expect(isAllowedEmail("random@gmail.com", "amaregroup.ph")).toBe(false);
+  });
+
+  it("stamps owner_user_id on private change_feed and open_asks rows so teammates stay isolated", async () => {
+    const fake = createFakeDb();
+    const { recordChangeFeed, upsertOpenAsks } = await import("../src/shared/intelligence.js");
+    await recordChangeFeed(fake.db, [
+      { ts: "2026-12-12T01:00:00Z", ownerUserId: "usr_alice", source: "amare", kind: "post", refId: "a1", container: "DM", title: "DM", summary: "Alice private DM", dedupeKey: "amare:alice:a1" },
+      { ts: "2026-12-12T01:01:00Z", source: "wordpress", kind: "page_modified", refId: "w1", container: "lp", title: "lp-1", summary: "Shared WP edit", dedupeKey: "wp:w1" },
+    ]);
+    expect(fake.changeFeed.find((r) => r.ref_id === "a1")?.owner_user_id).toBe("usr_alice");
+    expect(fake.changeFeed.find((r) => r.ref_id === "w1")?.owner_user_id).toBe(WORKSPACE_USER_ID);
+
+    await upsertOpenAsks(fake.db, [
+      { id: "manual:alice1", ownerUserId: "usr_alice", source: "manual", askText: "Alice personal task" },
+    ]);
+    expect(fake.openAsks.get("manual:alice1")?.owner_user_id).toBe("usr_alice");
   });
 });
 

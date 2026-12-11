@@ -13,11 +13,13 @@ import {
   getUserByEmail,
   getUserById,
   isAllowedEmail,
+  listAllUsers,
   listUserApiTokens,
   mintUserApiToken,
   normalizeEmail,
   revokeUserApiToken,
   touchUserLogin,
+  updateUserAccess,
   verifyPassword,
   WORKSPACE_USER_ID,
   type UserRecord,
@@ -45,6 +47,7 @@ export interface AuthEnv {
   SESSION_SECRET: string;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
+  COMPOSIO_API_KEY?: string;
 }
 
 const SESSION_COOKIE = "zenith_mcp_session";
@@ -342,6 +345,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         listVaultSummaries(this.env.DB, user.id),
         listUserApiTokens(this.env.DB, user.id),
       ]);
+      const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
       return renderConnectionsPage({
         brand,
         issuer: this.env.ISSUER,
@@ -355,6 +359,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         editingScope: "personal",
         vault,
         tokens,
+        teamUsers,
+        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
         newToken: minted.token,
       });
     }
@@ -379,6 +385,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         listVaultSummaries(this.env.DB, targetUserId),
         listUserApiTokens(this.env.DB, user.id),
       ]);
+      const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
       return renderConnectionsPage({
         brand,
         issuer: this.env.ISSUER,
@@ -392,9 +399,69 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         editingScope: reqScope,
         vault,
         tokens,
+        teamUsers,
+        composioEnabled: Boolean(this.env.COMPOSIO_API_KEY),
         flash: url.searchParams.get("flash") || undefined,
         error: url.searchParams.get("error") || undefined,
       });
+    }
+
+    // Admin user role / disable management
+    if (url.pathname === "/admin/users/update" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user || user.role !== "admin") return new Response("Forbidden", { status: 403 });
+      const form = await request.formData();
+      const targetUserId = String(form.get("targetUserId") || "").trim();
+      const roleRaw = String(form.get("role") || "").trim();
+      const statusRaw = String(form.get("status") || "").trim();
+      if (targetUserId && targetUserId !== user.id) {
+        await updateUserAccess(this.env.DB, targetUserId, {
+          ...(roleRaw === "admin" || roleRaw === "member" ? { role: roleRaw } : {}),
+          ...(statusRaw === "active" || statusRaw === "disabled" ? { status: statusRaw } : {}),
+        });
+        await logAudit(this.env.DB, user.email, "auth", "admin_update_user", true, 0, { targetUserId, role: roleRaw || undefined, status: statusRaw || undefined });
+      }
+      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Updated team member access")}`, 302);
+    }
+
+    // Per-user Composio OAuth connect link (Gmail / Google Drive scoped to user.email)
+    if (url.pathname === "/connect/composio/start" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      if (!this.env.COMPOSIO_API_KEY) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("COMPOSIO_API_KEY not configured")}`, 302);
+      }
+      const form = await request.formData();
+      const toolkit = String(form.get("toolkit") || "gmail").toLowerCase();
+      if (!["gmail", "googledrive", "googlesheets", "googlecalendar"].includes(toolkit)) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Unsupported toolkit")}`, 302);
+      }
+      try {
+        const acRes = await fetch(`https://backend.composio.dev/api/v3/auth_configs?toolkit_slug=${encodeURIComponent(toolkit)}&limit=10`, {
+          headers: { "x-api-key": this.env.COMPOSIO_API_KEY, Accept: "application/json" },
+        });
+        const acJson = (await acRes.json()) as { items?: Array<{ id?: string }> };
+        const authConfigId = acJson?.items?.[0]?.id;
+        if (!authConfigId) {
+          return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`No Composio auth config found for ${toolkit}`)}`, 302);
+        }
+        const linkRes = await fetch("https://backend.composio.dev/api/v3/connected_accounts/link", {
+          method: "POST",
+          headers: { "x-api-key": this.env.COMPOSIO_API_KEY, "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            auth_config_id: authConfigId,
+            user_id: user.email,
+            callback_url: `${this.env.ISSUER}/connections?flash=${encodeURIComponent(`Connected ${toolkit} for ${user.email}`)}`,
+          }),
+        });
+        const linkJson = (await linkRes.json()) as { redirect_url?: string };
+        if (!linkRes.ok || !linkJson?.redirect_url) {
+          return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`Composio link error (${linkRes.status})`)}`, 302);
+        }
+        return Response.redirect(linkJson.redirect_url, 302);
+      } catch (e) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(String(e))}`, 302);
+      }
     }
 
     if (url.pathname === "/connections/save" && request.method === "POST") {
