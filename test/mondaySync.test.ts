@@ -162,7 +162,13 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     await putCredential(db, "test-key", "monday", "api_token", { apiToken: "tok_1" }, {}, null);
     const connector = new MondayConnector(db, "test-key", "https://tryzenith.monday.com");
     const child = { id: "c", board: { id: "10" }, parent_item: { id: "p" } };
-    const grandchild = { id: "g", board: { id: "10" }, parent_item: { id: "c" } };
+    const grandchild = {
+      id: "g", board: { id: "10" }, parent_item: { id: "c" },
+      column_values: [
+        { id: "status", type: "status", text: "", value: JSON.stringify({ index: 0 }) },
+        { id: "person", type: "people", text: "", value: JSON.stringify({ personsAndTeams: [] }) },
+      ],
+    };
     const root = {
       id: "10", name: "Campaigns", board_kind: "share", items_count: 3,
       columns: [{ type: "subtasks", settings_str: JSON.stringify({ boardIds: [10, 20] }) }],
@@ -174,6 +180,10 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     };
     let missing = false;
     vi.spyOn(connector, "graphql").mockImplementation(async (query, vars) => {
+      if (query.includes("columns { id title type settings_str }") && !query.includes("items_page")) {
+        const status = { id: "status", title: "Status", type: "status", settings_str: JSON.stringify({ labels: { 0: "In Progress" } }) };
+        return { status: 200, data: { data: { boards: [{ ...root, columns: [...root.columns, status] }] } } };
+      }
       if (query.includes("subitems {")) {
         expect(vars?.ids).toEqual(["p"]);
         const items = missing ? [] : [{ id: "p", subitems: [child, grandchild, child] }];
@@ -185,7 +195,9 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     const result = await connector.syncLive();
     expect(result).toMatchObject({ complete: true, reportedItemsCount: 4, fetchedCount: 5, countDiscrepancies: [] });
     expect(result.boardCoverage?.[1]).toMatchObject({ expected: 1, fetched: 2, unlinkedRows: 1 });
-    expect(sqlite.prepare("SELECT parent_id FROM monday_items WHERE id = 'g'").get()).toEqual({ parent_id: "c" });
+    const nested = sqlite.prepare("SELECT parent_id, columns_json FROM monday_items WHERE id = 'g'").get();
+    expect(nested?.parent_id).toBe("c");
+    expect(JSON.parse(String(nested?.columns_json))).toMatchObject({ status: "In Progress", person: "" });
     missing = true;
     expect((await connector.syncLive()).complete).toBe(false);
     expect(sqlite.prepare("SELECT deleted FROM monday_items WHERE id = 'g'").get()).toEqual({ deleted: 0 });

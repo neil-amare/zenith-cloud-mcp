@@ -502,18 +502,31 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
 
   const live = refreshLive ? await deps.monday.syncLive().catch((e) => ({ liveError: String(e), complete: false })) : null;
   const updSync = refreshLive ? await deps.monday.syncRecentUpdates(168).catch((e) => ({ error: String(e), errors: [String(e)] })) : null;
-  const [st, boards, items, updates, recorded] = await Promise.all([
+  const [st, boards, items, updates, recorded, schemas] = await Promise.all([
     deps.monday.status(),
     deps.monday.listBoards(),
     deps.monday.itemsSince(sinceIso, null),
     deps.monday.updatesSince(sinceIso, null),
-    deps.db.prepare("SELECT dedupe_key FROM change_feed WHERE source = 'monday' AND ts >= ?1")
-      .bind(sinceIso).all<{ dedupe_key: string }>(),
+    deps.db.prepare("SELECT dedupe_key, summary FROM change_feed WHERE source = 'monday' AND ts >= ?1")
+      .bind(sinceIso).all<{ dedupe_key: string; summary: string }>(),
+    deps.db.prepare("SELECT id, columns_json FROM monday_boards").all<{ id: string; columns_json: string }>(),
   ]);
-  const existing = new Set(recorded.results.map(row => row.dedupe_key));
+  const existing = new Map(recorded.results.map(row => [row.dedupe_key, row.summary]));
+  const boardColumns = new Map(schemas.results.map(board => {
+    const columns = safeJsonParse<Array<{ id: string; title: string; type: string }>>(board.columns_json, []).value;
+    return [board.id, columns.filter(column => /^(status|color|people|multiple_person|date)$/.test(column.type))];
+  }));
+  const itemSummary = (it: (typeof items)[number]) => {
+    const details = (boardColumns.get(it.boardId) ?? []).flatMap(column => {
+      const value = it.cols[column.id];
+      if (!value || /^[{\[]/.test(value)) return [];
+      return [`${column.title}: ${value}`];
+    });
+    return details.join(" · ").slice(0, 320) || "Task updated";
+  };
   const itemKey = (it: (typeof items)[number]) =>
     `monday:${it.id}:${it.group || "-"}:${normalizeIsoUtc(it.updatedAt) || it.updatedAt}`;
-  const newItems = items.filter(it => it.updatedAt >= overlapIso || !existing.has(itemKey(it)));
+  const newItems = items.filter(it => it.updatedAt >= overlapIso || existing.get(itemKey(it)) !== itemSummary(it));
   const newUpdates = updates.filter(u => u.created_at >= overlapIso || !existing.has(`monday_update:${u.id}`));
 
   if (newItems.length > 0) {
@@ -543,7 +556,8 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
       container: `${it.board || "board"} / ${it.group || "-"}`,
       actor: "",
       title: it.name,
-      summary: Object.entries(it.cols || {}).slice(0, 5).map(([k, v]) => `${k}=${v}`).join(", "),
+      summary: itemSummary(it),
+      link: `https://tryzenith.monday.com/boards/${encodeURIComponent(it.boardId)}/pulses/${encodeURIComponent(it.id)}`,
       // Include group in dedupeKey so moving a card between groups emits a feed event even if updated_at didn't change (M21)
       dedupeKey: itemKey(it),
     })),

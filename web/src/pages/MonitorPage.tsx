@@ -1332,7 +1332,7 @@ function TasksView({
           >
             <option value="all">All open ({counts.activeTasks})</option>
             <option value="overdue">Overdue ({counts.overdueTasks})</option>
-            <option value="progress">In progress ({counts.inProgressTasks})</option>
+            <option value="progress">Active workflow ({counts.inProgressTasks})</option>
             <option value="ready">Ready ({counts.readyTasks})</option>
             <option value="unknown">Needs review ({counts.unknownStatusTasks})</option>
             <option value="no_date">No due date ({counts.missingDueDateTasks})</option>
@@ -1458,6 +1458,9 @@ function FeedView({
                         <span aria-hidden="true" className="text-zinc-300">·</span>
                         <PhTooltip label={ev.atLabel} ph={ev.atPh} />
                       </div>
+                      {ev.source === "monday" && ev.title && ev.title !== ev.summary && (
+                        <p className="text-sm font-medium text-zinc-900 [overflow-wrap:anywhere]">{ev.title}</p>
+                      )}
                       <p className="text-[13.5px] leading-5 break-words text-zinc-800 [overflow-wrap:anywhere]">{ev.summary}</p>
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">

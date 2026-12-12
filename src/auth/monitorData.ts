@@ -341,7 +341,7 @@ function extractMondayFields(
   const parsed = safeJsonParse<Record<string, unknown>>(columnsJson, {}).value;
   const readStr = (id: string) => {
     const v = parsed[id];
-    return typeof v === "string" ? v.trim() : "";
+    return typeof v === "string" && !/^\s*[{\[]/.test(v) ? v.trim() : "";
   };
   let status = "";
   let owner = "";
@@ -382,7 +382,7 @@ function extractMondayFields(
   return { status: status || "Unspecified", owner, dueDate, assigneeIds, teamIds };
 }
 
-const EXCLUDED_STATUS_RE = /^\s*(scrap|scrapped|excluded|parked|archived|cancel|canceled|cancelled|postponed|paused|retired|n\/a|duplicate|deleted|not needed|on hold)\b/i;
+const EXCLUDED_STATUS_RE = /^\s*(scrap|scrapped|excluded|parked|archived|cancel|canceled|cancelled|postponed|paused|superseded|retired|n\/a|duplicate|deleted|not needed|on hold)\b/i;
 const NOT_DONE_RE = /\b(not|un|pending|waiting)\s+(ready|published|live|done|complete|completed)\b/i;
 const COMPLETED_STATUS_RE = /^\s*(done|published|published website|live|complete|completed|closed|shipped|resolved)\b/i;
 const READY_STATUS_RE = /\b(ready|approved|for review|for approval|qa ready|ready to publish|ready for launch)\b/i;
@@ -952,7 +952,9 @@ export async function buildMonitorSnapshot(
       container: e.container || e.source,
       actor: e.actor || "",
       title: e.title,
-      summary: e.summary || e.title,
+      summary: e.source === "monday" && e.kind === "card_updated" && /^[\w-]+=/.test(e.summary)
+        ? "Task updated"
+        : e.summary || e.title,
       link: e.link && /^https?:\/\//i.test(e.link) ? e.link : null,
       category: e.category,
       atLabel: formatRelativeAge(e.ts, nowMs) || ph,

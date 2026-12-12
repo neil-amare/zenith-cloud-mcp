@@ -1,6 +1,6 @@
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders, humanPause } from "../shared/human.js";
-import { deleteFtsDocKeys, normalizeIsoUtc, upsertFtsDocs } from "../shared/intelligence.js";
+import { deleteFtsDocKeys, normalizeIsoUtc, safeJsonParse, upsertFtsDocs } from "../shared/intelligence.js";
 import { upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
 import { scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
@@ -757,6 +757,7 @@ export class MondayConnector {
           boardErrors.push({ boardId: bid, error: "Monday GraphQL returned no board data" });
         }
         const gBoards = Array.isArray(rawBoards) ? rawBoards : [];
+        const statusLabels = new Map<string, Record<string, string>>();
         const absorbItems = (boardId: string, pageItems: Array<Record<string, unknown>>) => {
           for (const it of pageItems) {
             const itemId = String(it.id || "");
@@ -767,8 +768,17 @@ export class MondayConnector {
             const teamIds = new Set<string>();
             const peopleByCol: Record<string, string[]> = {};
             for (const cv of (Array.isArray(it.column_values) ? it.column_values : []) as Array<Record<string, unknown>>) {
-              if (cv.id) cvMap[String(cv.id)] = cv.display_value || cv.text || cv.value || "";
-              if ((cv.type === "people" || cv.type === "multiple_person" || String(cv.id || "").includes("person")) && typeof cv.value === "string" && cv.value.startsWith("{")) {
+              const columnId = String(cv.id || "");
+              if (!columnId) continue;
+              const people = cv.type === "people" || cv.type === "multiple_person" || columnId.includes("person");
+              const labels = statusLabels.get(columnId);
+              let display = cv.display_value || cv.text;
+              if (!display && labels && typeof cv.value === "string") {
+                const value = safeJsonParse<{ index?: number } | null>(cv.value, null).value;
+                display = labels[String(value?.index)];
+              }
+              cvMap[columnId] = display || (people || labels ? "" : cv.value || "");
+              if (people && typeof cv.value === "string" && cv.value.startsWith("{")) {
                 try {
                   const pv = JSON.parse(cv.value) as { personsAndTeams?: Array<{ id?: string | number; kind?: string }> };
                   const colPersonIds: string[] = [];
@@ -820,9 +830,24 @@ export class MondayConnector {
           }
           polledBoardIds.add(String(gb.id));
           expectedCount = typeof gb.items_count === "number" ? gb.items_count : null;
-          const rawCols = Array.isArray(gb.columns) ? (gb.columns as unknown[]) : [];
-          const normalizedCols = normalizeBoardColumns(rawCols);
+          let rawCols = Array.isArray(gb.columns) ? gb.columns : [];
           subitemBoardIdsOnBoard = extractSubitemBoardIds(rawCols);
+          if (subitemBoardIdsOnBoard.includes(bid)) {
+            // The calculated-values API omits rollup status definitions from the board schema.
+            const metadata = await this.graphql(`query ($ids: [ID!]) {
+              boards(ids: $ids) { id columns { id title type settings_str } }
+            }`, { ids: [bid] });
+            const definitions = (metadata.data as { data?: { boards?: Array<{ id: string; columns?: unknown[] }> } } | null)
+              ?.data?.boards?.find(board => String(board.id) === bid)?.columns;
+            if (!Array.isArray(definitions)) throw new Error("Missing multi-level board column definitions");
+            rawCols = definitions;
+          }
+          for (const column of rawCols) {
+            if (column?.type !== "status" && column?.type !== "color") continue;
+            const settings = safeJsonParse<{ labels?: Record<string, string> } | null>(column.settings_str, null).value;
+            statusLabels.set(String(column.id), settings?.labels ?? {});
+          }
+          const normalizedCols = normalizeBoardColumns(rawCols);
           if (allowAutoSubitemDiscovery && subitemBoardIdsOnBoard.length > 0) {
             discoveredSubitemParents.set(String(gb.id), subitemBoardIdsOnBoard);
             for (const subBid of subitemBoardIdsOnBoard) {
