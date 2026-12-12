@@ -337,7 +337,7 @@ function PhTooltip({ label, ph }: { label: string; ph: string }) {
         <button
           type="button"
           aria-label={`${label} (${ph})`}
-          className={cn("inline max-w-full cursor-default truncate rounded-sm text-left underline decoration-zinc-300 decoration-dotted underline-offset-[3px]", RING)}
+          className={cn("inline-block min-h-6 max-w-full cursor-default truncate rounded-sm text-left underline decoration-zinc-300 decoration-dotted underline-offset-[3px]", RING)}
         >
           {label}
         </button>
@@ -2934,7 +2934,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 </span>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <button type="button" onClick={() => openTab("health")} className={cn("cursor-pointer rounded-md", RING)}>
+                    <button type="button" onClick={() => openTab("health")} className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-md", RING)}>
                       <Badge variant={healthTone}>
                         <StatusDot tone={healthTone} />
                         {snap.counts.healthySources} of {snap.counts.totalSources} sources live
@@ -3145,7 +3145,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               value={mine ? `${scopedTasks.length} mine` : snap.counts.activeTasks.toLocaleString()}
               pill={
                 overdueCount > 0 ? (
-                  <button type="button" onClick={() => openTab("calendar")} className={cn("cursor-pointer rounded-md", RING)}>
+                  <button type="button" onClick={() => openTab("calendar")} className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-md", RING)}>
                     <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">{overdueCount} overdue</Badge>
                   </button>
                 ) : undefined
@@ -3296,7 +3296,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     )}
                   >
                     {id === "all" ? "All" : CATEGORY_LABEL[id]}
-                    {id !== "all" && <span className="text-current opacity-75 tabular-nums">{snap.categoryCounts[id]}</span>}
+                    {id !== "all" && <span className="text-current tabular-nums">{snap.categoryCounts[id]}</span>}
                   </button>
                 );
               })}
