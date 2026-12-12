@@ -30,6 +30,7 @@ async function visit(
   destination: string,
   expected: CheckoutExpectation,
   device: BrowserReport["device"],
+  progress: { step: string },
 ) {
   const checkout = safeCheckout(destination);
   const landing = new URL(source);
@@ -39,6 +40,7 @@ async function visit(
   const browser = await launch(binding as never);
   try {
     const mobile = device === "mobile";
+    progress.step = "preparing a clean test browser";
     const context = await browser.newContext({
       viewport: mobile ? { width: 375, height: 812 } : { width: 1280, height: 800 },
       isMobile: mobile,
@@ -58,9 +60,11 @@ async function visit(
     });
     const page = await context.newPage();
     const start = Date.now();
+    progress.step = "loading the monitored landing page";
     const entry = await page.goto(landing.href, { waitUntil: "domcontentloaded", timeout: 15000 });
     if (!entry?.ok() || page.url() !== landing.href) throw new Error("Landing page unavailable");
     const pageMs = Date.now() - start;
+    progress.step = "finding a visible link for the selected offer";
     const present = await page.evaluate((target) => {
       return Array.from(document.querySelectorAll("a[href], [data-checkout-url], [data-url], form[action]")).some(
         (el) => {
@@ -83,7 +87,9 @@ async function visit(
       );
     }, checkout.href);
     if (!present) throw new Error("Link missing");
+    progress.step = "opening the checkout destination";
     const response = await page.goto(checkout.href, { waitUntil: "domcontentloaded", timeout: 15000 });
+    progress.step = "reading the selected offer";
     const phone = page.locator('input#phone:visible, input[type="tel"]:visible, input[autocomplete="tel"]:visible, input[name*="phone" i]:visible');
     const formVisible = await phone.first().waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false);
     const visible = await page.evaluate(() => {
@@ -108,7 +114,7 @@ async function visit(
     };
     return report;
   } finally {
-    await browser.close();
+    await browser.close().catch(() => {});
   }
 }
 
@@ -180,13 +186,17 @@ export async function siteCheckRequest(
   }
   const route = await watchdog.checkoutRoute(id, Number(data.index));
   if (!route) return respond({ error: "Recheck this page and its checkout inventory first." }, 409);
+  const progress = { step: "starting the test browser" };
   try {
-    const report = await visit(binding, route.url, route.checkout, expected, device);
+    const report = await visit(binding, route.url, route.checkout, expected, device, progress);
+    progress.step = "saving the result";
     await watchdog.saveBrowserCheck(id, report);
     return respond(report);
-  } catch {
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    const reason = message.match(/net::ERR_[A-Z_]+|Timeout|Link missing|Landing page unavailable|Target closed|Invalid monitored route|[A-Za-z_]+ is not defined/)?.[0];
     return respond(
-      { error: "Could not confirm the visible checkout route. Check for redirects, hidden buttons or a blocked page." },
+      { error: `Check stopped while ${progress.step}. ${reason || "Try again or inspect the page."}` },
       502,
     );
   }
