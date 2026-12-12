@@ -116,7 +116,7 @@ export async function runInPortalNotificationTick(
       dedupeKey: `digest:${phDay}`,
       title: `Daily digest for ${phDay} (PH)`,
       body: `${sharedOpenCount} shared open ask${sharedOpenCount === 1 ? "" : "s"} and ${privateOpenCount} personal open ask${privateOpenCount === 1 ? "" : "s"} waiting. Generated at ${formatPhTime(nowMs) || nowIso}.`,
-      link: "/monitor?scope=personal",
+      link: "/my-work",
       nowIso,
     });
     if (created) digestsCreated++;
@@ -140,7 +140,7 @@ export async function runInPortalNotificationTick(
             dedupeKey: `remind:${ask.id}:${wf.reminder_at.slice(0, 13)}`,
             title: `Reminder: ${ask.source_ref || "Open ask"}`,
             body: ask.ask_text.slice(0, 220),
-            link: "/monitor?scope=personal",
+            link: "/my-work",
             nowIso,
           });
           if (created) remindersCreated++;
@@ -162,7 +162,7 @@ export async function runInPortalNotificationTick(
             dedupeKey: `escalate:${ask.id}:${wf.escalate_at.slice(0, 13)}`,
             title: `Backup escalation: ${ask.source_ref || "Open ask"}`,
             body: `Still open after escalation window: ${ask.ask_text.slice(0, 200)}`,
-            link: "/monitor?scope=shared",
+            link: "/monitor",
             nowIso,
           });
           if (created) escalationsCreated++;

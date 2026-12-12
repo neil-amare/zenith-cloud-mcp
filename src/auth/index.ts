@@ -497,10 +497,11 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       });
     }
 
-    // Live real-time team monitor (combines all 9 synced sources, categorized open asks, tasks, campaigns, events, alerts)
-    if (url.pathname === "/monitor" && request.method === "GET") {
+    const monitorPage = url.pathname === "/monitor" || url.pathname === "/my-work";
+    const monitorApi = url.pathname === "/api/monitor/snapshot" || url.pathname === "/api/my-work/snapshot";
+    if ((monitorPage || monitorApi) && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
-      const tabParam = url.searchParams.get("tab") || "";
+      const tabParam = monitorPage ? url.searchParams.get("tab") : null;
       if (tabParam === "site-health") {
         return Response.redirect(`${this.env.ISSUER}/site-health`, 302);
       }
@@ -511,22 +512,14 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         return Response.redirect(`${this.env.ISSUER}/page-speed`, 302);
       }
       if (!user) {
+        if (monitorApi) return Response.json({ error: "unauthorized" }, { status: 401 });
         const nextTarget = encodeURIComponent(url.pathname + url.search);
         return Response.redirect(`${this.env.ISSUER}/login?next=${nextTarget}`, 302);
       }
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const rawScopeParam = url.searchParams.get("scope");
-      const rawWhoParam = url.searchParams.get("who");
-      const scope: "shared" | "personal" =
-        rawScopeParam === "personal"
-          ? "personal"
-          : rawScopeParam === "shared"
-            ? "shared"
-            : rawWhoParam === "mine"
-              ? "personal"
-              : "shared";
+      const scope = url.pathname === "/my-work" || url.pathname === "/api/my-work/snapshot" ? "personal" : "shared";
       const query = url.searchParams.get("q") || "";
       const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
       const tasksOffset = Number(url.searchParams.get("tasksOffset") || 0);
@@ -538,20 +531,32 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         todayPh,
         scope,
         query,
+        category: url.searchParams.get("cat") || "",
+        taskFilter: url.searchParams.get("taskFilter") || "",
         tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
         tasksOffset: Number.isFinite(tasksOffset) ? tasksOffset : 0,
         eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
         eventsOffset: Number.isFinite(eventsOffset) ? eventsOffset : 0,
         siteHealth: null,
       });
+      if (monitorApi) {
+        const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
+        const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
+        const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
+        const inm = request.headers.get("if-none-match") || "";
+        if (inm && inm.split(",").some((t) => t.trim() === etag || t.trim() === "*")) {
+          return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+        }
+        return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+      }
       return renderMonitorPage({
         brand,
         issuer: this.env.ISSUER,
         mcpUrl: this.env.MCP_SERVER_URL,
         user,
         snapshot,
-        flash: url.searchParams.get("flash")?.slice(0, 160) || undefined,
-        error: url.searchParams.get("error")?.slice(0, 200) || undefined,
+        flash: scope === "personal" ? url.searchParams.get("flash")?.slice(0, 160) : undefined,
+        error: scope === "personal" ? url.searchParams.get("error")?.slice(0, 200) : undefined,
       });
     }
 
@@ -602,50 +607,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json({ ok: true, siteHealth }, { headers: { "Cache-Control": "private, no-cache" } });
     }
 
-    if (url.pathname === "/api/monitor/snapshot" && request.method === "GET") {
-      const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
-      const hoursRaw = Number(url.searchParams.get("hours") || 24);
-      const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
-      const todayPh = url.searchParams.get("today") === "1";
-      const rawScopeParam = url.searchParams.get("scope");
-      const rawWhoParam = url.searchParams.get("who");
-      const scope: "shared" | "personal" =
-        rawScopeParam === "personal"
-          ? "personal"
-          : rawScopeParam === "shared"
-            ? "shared"
-            : rawWhoParam === "mine"
-              ? "personal"
-              : "shared";
-      const query = url.searchParams.get("q") || "";
-      const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
-      const tasksOffset = Number(url.searchParams.get("tasksOffset") || 0);
-      const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
-      const eventsOffset = Number(url.searchParams.get("eventsOffset") || 0);
-      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
-        hours,
-        todayPh,
-        scope,
-        query,
-        tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
-        tasksOffset: Number.isFinite(tasksOffset) ? tasksOffset : 0,
-        eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
-        eventsOffset: Number.isFinite(eventsOffset) ? eventsOffset : 0,
-        siteHealth: null,
-      });
-      const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
-      const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
-      const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
-      const inm = request.headers.get("if-none-match") || "";
-      if (inm && inm.split(",").some((t) => t.trim() === etag || t.trim() === "*")) {
-        return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
-      }
-      return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
-    }
-
     // Per-user private inbox actions: mark reviewed, snooze, follow, read later
-    if (url.pathname === "/monitor/item-state" && request.method === "POST") {
+    if (url.pathname === "/my-work/item-state" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -685,7 +648,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     }
 
     // Per-user saved filter views (create / delete)
-    if (url.pathname === "/monitor/saved-views" && request.method === "POST") {
+    if (url.pathname === "/my-work/saved-views" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -707,7 +670,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     }
 
     // Per-user Monitor preferences: role view, English/Filipino wording, opt-in digest & quiet hours (strictly scoped to signed-in user)
-    if (url.pathname === "/monitor/prefs" && request.method === "POST") {
+    if (url.pathname === "/my-work/prefs" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -746,7 +709,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     }
 
     // Ask ownership, backup, approver, reminder, escalation & handoff metadata (with correction audit)
-    if (url.pathname === "/monitor/asks/meta" && request.method === "POST") {
+    if (url.pathname === "/my-work/asks/meta" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -762,8 +725,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const askId = String(body?.askId || "").trim().slice(0, 140);
       if (!askId) return Response.json({ ok: false, error: "missing askId" }, { status: 400 });
       const askRow = await this.env.DB
-        .prepare("SELECT id, status FROM open_asks WHERE id = ?1 AND owner_user_id IN (?2, ?3)")
-        .bind(askId, user.id, WORKSPACE_USER_ID)
+        .prepare("SELECT id, status FROM open_asks WHERE id = ?1 AND owner_user_id = ?2")
+        .bind(askId, user.id)
         .first<{ id: string; status: string }>()
         .catch(() => null);
       if (!askRow) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
@@ -804,24 +767,11 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json({ ok: true, askId, assigneeEmail: nextAssignee, backupEmail: nextBackup, approverEmail: nextApprover, reminderAt: nextReminder, escalateAt: nextEscalate, handoffNote: nextNote });
     }
 
-    // Split or regroup a mistakenly grouped topic item
-    if (url.pathname === "/monitor/topics/override" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      const body = (await request.json().catch(() => null)) as { itemKey?: string; topicId?: string; split?: boolean } | null;
-      const itemKey = String(body?.itemKey || "").trim().slice(0, 140);
-      if (!itemKey) return Response.json({ ok: false, error: "missing itemKey" }, { status: 400 });
-      const now = new Date().toISOString();
-      await this.env.DB
-        .prepare(
-          `INSERT INTO monitor_topic_overrides (item_key, topic_id, split_flag, updated_by, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5)
-           ON CONFLICT(item_key) DO UPDATE SET topic_id = excluded.topic_id, split_flag = excluded.split_flag, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-        )
-        .bind(itemKey, String(body?.topicId || "").trim().slice(0, 100), body?.split ? 1 : 0, user.email, now)
-        .run();
-      return Response.json({ ok: true, itemKey, split: Boolean(body?.split) });
+    if (request.method === "POST" && [
+      "/monitor/topics/override", "/monitor/asks/meta", "/monitor/asks/update",
+      "/monitor/prefs", "/monitor/saved-views", "/monitor/item-state", "/monitor/notifications/read",
+    ].includes(url.pathname)) {
+      return Response.json({ error: "Team Monitor is read-only." }, { status: 405 });
     }
 
     if (url.pathname === "/api/site-evidence") {
@@ -860,7 +810,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     }
 
     // Mark an in-portal notification as read (strictly scoped to signed-in user)
-    if (url.pathname === "/monitor/notifications/read" && request.method === "POST") {
+    if (url.pathname === "/my-work/notifications/read" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
@@ -1018,12 +968,12 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Disconnected AI app")}`, 302);
     }
 
-    if (url.pathname === "/monitor/asks/update" && request.method === "POST") {
+    if (url.pathname === "/my-work/asks/update" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
       if (!user) {
-        return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+        return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/my-work`, 302);
       }
       const ct = request.headers.get("Content-Type") || "";
       let askId = "";
@@ -1043,8 +993,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (askId && (nextStatus === "cleared" || nextStatus === "open" || nextStatus === "answered")) {
         const now = new Date().toISOString();
         const prevRow = await this.env.DB
-          .prepare("SELECT status FROM open_asks WHERE id = ?1 AND owner_user_id IN (?2, ?3)")
-          .bind(askId, user.id, WORKSPACE_USER_ID)
+          .prepare("SELECT status FROM open_asks WHERE id = ?1 AND owner_user_id = ?2")
+          .bind(askId, user.id)
           .first<{ status: string }>()
           .catch(() => null);
         const reasonText = note || (nextStatus === "answered" ? `Marked answered by ${user.email}` : `Updated in Monitor by ${user.email}`);
@@ -1055,15 +1005,15 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
                  updated_at = ?2,
                  cleared_at = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?2 ELSE NULL END,
                  cleared_reason = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?3 ELSE NULL END
-             WHERE id = ?4 AND owner_user_id IN (?5, ?6)`,
+             WHERE id = ?4 AND owner_user_id = ?5`,
           )
-          .bind(nextStatus, now, reasonText, askId, user.id, WORKSPACE_USER_ID)
+          .bind(nextStatus, now, reasonText, askId, user.id)
           .run();
         const changed = Number(upd.meta?.changes ?? 0);
         if (changed === 0) {
           await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", false, 0, { askId, nextStatus, reason: "not_found_or_forbidden" });
           if (wantsJson) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
-          return Response.redirect(`${this.env.ISSUER}/monitor?error=${encodeURIComponent("Ask not found or cannot be updated.")}`, 302);
+          return Response.redirect(`${this.env.ISSUER}/my-work?error=${encodeURIComponent("Ask not found or cannot be updated.")}`, 302);
         }
         await this.env.DB
           .prepare(
@@ -1079,7 +1029,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       } else if (wantsJson) {
         return Response.json({ ok: false, error: "invalid_request" }, { status: 400 });
       }
-      return Response.redirect(`${this.env.ISSUER}/monitor?flash=${encodeURIComponent(nextStatus === "cleared" ? "Marked ask as done" : "Reopened ask")}`, 302);
+      return Response.redirect(`${this.env.ISSUER}/my-work?flash=${encodeURIComponent(nextStatus === "cleared" ? "Marked ask as done" : "Reopened ask")}`, 302);
     }
 
     // Public benchmarks with a live freshness strip read straight from production sync_state

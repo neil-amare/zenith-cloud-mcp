@@ -5,6 +5,7 @@ vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
 import { liveSources } from "../src/auth/html.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
 import { verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../src/shared/identityLinks.js";
+import { upsertOpenAsks } from "../src/shared/intelligence.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
@@ -396,9 +397,11 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const now = Date.parse("2026-12-12T14:30:00.000Z");
     const nowIso = new Date(now).toISOString();
     sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES ('u1', 'u1@example.test', 'Test User', 'h', 's', 'member', ?)").run(nowIso);
+    sqlite.prepare("INSERT INTO pumble_channels (id,name,captured_at) VALUES ('ch','campaigns',?)").run(nowIso);
+    sqlite.prepare("INSERT INTO pumble_messages (id,channel_id,text,ts,captured_at) VALUES ('pumble','ch','Urgent: approve lp-1 price?',?,?)").run(now, nowIso);
     sqlite.prepare("INSERT INTO monitor_user_prefs (user_id, role_view, lang, digest_opt_in, digest_channel, quiet_start_ph, quiet_end_ph, updated_at) VALUES ('u1', 'marketing', 'tl', 1, 'portal_preview', '21:00', '08:00', ?)").run(nowIso);
-    sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('a_wf', '__workspace__', 'pumble', '#campaigns', 'Urgent: approve lp-1 price?', 'Ana', 'open', ?, ?)").run(nowIso, nowIso);
-    sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, handoff_note, updated_by, updated_at) VALUES ('a_wf', 'u1@example.test', 'backup@example.test', 'Confirm before 9pm', 'u1@example.test', ?)").run(nowIso);
+    sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('pumble:pumble', '__workspace__', 'pumble', '#campaigns', 'Urgent: approve lp-1 price?', 'Ana', 'open', ?, ?)").run(nowIso, nowIso);
+    sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, handoff_note, updated_by, updated_at) VALUES ('pumble:pumble', 'u1@example.test', 'backup@example.test', 'Confirm before 9pm', 'u1@example.test', ?)").run(nowIso);
     const snap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: now });
     expect(snap.prefs.lang).toBe("tl");
     expect(snap.quietHoursActive).toBe(true);
@@ -488,6 +491,24 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(ms.first_connection_at).toBe("2026-12-10T01:00:00.000Z");
     expect(ms.first_connection_service).toBe("monday");
     expect(ms.first_brief_at).toBe("2026-12-12T02:00:00.000Z");
+  });
+
+  it("keeps shared requests automatic and restores questions cut off in old Pumble previews", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    const intro = "A long description of the page. ".repeat(10);
+    sqlite.prepare("INSERT INTO pumble_channels (id,name,kind,is_private,captured_at) VALUES ('ch','funnels','private',1,?)").run(now);
+    sqlite.prepare("INSERT INTO pumble_messages (id,channel_id,text,ts,captured_at) VALUES ('msg','ch',?,?,?)").run(intro + "Can we publish lp-1 today?", Date.now(), now);
+    const old = { id: "pumble:msg", source: "pumble", askText: intro.slice(0, 260) };
+    await upsertOpenAsks(db, [old]);
+    expect(await upsertOpenAsks(db, [{ ...old, askText: "New text", ownerUserId: "u1" }])).toBe(0);
+    expect((await buildMonitorSnapshot(db, "u1")).openAsks).toHaveLength(0);
+    sqlite.prepare("INSERT INTO shared_channel_policies (source,channel_id,allowed,updated_at) VALUES ('pumble','ch',1,?)").run(now);
+    const allowed = await buildMonitorSnapshot(db, "u1");
+    expect(allowed.openAsks[0].text).toContain("Can we publish");
+    sqlite.exec("UPDATE pumble_channels SET kind='direct'");
+    expect((await buildMonitorSnapshot(db, "u1")).openAsks).toHaveLength(0);
   });
 
   it("keeps missing, late and incomplete shared syncs out of the live count", async () => {

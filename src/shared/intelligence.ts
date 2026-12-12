@@ -1,5 +1,6 @@
 import { acquireD1Lock, releaseD1Lock } from "./locks.js";
 import { extractLinks } from "./redaction.js";
+import { sharedPumbleChannelSql } from "./syncScope.js";
 import { WORKSPACE_USER_ID } from "./users.js";
 
 export interface FtsDoc {
@@ -365,7 +366,9 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     db.prepare("SELECT id, COALESCE(NULLIF(display_name, ''), name) as name FROM pumble_people").all<{ id: string; name: string }>(),
     db
       .prepare(
-        "SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id WHERE m.deleted = 0 AND c.kind NOT IN ('direct', 'self') AND NOT EXISTS (SELECT 1 FROM shared_channel_policies p WHERE p.source = 'pumble' AND p.channel_id = c.id AND p.allowed = 0) ORDER BY m.ts DESC LIMIT 2000",
+        `SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts
+         FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id
+         WHERE m.deleted = 0 AND ${sharedPumbleChannelSql} ORDER BY m.ts DESC LIMIT 2000`,
       )
       .all<{ id: string; ch: string; author: string; text: string; ts: number }>(),
     db
@@ -800,7 +803,7 @@ export function extractAskCandidates(items: Array<{ id: string; source: string; 
       id: `${it.source}:${it.id}`,
       source: it.source,
       sourceRef: it.ref,
-      askText: text.slice(0, 260),
+      askText: text,
       owner: it.author || "unknown",
       evidenceUrl: links[0] || null,
       ts: it.ts,
@@ -828,7 +831,8 @@ export async function upsertOpenAsks(
              due_date = COALESCE(excluded.due_date, open_asks.due_date),
              status = CASE WHEN open_asks.status IN ('cleared', 'answered', 'likely_cleared') AND excluded.status = 'open' THEN open_asks.status ELSE excluded.status END,
              evidence_url = COALESCE(excluded.evidence_url, open_asks.evidence_url),
-             updated_at = CASE WHEN open_asks.ask_text != excluded.ask_text OR open_asks.status != excluded.status THEN excluded.updated_at ELSE open_asks.updated_at END`,
+             updated_at = CASE WHEN open_asks.ask_text != excluded.ask_text OR open_asks.status != excluded.status THEN excluded.updated_at ELSE open_asks.updated_at END
+           WHERE open_asks.owner_user_id = excluded.owner_user_id`,
         )
         .bind(
           a.id,
@@ -846,10 +850,12 @@ export async function upsertOpenAsks(
         ),
     );
   }
+  let changed = 0;
   for (let i = 0; i < stmts.length; i += 60) {
-    await db.batch(stmts.slice(i, i + 60));
+    const results = await db.batch(stmts.slice(i, i + 60));
+    for (const result of results) changed += result.meta.changes ?? 0;
   }
-  return asks.length;
+  return changed;
 }
 
 export function parseGoogleDocOrSheetUrl(url: string): { kind: "doc" | "sheet" | "drive_file"; id: string } | null {

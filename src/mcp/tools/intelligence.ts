@@ -742,7 +742,7 @@ export function registerIntelligenceTools(
 
   reg(
     "zenith_open_asks",
-    "intelligence",
+    "Read synced requests. Add or clear requests in your own account.",
     "Read, add, or clear items in the persistent cross-run open asks ledger stored in D1.",
     {
       action: z.enum(["list", "add", "clear"]).optional(),
@@ -758,10 +758,11 @@ export function registerIntelligenceTools(
     },
     async (a) => {
       const mode = a.action || "list";
+      if (mode !== "list" && actorUserId === WORKSPACE_USER_ID) throw new Error("Shared requests sync automatically.");
       if (mode === "add") {
         if (!a.askText) throw new Error("askText is required to add an open ask");
         const id = a.id || `manual:${crypto.randomUUID().slice(0, 12)}`;
-        await upsertOpenAsks(deps.db, [
+        const changed = await upsertOpenAsks(deps.db, [
           {
             id,
             ownerUserId: actorUserId,
@@ -774,14 +775,15 @@ export function registerIntelligenceTools(
             evidenceUrl: a.evidenceUrl,
           },
         ]);
+        if (!changed) throw new Error("This request ID is unavailable.");
         return { ok: true, id, status: "open" };
       }
       if (mode === "clear") {
         if (!a.id) throw new Error("id is required to clear an open ask");
         const now = new Date().toISOString();
         const update = await deps.db
-          .prepare(`UPDATE open_asks SET status = 'cleared', cleared_at = ?3, updated_at = ?3 WHERE ${visibleOwnerSql} AND id = ?4`)
-          .bind(actorUserId, WORKSPACE_USER_ID, now, a.id)
+          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?2, updated_at = ?2 WHERE owner_user_id = ?1 AND id = ?3")
+          .bind(actorUserId, now, a.id)
           .run();
         if (!update.meta.changes) throw new Error("This request is unavailable. Refresh your open requests.");
         return { ok: true, id: a.id, status: "cleared", clearedAt: now };

@@ -6,6 +6,7 @@ import {
   type AskSeverity,
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
+import { sharedPumbleChannelSql, syncIsCurrent } from "../shared/syncScope.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import type { PortalNotificationView } from "../shared/portalInbox.js";
 import {
@@ -130,7 +131,7 @@ export interface MonitorEventView {
 export interface MonitorSourceHealth {
   source: string;
   name: string;
-  status: "complete" | "partial" | "blocked" | "error" | "missing";
+  status: "complete" | "partial" | "blocked" | "error" | "missing" | "stale";
   perTeammate: boolean;
   lastSyncLabel: string | null;
   lastSyncPh: string | null;
@@ -223,6 +224,8 @@ export interface MonitorSnapshot {
     answeredAsks: number;
     activeTasks: number;
     completedTasks: number;
+    referenceItems: number;
+    overdueTasks: number;
     excludedTasks: number;
     unknownStatusTasks: number;
     readyTasks: number;
@@ -278,26 +281,29 @@ export interface MonitorSnapshot {
   };
 }
 
-const SOURCE_DEFS: ReadonlyArray<{ source: string; name: string; perTeammate?: boolean; staleWarnMin: number }> = [
-  { source: "pumble", name: "Pumble", staleWarnMin: 20 },
-  { source: "amare", name: "Amare Work", perTeammate: true, staleWarnMin: 20 },
-  { source: "monday", name: "Monday.com", staleWarnMin: 90 },
-  { source: "cms", name: "Zenith CMS", staleWarnMin: 90 },
-  { source: "wordpress", name: "WordPress", staleWarnMin: 90 },
-  { source: "checkout", name: "Amare Checkout", staleWarnMin: 360 },
-  { source: "klaviyo", name: "Klaviyo", staleWarnMin: 90 },
-  { source: "gmail", name: "Gmail", perTeammate: true, staleWarnMin: 90 },
-  { source: "drive", name: "Google Drive", perTeammate: true, staleWarnMin: 90 },
+const SOURCE_DEFS: ReadonlyArray<{ source: string; name: string; perTeammate?: boolean }> = [
+  { source: "pumble", name: "Pumble" },
+  { source: "amare", name: "Amare Work", perTeammate: true },
+  { source: "monday", name: "Monday.com" },
+  { source: "cms", name: "Zenith CMS" },
+  { source: "wordpress", name: "WordPress" },
+  { source: "checkout", name: "Amare Checkout" },
+  { source: "klaviyo", name: "Klaviyo" },
+  { source: "gmail", name: "Gmail", perTeammate: true },
+  { source: "drive", name: "Google Drive", perTeammate: true },
 ];
 
 interface BoardColumnSchema {
+  referenceOnly: boolean;
+  doneLabels: Set<string>;
   statusIds: string[];
   peopleIds: string[];
   dateIds: string[];
 }
 
 function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardColumnSchema {
-  const cols = safeJsonParse<Array<{ id?: string; title?: string; type?: string }>>(columnsJson, []).value;
+  const cols = safeJsonParse<Array<{ id?: string; title?: string; type?: string; doneLabels?: string[] }>>(columnsJson, []).value;
+  const doneLabels = new Set<string>();
   const statusIds: string[] = [];
   const primaryPeopleIds: string[] = [];
   const secondaryPeopleIds: string[] = [];
@@ -309,6 +315,7 @@ function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardCo
     if (!id) continue;
     if (title === "status" || title === "stage" || title === "task status") {
       statusIds.push(id);
+      for (const label of c.doneLabels ?? []) doneLabels.add(label.trim().toLowerCase());
     } else if (title === "owner" || title === "task owner" || title === "people" || title === "assignee") {
       primaryPeopleIds.push(id);
     } else if ((type === "people" || type === "multiple_person") && !title.includes("requested by") && !title.includes("reviewer")) {
@@ -322,7 +329,9 @@ function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardCo
       dateIds.push(id);
     }
   }
-  return { statusIds, peopleIds: [...primaryPeopleIds, ...secondaryPeopleIds], dateIds };
+  const peopleIds = [...primaryPeopleIds, ...secondaryPeopleIds];
+  const referenceOnly = !statusIds.length && !peopleIds.length && !dateIds.length && cols.some(c => c.type === "link");
+  return { statusIds, doneLabels, peopleIds, dateIds, referenceOnly };
 }
 
 function extractMondayFields(
@@ -377,7 +386,7 @@ const EXCLUDED_STATUS_RE = /^\s*(scrap|scrapped|excluded|parked|archived|cancel|
 const NOT_DONE_RE = /\b(not|un|pending|waiting)\s+(ready|published|live|done|complete|completed)\b/i;
 const COMPLETED_STATUS_RE = /^\s*(done|published|published website|live|complete|completed|closed|shipped|resolved)\b/i;
 const READY_STATUS_RE = /\b(ready|approved|for review|for approval|qa ready|ready to publish|ready for launch)\b/i;
-const ACTIVE_STATUS_RE = /\b(to-?do|in progress|working|stuck|blocked|review|pending|waiting|draft|open|assigned|editing|design|revision|backlog|doing|started|scheduled|testing|qa|wip|follow.?up)\b/i;
+const ACTIVE_STATUS_RE = /\b(to-?do|in progress|working|stuck|blocked|review|pending|waiting|draft|open|assigned|editing|design|revision|backlog|doing|started|scheduled|testing|ideation|copy writing|docs|page build|final checking|qa|wip|follow.?up)\b/i;
 
 export function classifyMondayStatus(status: string): MonitorTaskView["statusBucket"] {
   const clean = (status || "").trim();
@@ -447,6 +456,8 @@ export async function buildMonitorSnapshot(
     hours?: number;
     todayPh?: boolean;
     scope?: "shared" | "personal";
+    category?: string;
+    taskFilter?: string;
     query?: string;
     tasksLimit?: number;
     tasksOffset?: number;
@@ -460,8 +471,19 @@ export async function buildMonitorSnapshot(
   const scope: "shared" | "personal" = opts.scope === "personal" ? "personal" : "shared";
   const todayPh = Boolean(opts.todayPh);
   const windowHours = Math.min(Math.max(opts.hours ?? 24, 1), 168);
+  const todayDateKey = formatPhDateStamp(nowMs);
+  const isoToDateKey = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
+    const trimmed = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) return null;
+    return formatPhDateStamp(parsed);
+  };
   const sinceMs = todayPh ? Date.parse(manilaDayStartIso(nowMs)) : nowMs - windowHours * 3600_000;
-  const sinceIso = new Date(sinceMs).toISOString();
+  const sinceIso = new Date(nowMs - 7 * 86400_000).toISOString();
+  const category = MONITOR_CATEGORIES.find(c => c.id === opts.category)?.id;
+  const inCategory = (id: MonitorCategory) => !category || category === id;
   const parsedQ = parseNaturalMonitorQuery(opts.query || "");
   const q = parsedQ.text;
   const tasksLimit = Math.min(Math.max(opts.tasksLimit ?? 60, 1), 500);
@@ -470,9 +492,13 @@ export async function buildMonitorSnapshot(
   const eventsOffset = Math.max(0, Math.floor(opts.eventsOffset ?? 0));
   const scopeOwnerA = scope === "shared" ? WORKSPACE_USER_ID : actorUserId;
   const scopeOwnerB = WORKSPACE_USER_ID;
-  const ownerWhere = "((owner_user_id=?1 AND ?1<>?2) OR (owner_user_id=?2 AND source NOT IN ('amare','gmail','drive')))";
+  const ownerWhere = `((owner_user_id=?1 AND ?1<>?2) OR
+    (owner_user_id=?2 AND source IN ('pumble','monday','wordpress','cms','checkout','klaviyo')))`;
+  const sharedMessages = `SELECT m.id, m.text FROM pumble_messages m
+    JOIN pumble_channels c ON c.id=m.channel_id WHERE m.deleted=0 AND ${sharedPumbleChannelSql}`;
   const requiresTaskFields = parsedQ.onlyNoDate || parsedQ.onlyOverdue || parsedQ.onlyUnassigned || Boolean(parsedQ.status);
   const feedWhere = `${ownerWhere} AND ts >= ?3
+    AND (source<>'pumble' OR owner_user_id<>?2 OR EXISTS (${sharedMessages} AND m.id=change_feed.ref_id))
     AND (?4='' OR source=?4)
     AND (?5='' OR instr(lower(actor),?5)>0)
     AND (?6='' OR instr(lower(title),?6)>0 OR instr(lower(summary),?6)>0 OR instr(lower(container),?6)>0
@@ -484,15 +510,13 @@ export async function buildMonitorSnapshot(
 
   const [
     syncStates,
-    openAsksRes,
-    answeredAsksRes,
+    askRows,
     boardsRes,
     mondayRes,
     cmsSnap,
     klavSnap,
     chkDiff,
     wpDiff,
-    dailyFeedRes,
     itemStateRes,
     savedViewsRes,
     matchingFeed,
@@ -502,16 +526,18 @@ export async function buildMonitorSnapshot(
     pumblePersonRes,
     prefsRow,
     askMetaRes,
-    topicOverridesRes,
     notificationsRes,
   ] = await Promise.all([
-    listAllSyncStates(db).catch(() => []),
+    listAllSyncStates(db),
     db
       .prepare(
-        `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
-         FROM open_asks
-         WHERE ${ownerWhere} AND status = 'open'
-         ORDER BY updated_at DESC`,
+        `SELECT a.id, owner_user_id, source, source_ref, COALESCE(msg.text, ask_text) AS ask_text,
+                owner, due_date, status, evidence_url, cleared_reason, updated_at
+         FROM open_asks a
+         LEFT JOIN (${sharedMessages}) msg ON source='pumble' AND msg.id=substr(a.id,8)
+         WHERE ${ownerWhere} AND status IN ('open','answered','likely_cleared')
+           AND (source<>'pumble' OR owner_user_id<>?2 OR msg.id IS NOT NULL)
+         ORDER BY updated_at DESC, a.id DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
       .all<{
@@ -528,35 +554,14 @@ export async function buildMonitorSnapshot(
         updated_at: string;
       }>(),
     db
-      .prepare(
-        `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
-         FROM open_asks
-         WHERE ${ownerWhere} AND status IN ('answered', 'likely_cleared')
-         ORDER BY updated_at DESC`,
-      )
-      .bind(scopeOwnerA, scopeOwnerB)
-      .all<{
-        id: string;
-        owner_user_id: string;
-        source: string;
-        source_ref: string | null;
-        ask_text: string;
-        owner: string | null;
-        due_date: string | null;
-        status: string;
-        evidence_url: string | null;
-        cleared_reason: string | null;
-        updated_at: string;
-      }>(),
-    db
-      .prepare("SELECT id, name, workspace_id, columns_json FROM monday_boards WHERE LOWER(COALESCE(kind, '')) != 'private'")
+      .prepare("SELECT id, name, workspace_id, columns_json FROM monday_boards WHERE kind IN ('public','share') AND state = 'active'")
       .all<{ id: string; name: string; workspace_id: string | null; columns_json: string | null }>(),
     db
       .prepare(
         `SELECT i.id, i.board_id, i.name, i.group_title, i.creator, i.updated_at, i.columns_json, COALESCE(b.name, i.board_id) as board_name, COALESCE(b.workspace_id, '') as workspace_id
          FROM monday_items i
-         LEFT JOIN monday_boards b ON b.id = i.board_id
-         WHERE i.deleted = 0 AND i.archived = 0 AND LOWER(COALESCE(b.kind, '')) != 'private'
+         JOIN monday_boards b ON b.id = i.board_id
+         WHERE i.deleted = 0 AND i.archived = 0 AND b.kind IN ('public','share') AND b.state = 'active'
          ORDER BY i.updated_at DESC, i.id DESC`,
       )
       .all<{
@@ -570,20 +575,10 @@ export async function buildMonitorSnapshot(
         board_name: string;
         workspace_id: string;
       }>(),
-    getSourceSnapshot<Record<string, unknown>>(db, "cms_summary").catch(() => null),
-    getSourceSnapshot<Record<string, unknown>>(db, "klaviyo_summary").catch(() => null),
-    getSourceSnapshot<Record<string, unknown>>(db, "checkout_diff").catch(() => null),
-    getSourceSnapshot<Record<string, unknown>>(db, "wordpress_diff").catch(() => null),
-    db
-      .prepare(
-        `SELECT date(datetime(substr(ts, 1, 19), '+8 hours')) as manila_day, COUNT(*) as c
-         FROM change_feed
-         WHERE ${feedWhere}
-         GROUP BY manila_day`,
-      )
-      .bind(...feedArgs(new Date(nowMs - 7 * 86400_000).toISOString()))
-      .all<{ manila_day: string; c: number }>()
-      .catch(() => ({ results: [] as Array<{ manila_day: string; c: number }> })),
+    getSourceSnapshot<Record<string, unknown>>(db, "cms_summary"),
+    getSourceSnapshot<Record<string, unknown>>(db, "klaviyo_summary"),
+    getSourceSnapshot<Record<string, unknown>>(db, "checkout_diff"),
+    getSourceSnapshot<Record<string, unknown>>(db, "wordpress_diff"),
     scope === "personal"
       ? db
           .prepare("SELECT item_key, reviewed_at, snoozed_until, followed, read_later FROM monitor_user_item_state WHERE user_id = ?1")
@@ -632,10 +627,6 @@ export async function buildMonitorSnapshot(
       .prepare("SELECT ask_id, assignee_email, backup_email, approver_email, reminder_at, escalate_at, handoff_note FROM ask_workflow_meta")
       .all<{ ask_id: string; assignee_email: string | null; backup_email: string | null; approver_email: string | null; reminder_at: string | null; escalate_at: string | null; handoff_note: string | null }>()
       .catch(() => ({ results: [] as Array<{ ask_id: string; assignee_email: string | null; backup_email: string | null; approver_email: string | null; reminder_at: string | null; escalate_at: string | null; handoff_note: string | null }> })),
-    db
-      .prepare("SELECT item_key, topic_id, split_flag FROM monitor_topic_overrides")
-      .all<{ item_key: string; topic_id: string; split_flag: number }>()
-      .catch(() => ({ results: [] as Array<{ item_key: string; topic_id: string; split_flag: number }> })),
     scope === "personal" && actorUserId !== WORKSPACE_USER_ID
       ? db
           .prepare("SELECT id, kind, title, body, link, read_at, created_at FROM portal_notifications WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 20")
@@ -656,7 +647,6 @@ export async function buildMonitorSnapshot(
       }
     : { ...DEFAULT_MONITOR_PREFS };
   const askMetaById = new Map((askMetaRes.results || []).map((m) => [m.ask_id, m]));
-  const topicOverrides = new Map((topicOverridesRes.results || []).map((o) => [o.item_key, { topicId: o.topic_id, splitFlag: Boolean(o.split_flag) }]));
   const identity: VerifiedActorIdentity = {
     exactEmails: new Set<string>(),
     exactFullNames: new Set<string>(),
@@ -729,67 +719,41 @@ export async function buildMonitorSnapshot(
   }
 
   const stateByKey = new Map(syncStates.map((s) => [s.source, s]));
-  const sources: MonitorSourceHealth[] = SOURCE_DEFS.map((def) => {
-    // In shared/meeting scope, never read or expose the signed-in user's personal sync state or error text
-    if (def.perTeammate && scope === "shared") {
-      return {
-        source: def.source,
-        name: def.name,
-        status: "missing",
-        perTeammate: true,
-        lastSyncLabel: null,
-        lastSyncPh: null,
-        newestLabel: null,
-        newestPh: null,
-        fetched: null,
-        expected: null,
-        ageMinutes: null,
-        lastError: null,
-      };
-    }
+  const visibleSources = SOURCE_DEFS.filter(def => scope === "personal" || !def.perTeammate);
+  const sources = visibleSources.map<MonitorSourceHealth>((def) => {
     const row = def.perTeammate
       ? (actorUserId === WORKSPACE_USER_ID ? stateByKey.get(def.source) : stateByKey.get(`${def.source}:${actorUserId}`))
       : stateByKey.get(def.source);
-    const lastSyncPh = row?.lastSyncAt ? formatPhTime(row.lastSyncAt) : null;
+    const syncTime = Date.parse(row?.lastSyncAt ?? "");
+    const validTime = Number.isFinite(syncTime) && syncTime <= nowMs + 60_000;
+    const ageMinutes = validTime ? Math.round((nowMs - syncTime) / 60_000) : null;
+    const lastSyncPh = validTime ? formatPhTime(syncTime) : null;
     const newestPh = row?.newestAt ? formatPhTime(row.newestAt) : null;
-    const status = !row
-      ? "missing"
-      : row.status === "complete"
-        ? "complete"
-        : row.status === "partial"
-          ? "partial"
-          : row.status === "blocked"
-            ? "blocked"
-            : "error";
+    let status: MonitorSourceHealth["status"] = "missing";
+    if (row) {
+      if (row.status === "blocked" || row.status === "error") status = row.status;
+      else if (row.status !== "complete" || row.corruptMeta ||
+        (row.expectedCount !== null && row.fetchedCount !== row.expectedCount)) status = "partial";
+      else if (!syncIsCurrent({ source: def.source, status: row.status, ageMinutes })) status = "stale";
+      else status = "complete";
+    }
     return {
       source: def.source,
       name: def.name,
       status,
       perTeammate: Boolean(def.perTeammate),
-      lastSyncLabel: row?.lastSyncAt ? formatRelativeAge(row.lastSyncAt, nowMs) || lastSyncPh : null,
+      lastSyncLabel: lastSyncPh ? formatRelativeAge(syncTime, nowMs) || lastSyncPh : null,
       lastSyncPh,
       newestLabel: row?.newestAt ? formatRelativeAge(row.newestAt, nowMs) || newestPh : null,
       newestPh,
       fetched: row?.fetchedCount ?? null,
       expected: row?.expectedCount ?? null,
-      ageMinutes: row?.ageMinutes ?? null,
+      ageMinutes,
       lastError: row?.lastError || null,
     };
   });
 
-  const mapAsk = (r: {
-    id: string;
-    owner_user_id: string;
-    source: string;
-    source_ref: string | null;
-    ask_text: string;
-    owner: string | null;
-    due_date: string | null;
-    status: string;
-    evidence_url: string | null;
-    cleared_reason: string | null;
-    updated_at: string;
-  }): MonitorAskView | null => {
+  const mapAsk = (r: (typeof askRows.results)[number]): MonitorAskView | null => {
     const severity = classifyAskSeverity(r.ask_text, r.owner || "", r.source_ref || "");
     if (!severity) return null;
     const ph = formatPhTime(r.updated_at) || r.updated_at;
@@ -797,7 +761,7 @@ export async function buildMonitorSnapshot(
     const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : null;
     const reason = r.cleared_reason || (rawUrl.startsWith("reply:") ? rawUrl.replace(/^reply:[a-z]+:[^\s]+\s*/i, "Replied ") : null);
     const st = itemStateByKey.get(`ask:${r.id}`);
-    const wf = askMetaById.get(r.id);
+    const wf = scope === "personal" ? askMetaById.get(r.id) : undefined;
     const isPrivate = r.owner_user_id !== WORKSPACE_USER_ID;
     let relation: MonitorAskView["relation"] = "team";
     if (isPrivate) relation = "private";
@@ -840,28 +804,33 @@ export async function buildMonitorSnapshot(
     if (parsedQ.source && !a.source.toLowerCase().includes(parsedQ.source)) return false;
     if (parsedQ.owner && !`${a.owner} ${a.assigneeEmail || ""}`.toLowerCase().includes(parsedQ.owner)) return false;
     if (parsedQ.status && !a.status.toLowerCase().includes(parsedQ.status)) return false;
-    if (parsedQ.onlyNoDate && a.dueDate) return false;
     if (parsedQ.onlyUnassigned && a.assigneeEmail) return false;
-    if (parsedQ.onlyOverdue && (!a.dueDate || a.dueDate >= formatPhDateStamp(nowMs))) return false;
+    const due = isoToDateKey(a.dueDate);
+    if (parsedQ.onlyNoDate && due) return false;
+    if (parsedQ.onlyOverdue && (!due || due >= todayDateKey)) return false;
     if (q) {
       const hay = `${a.text} ${a.owner} ${a.container} ${a.source}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   };
-  const openAsks = (openAsksRes.results || [])
-    .map(mapAsk)
-    .filter((a): a is MonitorAskView => a !== null && askMatchesScopeAndQuery(a))
-    .sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
-  const answeredAsks = (answeredAsksRes.results || [])
-    .map(mapAsk)
+  const asks = askRows.results.map(mapAsk)
     .filter((a): a is MonitorAskView => a !== null && askMatchesScopeAndQuery(a));
+  const matchingAsks = asks.filter(a => a.status === "open")
+    .sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+  const openAsks = matchingAsks.filter(a => inCategory(a.category));
+  const answeredAsks = asks.filter(a => a.status !== "open" && inCategory(a.category));
 
-  const rawParsedTasks = (mondayRes.results || []).map((t) => {
-    const { status, owner, dueDate, assigneeIds } = extractMondayFields(t.columns_json || "{}", boardSchemas.get(t.board_id));
-    const ts = t.updated_at || new Date(nowMs).toISOString();
-    const ph = formatPhTime(ts) || ts;
-    const statusBucket = classifyMondayStatus(status);
+  const workRows = mondayRes.results.filter(t => !boardSchemas.get(t.board_id)?.referenceOnly);
+  const referenceItems = scope === "shared" ? mondayRes.results.length - workRows.length : 0;
+  const rawParsedTasks = workRows.map((t) => {
+    const schema = boardSchemas.get(t.board_id);
+    const { status, owner, dueDate, assigneeIds } = extractMondayFields(t.columns_json || "{}", schema);
+    const ts = t.updated_at;
+    const ph = formatPhTime(ts) || "Unknown";
+    const statusBucket = schema?.doneLabels.has(status.toLowerCase()) && !EXCLUDED_STATUS_RE.test(status)
+      ? "completed"
+      : classifyMondayStatus(status);
     return {
       assigneeIds,
       workspaceId: String(t.workspace_id || "").trim(),
@@ -874,10 +843,10 @@ export async function buildMonitorSnapshot(
         status,
         statusBucket,
         owner: owner || "Unassigned",
-        dueDate,
+        dueDate: isoToDateKey(dueDate),
         url: `https://tryzenith.monday.com/boards/${encodeURIComponent(t.board_id)}/pulses/${encodeURIComponent(t.id)}`,
         category: categorizeItem(`${t.name} ${t.group_title || ""}`, "monday", t.board_name),
-        updatedLabel: formatRelativeAge(ts, nowMs) || ph,
+        updatedLabel: ts ? formatRelativeAge(ts, nowMs) || ph : "Unknown",
         updatedPh: ph,
       } as MonitorTaskView,
     };
@@ -907,7 +876,7 @@ export async function buildMonitorSnapshot(
       })
     : rawParsedTasks;
   const allTasks: MonitorTaskView[] = scopedParsedTasks.map((x) => x.view);
-  const todayPhKeyEarly = formatPhDateStamp(nowMs);
+  const isOverdue = (t: MonitorTaskView) => Boolean(t.dueDate && t.dueDate < todayDateKey);
   const hasTaskFilter = Boolean(q || parsedQ.source || parsedQ.owner || parsedQ.status || parsedQ.onlyOverdue || parsedQ.onlyUnassigned || parsedQ.onlyNoDate);
   const queryFilteredAllTasks = hasTaskFilter
     ? allTasks.filter((t) => {
@@ -916,10 +885,7 @@ export async function buildMonitorSnapshot(
         if (parsedQ.status && !t.status.toLowerCase().includes(parsedQ.status)) return false;
         if (parsedQ.onlyUnassigned && t.owner && !/^unassigned$/i.test(t.owner)) return false;
         if (parsedQ.onlyNoDate && t.dueDate) return false;
-        if (parsedQ.onlyOverdue) {
-          const dk = t.dueDate ? (/^\d{4}-\d{2}-\d{2}$/.test(t.dueDate.trim()) ? t.dueDate.trim() : Number.isFinite(Date.parse(t.dueDate)) ? formatPhDateStamp(Date.parse(t.dueDate)) : null) : null;
-          if (!dk || dk >= todayPhKeyEarly) return false;
-        }
+        if (parsedQ.onlyOverdue && !isOverdue(t)) return false;
         if (q) {
           return (
             t.name.toLowerCase().includes(q) ||
@@ -932,14 +898,31 @@ export async function buildMonitorSnapshot(
         return true;
       })
     : allTasks;
-  const completedTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "completed").length;
-  const excludedTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "excluded").length;
-  const unknownStatusTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "unknown").length;
-  const actionableTasks = queryFilteredAllTasks.filter((t) => t.statusBucket !== "completed" && t.statusBucket !== "excluded");
-  const tasksHasMore = tasksOffset + tasksLimit < actionableTasks.length;
-  const tasks = actionableTasks.slice(tasksOffset, tasksOffset + tasksLimit);
+  const completedTasksCount = queryFilteredAllTasks.filter((t) => inCategory(t.category) && t.statusBucket === "completed").length;
+  const excludedTasksCount = queryFilteredAllTasks.filter((t) => inCategory(t.category) && t.statusBucket === "excluded").length;
+  const matchingTasks = queryFilteredAllTasks.filter(t => t.statusBucket !== "completed" && t.statusBucket !== "excluded");
+  const actionableTasks = matchingTasks.filter(t => inCategory(t.category));
+  const selectedTasks = actionableTasks.filter(t => {
+    switch (opts.taskFilter) {
+      case "overdue": return isOverdue(t);
+      case "no_date": return !t.dueDate;
+      case "unassigned": return t.owner === "Unassigned";
+      case "ready": return t.statusBucket === "ready";
+      case "progress": return t.statusBucket === "in_progress";
+      case "unknown": return t.statusBucket === "unknown";
+      default: return true;
+    }
+  });
+  const tasksHasMore = tasksOffset + tasksLimit < selectedTasks.length;
+  const tasks = selectedTasks.slice(tasksOffset, tasksOffset + tasksLimit);
 
-  const rawFeedRows = matchingFeed.results.slice(eventsOffset, eventsOffset + eventsLimit + 1);
+  const week = matchingFeed.results.map(e => ({
+    ...e,
+    category: categorizeItem(`${e.title} ${e.summary}`, e.source, e.container),
+  }));
+  const updates = week.filter(e => Date.parse(e.ts) >= sinceMs && Date.parse(e.ts) <= nowMs);
+  const selectedEvents = updates.filter(e => inCategory(e.category));
+  const rawFeedRows = selectedEvents.slice(eventsOffset, eventsOffset + eventsLimit + 1);
   const eventsHasMore = rawFeedRows.length > eventsLimit;
   const events: MonitorEventView[] = rawFeedRows.slice(0, eventsLimit).map((e) => {
     const ph = formatPhTime(e.ts) || e.ts;
@@ -952,7 +935,7 @@ export async function buildMonitorSnapshot(
       title: e.title,
       summary: e.summary || e.title,
       link: e.link && /^https?:\/\//i.test(e.link) ? e.link : null,
-      category: categorizeItem(`${e.title} ${e.summary}`, e.source, e.container),
+      category: e.category,
       atLabel: formatRelativeAge(e.ts, nowMs) || ph,
       atPh: ph,
       isPrivate: e.owner_user_id !== WORKSPACE_USER_ID,
@@ -966,7 +949,7 @@ export async function buildMonitorSnapshot(
     publishedLandingPages?: number;
     draftLandingPages?: number;
   };
-  const campaigns: MonitorCampaignView[] = [
+  const matchingCampaigns: MonitorCampaignView[] = [
     ...(cmsPayload.activeCampaigns || []).map((c) => ({
       slug: String(c.slug || ""),
       status: String(c.status || "published"),
@@ -987,13 +970,14 @@ export async function buildMonitorSnapshot(
     })),
   ].filter((c) => Boolean(c.slug) && (!parsedQ.source || parsedQ.source === "cms") &&
     !requiresTaskFields && !parsedQ.owner && (!q || [c.slug,c.landingPage,c.status].join(" ").toLowerCase().includes(q)));
+  const campaigns = inCategory("campaigns") ? matchingCampaigns : [];
 
   const chkPayload = (chkDiff?.payload || {}) as {
     splitDeltas?: Array<{ name: string; status: string; leader: string; leaderChanged?: boolean; day: string; visitors: number; orders: number; ordersDelta?: number }>;
     changedPagesCount?: number;
     changedOffersCount?: number;
   };
-  const splits: MonitorSplitView[] = (chkPayload.splitDeltas || []).filter(s => (!parsedQ.source || parsedQ.source === "checkout") &&
+  const matchingSplits: MonitorSplitView[] = (chkPayload.splitDeltas || []).filter(s => (!parsedQ.source || parsedQ.source === "checkout") &&
     !requiresTaskFields && !parsedQ.owner && (!q || s.name.toLowerCase().includes(q))).map((s) => ({
     name: s.name,
     status: s.status,
@@ -1005,13 +989,12 @@ export async function buildMonitorSnapshot(
     ordersDelta: Number(s.ordersDelta || 0),
   }));
 
+  const splits = inCategory("checkout") ? matchingSplits : [];
   const klavPayload = (klavSnap?.payload || {}) as { emailCampaignsCount?: number; liveFlowsCount?: number };
   const wpPayload = (wpDiff?.payload || {}) as { addedTotal?: number; modifiedTotal?: number };
 
   const alerts: MonitorAlertView[] = [];
   for (const s of sources) {
-    const def = SOURCE_DEFS.find((d) => d.source === s.source);
-    if (s.perTeammate && scope === "shared") continue;
     if (s.status === "missing" && s.perTeammate) {
       alerts.push({
         level: "info",
@@ -1019,6 +1002,8 @@ export async function buildMonitorSnapshot(
         title: `${s.name} personal sync not connected`,
         detail: "Optional. Connect on /connections if you want your own inbox or DMs included here.",
       });
+    } else if (s.status === "missing") {
+      alerts.push({ level: "warning", source: s.name, title: `${s.name} has no sync record`, detail: "Waiting for a successful sync." });
     } else if (s.status === "error" || s.status === "blocked") {
       alerts.push({
         level: "error",
@@ -1033,12 +1018,12 @@ export async function buildMonitorSnapshot(
         title: `${s.name} sync was partial`,
         detail: s.lastError || "Some items did not finish syncing on the last pass.",
       });
-    } else if (def && s.ageMinutes !== null && s.ageMinutes > def.staleWarnMin) {
+    } else if (s.status === "stale") {
       alerts.push({
         level: "warning",
         source: s.name,
         title: `${s.name} has not synced recently`,
-        detail: `Last sync was ${s.lastSyncLabel || `${s.ageMinutes} min ago`}.`,
+        detail: s.lastSyncLabel ? `Last sync was ${s.lastSyncLabel}.` : "The last sync time is unavailable.",
       });
     }
   }
@@ -1061,26 +1046,17 @@ export async function buildMonitorSnapshot(
     team_ops: 0,
     engineering: 0,
   };
-  for (const a of openAsks) categoryCounts[a.category]++;
-  for (const t of actionableTasks) categoryCounts[t.category]++;
-  for (const e of matchingFeed.results || []) {
-    categoryCounts[categorizeItem(`${e.title} ${e.summary}`, e.source, e.container)]++;
-  }
+  for (const a of matchingAsks) categoryCounts[a.category]++;
+  for (const t of matchingTasks) categoryCounts[t.category]++;
+  for (const e of updates) categoryCounts[e.category]++;
+  categoryCounts.campaigns += matchingCampaigns.length;
+  categoryCounts.checkout += matchingSplits.length;
 
-  const healthySources = sources.filter((s) => !(s.perTeammate && scope === "shared") && s.status === "complete").length;
-  const totalSourcesCount = scope === "shared" ? sources.filter((s) => !s.perTeammate).length : sources.length;
+  const healthySources = sources.filter(s => s.status === "complete").length;
+  const totalSourcesCount = sources.length;
 
   // Build unified calendar items (Monday due dates, campaign windows, ask due dates)
   const calendarItems: MonitorCalendarItem[] = [];
-  const todayDateKey = formatPhDateStamp(nowMs);
-  const isoToDateKey = (raw: string | null | undefined): string | null => {
-    if (!raw) return null;
-    const trimmed = String(raw).trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-    const parsed = Date.parse(trimmed);
-    if (!Number.isFinite(parsed)) return null;
-    return formatPhDateStamp(parsed);
-  };
   let missingDueDateTasks = 0;
   for (const t of actionableTasks) {
     const dk = isoToDateKey(t.dueDate);
@@ -1161,10 +1137,10 @@ export async function buildMonitorSnapshot(
     dayCounts.set(dk, 0);
     dayOrder.push({ dateKey: dk, label, count: 0 });
   }
-  for (const row of dailyFeedRes.results || []) {
-    if (row.manila_day && dayCounts.has(row.manila_day)) {
-      dayCounts.set(row.manila_day, Number(row.c || 0));
-    }
+  for (const row of week) {
+    if (!inCategory(row.category) || Date.parse(row.ts) > nowMs) continue;
+    const day = formatPhDateStamp(Date.parse(row.ts));
+    if (dayCounts.has(day)) dayCounts.set(day, (dayCounts.get(day) || 0) + 1);
   }
   const activityByDay = dayOrder.map((d) => ({ ...d, count: dayCounts.get(d.dateKey) || 0 }));
 
@@ -1229,12 +1205,12 @@ export async function buildMonitorSnapshot(
     ...openAsks.map((a) => ({ itemKey: `ask:${a.id}`, kind: "ask" as const, source: a.source, title: a.text.slice(0, 120), container: a.container, owner: a.owner, status: a.status, atPh: a.updatedPh, link: a.evidenceUrl, isPrivate: a.isPrivate })),
     ...actionableTasks.map((t) => ({ itemKey: `task:${t.id}`, kind: "task" as const, source: "monday", title: t.name, container: t.boardName, owner: t.owner, status: t.status, atPh: t.updatedPh, link: t.url, isPrivate: false })),
     ...campaigns.map((c) => ({ itemKey: `camp:${c.slug}`, kind: "campaign" as const, source: "cms", title: `Campaign ${c.slug}`, explicitSlug: c.landingPage || c.slug, owner: "Zenith CMS", status: c.kind === "active" ? "Running" : "Draft", atPh: c.endsAt || "", link: c.landingPage ? `https://promo.tryzenith.ph/${c.landingPage}/` : null, isPrivate: false })),
-    ...matchingFeed.results.map((e) => ({
+    ...selectedEvents.map((e) => ({
       itemKey: `ev:${e.id}`, kind: "event" as const, source: e.source, title: (e.summary || e.title || "").slice(0, 120),
       container: e.container, owner: e.actor || e.source, status: e.kind, atPh: formatPhTime(e.ts) || "",
       link: e.link && /^https?:\/\//i.test(e.link) ? e.link : null, isPrivate: e.owner_user_id !== WORKSPACE_USER_ID,
     })),
-  ], topicOverrides);
+  ]);
   const safeRecap = buildSafeSharedRecap({
     generatedAtPh: formatPhTime(nowMs) || "",
     todaySummary: formatTodaySummary({ lang: "en", activeCampaigns: activeCampCount, draftInWindowSlugs: draftInWindow.map((c) => c.slug), overdueItems, openAsks: openAsks.filter((a) => !a.isPrivate).length }),
@@ -1294,11 +1270,13 @@ export async function buildMonitorSnapshot(
       unknownStatusTasks: unknownOpenTasks,
       readyTasks,
       inProgressTasks,
-      tasksMatched: actionableTasks.length,
+      tasksMatched: selectedTasks.length,
       overdueItems,
+      referenceItems,
+      overdueTasks: actionableTasks.filter(isOverdue).length,
       missingDueDateTasks,
       unassignedTasks,
-      eventsInWindow: matchingFeed.results.length,
+      eventsInWindow: selectedEvents.length,
       eventsShown: events.length,
       activeCampaigns: activeCampCount,
       alerts: alerts.filter((a) => a.level !== "info").length,
@@ -1335,7 +1313,7 @@ export async function buildMonitorSnapshot(
       wpChanged: Number(wpPayload.addedTotal || 0) + Number(wpPayload.modifiedTotal || 0),
       checkoutChangedPages: Number(chkPayload.changedPagesCount || 0),
       checkoutChangedOffers: Number(chkPayload.changedOffersCount || 0),
-      mondayTotalItems: allTasks.length,
+      mondayTotalItems: allTasks.length + referenceItems,
     },
   };
 }

@@ -6,7 +6,6 @@ import {
   ArrowUpRight,
   BarChart3,
   CalendarDays,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -14,17 +13,13 @@ import {
   CircleCheck,
   Clock,
   Crown,
-  Gauge,
-  Globe,
   HeartPulse,
   Inbox,
   ListChecks,
   Lock,
   Megaphone,
-  RefreshCw,
   Rss,
   Search,
-  ShieldAlert,
   Sparkles,
   Users,
   X,
@@ -46,14 +41,6 @@ import {
   type MonitorTaskView,
 } from "../../../src/auth/monitorData";
 import type { MonitorData } from "../../../src/auth/portalData";
-import type {
-  MigrationPairView,
-  MigrationStage,
-  ProbeVerdict,
-  SiteHealthSummary,
-  WatchdogIncidentView,
-  WatchdogTargetHealthView,
-} from "../../../src/watchdog/types";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { BrandTile } from "@/components/BrandIcons";
 import { Badge, StatusDot } from "@/components/ui/badge";
@@ -66,9 +53,9 @@ import { consumeQueryParams } from "@/lib/portal";
 import { cn } from "@/lib/utils";
 
 type CategoryFilter = "all" | MonitorCategory;
-type MonitorTab = "asks" | "site-health" | "calendar" | "tasks" | "events" | "campaigns" | "health";
-type TaskFilter = "all" | "overdue" | "progress" | "ready" | "no_date" | "unassigned";
-type ScopeMode = "shared" | "personal";
+type MonitorTab = "asks" | "calendar" | "tasks" | "events" | "campaigns" | "health";
+type TaskFilter = "all" | "overdue" | "progress" | "unknown" | "ready" | "no_date" | "unassigned";
+type DotTone = "success" | "warning" | "destructive" | "muted";
 
 const VALID_TABS: readonly MonitorTab[] = ["asks", "calendar", "tasks", "events", "campaigns", "health"];
 const VALID_CATS = new Set<string>(MONITOR_CATEGORIES.map((c) => c.id));
@@ -111,9 +98,6 @@ const AVATAR_TONES = [
   "bg-zinc-100 text-zinc-700",
 ];
 
-const DONE_RE = /^\s*(done|published|live|complete|completed)\b/i;
-const NOT_READY_RE = /\b(not|un|pending|waiting)\s+(ready|published|live|done)\b/i;
-const READY_RE = /\b(ready|published|done|live|complete|completed)\b/i;
 
 const MANILA_STAMP = new Intl.DateTimeFormat("en-US", {
   timeZone: "Asia/Manila",
@@ -178,18 +162,13 @@ function longDateKey(dk: string): string {
   return UTC_LONG_DAY.format(new Date(Date.UTC(y, m - 1, d)));
 }
 
-function isReadyStatus(status: string): boolean {
-  return !NOT_READY_RE.test(status) && READY_RE.test(status);
-}
-
 function isTaskOverdue(t: MonitorTaskView, todayKey: string): boolean {
   const dk = dateKeyOf(t.dueDate);
-  return Boolean(dk && dk < todayKey && !DONE_RE.test(t.status));
+  return Boolean(dk && dk < todayKey);
 }
 
 function statusVariant(status: string): "success" | "warning" | "destructive" | "secondary" {
   if (/stuck|blocked|fail|error/i.test(status)) return "destructive";
-  if (DONE_RE.test(status) || /\b(publish|live|complete)/i.test(status)) return "success";
   if (/ready|review|approval/i.test(status)) return "warning";
   return "secondary";
 }
@@ -348,6 +327,7 @@ function PhTooltip({ label, ph }: { label: string; ph: string }) {
 }
 
 function SourceStatusPill({ status, perTeammate }: { status: MonitorSourceHealth["status"]; perTeammate: boolean }) {
+  if (status === "stale") return <Badge variant="warning">Overdue sync</Badge>;
   if (status === "complete") {
     return (
       <Badge variant="success">
@@ -839,11 +819,7 @@ function AttentionBar({ alerts, onOpenHealth }: { alerts: MonitorAlertView[]; on
                         <ArrowUpRight />
                       </a>
                     </Button>
-                  ) : (
-                    <Button asChild size="xs" variant="outline" className="focus-visible:ring-2 focus-visible:ring-zinc-900">
-                      <a href="/connections">Check {al.source}</a>
-                    </Button>
-                  )}
+                  ) : null}
                   <Button type="button" size="xs" variant="ghost" onClick={onOpenHealth} className="focus-visible:ring-2 focus-visible:ring-zinc-900">
                     Data status
                   </Button>
@@ -1293,36 +1269,40 @@ function TeamCalendarView({ items, todayKey }: { items: MonitorCalendarItem[]; t
 
 /* ---------- tasks ---------- */
 
+function ResultPages({ offset, total, size, onChange }: {
+  offset: number;
+  total: number;
+  size: number;
+  onChange: (offset: number) => void;
+}) {
+  if (!offset && total <= size) return null;
+  return (
+    <nav aria-label="Result pages" className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 px-4 py-2 text-xs">
+      <Button size="sm" variant="outline" disabled={!offset} onClick={() => onChange(Math.max(0, offset - size))}>Previous</Button>
+      <span>{offset + 1} to {Math.min(offset + size, total)} of {total}</span>
+      <Button size="sm" variant="outline" disabled={offset + size >= total} onClick={() => onChange(offset + size)}>Next</Button>
+    </nav>
+  );
+}
+
 function TasksView({
   tasks,
-  total,
+  counts,
+  filter,
+  onFilter,
   todayKey,
   hasFilter,
-  hasMore,
-  loadingMore,
-  onLoadMore,
+  pages,
 }: {
   tasks: MonitorTaskView[];
-  total: number;
+  counts: MonitorSnapshot["counts"];
+  filter: TaskFilter;
+  onFilter: (filter: TaskFilter) => void;
   todayKey: string;
   hasFilter: boolean;
-  hasMore?: boolean;
-  loadingMore?: boolean;
-  onLoadMore?: () => void;
+  pages: React.ReactNode;
 }) {
-  const [filter, setFilter] = React.useState<TaskFilter>("all");
-  const overdueN = tasks.filter((t) => isTaskOverdue(t, todayKey)).length;
-  const readyN = tasks.filter((t) => isReadyStatus(t.status)).length;
-  const noDateN = tasks.filter((t) => !dateKeyOf(t.dueDate)).length;
-  const unassignedN = tasks.filter((t) => !t.owner || /^unassigned$/i.test(t.owner)).length;
-  const rows = tasks.filter((t) => {
-    if (filter === "overdue") return isTaskOverdue(t, todayKey);
-    if (filter === "ready") return isReadyStatus(t.status);
-    if (filter === "progress") return !isReadyStatus(t.status);
-    if (filter === "no_date") return !dateKeyOf(t.dueDate);
-    if (filter === "unassigned") return !t.owner || /^unassigned$/i.test(t.owner);
-    return true;
-  });
+  const rows = tasks;
 
   const dueCell = (t: MonitorTaskView) => {
     const dk = dateKeyOf(t.dueDate);
@@ -1341,25 +1321,27 @@ function TasksView({
     <div className={PANEL}>
       <PanelHeader
         title="Monday tasks"
-        description={`Showing ${rows.length} of ${total.toLocaleString()} active items across shared boards.`}
+        description={`${counts.activeTasks} open, ${counts.completedTasks} completed, ${counts.excludedTasks} excluded. ${counts.referenceItems} links from boards without task fields are counted separately.`}
         icon={<ListChecks />}
         right={
           <Segmented
             label="Task status filter"
             value={filter}
-            onChange={setFilter}
+            onChange={onFilter}
             className="max-w-full overflow-x-auto"
             options={[
-              { value: "all", label: <>All <span className="text-zinc-500 tabular-nums">{tasks.length}</span></> },
-              { value: "overdue", label: <>Overdue <span className={cn("tabular-nums", overdueN > 0 ? "text-red-600" : "text-zinc-500")}>{overdueN}</span></> },
-              { value: "progress", label: "Active" },
-              { value: "ready", label: <>Ready <span className="text-zinc-500 tabular-nums">{readyN}</span></> },
-              { value: "no_date", label: <>No date <span className="text-zinc-500 tabular-nums">{noDateN}</span></> },
-              { value: "unassigned", label: <>Unassigned <span className="text-zinc-500 tabular-nums">{unassignedN}</span></> },
+              { value: "all", label: `All ${counts.activeTasks}` },
+              { value: "overdue", label: `Overdue ${counts.overdueTasks}` },
+              { value: "progress", label: `Active workflow ${counts.inProgressTasks}` },
+              { value: "ready", label: `Ready ${counts.readyTasks}` },
+              { value: "unknown", label: `Needs review ${counts.unknownStatusTasks}` },
+              { value: "no_date", label: `No date ${counts.missingDueDateTasks}` },
+              { value: "unassigned", label: `Unassigned ${counts.unassignedTasks}` },
             ]}
           />
         }
       />
+      {pages}
       {rows.length > 0 ? (
         <>
           <ul className="divide-y divide-zinc-100 md:hidden">
@@ -1425,13 +1407,6 @@ function TasksView({
           body={hasFilter || filter !== "all" ? "No tasks match your current filters." : "No Monday tasks synced yet."}
         />
       )}
-      {hasMore && onLoadMore && (
-        <div className="border-t border-zinc-100 px-4 py-3 text-center">
-          <Button type="button" size="xs" variant="outline" disabled={loadingMore} onClick={onLoadMore} className={RING}>
-            {loadingMore ? "Loading more tasks..." : `Load more tasks (${tasks.length} of ${total.toLocaleString()})`}
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
@@ -1441,19 +1416,15 @@ function TasksView({
 function FeedView({
   events,
   total,
-  hours,
+  period,
   hasFilter,
-  hasMore,
-  loadingMore,
-  onLoadMore,
+  pages,
 }: {
   events: MonitorEventView[];
   total: number;
-  hours: number;
+  period: string;
   hasFilter: boolean;
-  hasMore?: boolean;
-  loadingMore?: boolean;
-  onLoadMore?: () => void;
+  pages: React.ReactNode;
 }) {
   const groups = React.useMemo(() => {
     const out: Array<{ day: string; items: MonitorEventView[] }> = [];
@@ -1468,7 +1439,8 @@ function FeedView({
 
   return (
     <div className={PANEL}>
-      <PanelHeader title="What happened" description={`Showing ${events.length} of ${total.toLocaleString()} updates from the last ${windowLabel(hours)}, newest first.`} icon={<Rss />} />
+      <PanelHeader title="What happened" description={`${total.toLocaleString()} updates ${period}, newest first.`} icon={<Rss />} />
+      {pages}
       {events.length > 0 ? (
         <div className="px-4 pt-3 pb-1">
           {groups.map((g) => (
@@ -1519,14 +1491,7 @@ function FeedView({
           ))}
         </div>
       ) : (
-        <EmptyState icon={<Rss />} title="Quiet window" body={hasFilter ? "No events match your current filter." : `No events recorded in the last ${windowLabel(hours)}.`} />
-      )}
-      {hasMore && onLoadMore && (
-        <div className="border-t border-zinc-100 px-4 py-3 text-center">
-          <Button type="button" size="xs" variant="outline" disabled={loadingMore} onClick={onLoadMore} className={RING}>
-            {loadingMore ? "Loading more updates..." : `Load more updates (${events.length} of ${total.toLocaleString()})`}
-          </Button>
-        </div>
+        <EmptyState icon={<Rss />} title="Quiet window" body={hasFilter ? "No events match your current filter." : `No events recorded ${period}.`} />
       )}
     </div>
   );
@@ -1624,7 +1589,7 @@ function HealthCard({ s }: { s: MonitorSourceHealth }) {
   const bad = s.status === "error" || s.status === "blocked" || (s.status === "missing" && !s.perTeammate);
   const pct = s.fetched !== null && s.expected ? Math.min(100, (s.fetched / s.expected) * 100) : null;
   return (
-    <li className={cn("flex min-w-0 flex-col gap-3 rounded-lg border bg-white p-3.5", bad ? "border-red-200" : s.status === "partial" ? "border-amber-200" : "border-zinc-200")}>
+    <li className={cn("flex min-w-0 flex-col gap-3 rounded-lg border bg-white p-3.5", bad ? "border-red-200" : (s.status === "partial" || s.status === "stale") ? "border-amber-200" : "border-zinc-200")}>
       <div className="flex min-w-0 items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <BrandTile id={SOURCE_ICON_MAP[s.source] || "pumble"} size={30} fallbackLabel={s.name} />
@@ -1660,706 +1625,11 @@ function HealthCard({ s }: { s: MonitorSourceHealth }) {
       </dl>
       {pct !== null && (
         <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100">
-          <div className={cn("h-full rounded-full", bad ? "bg-red-400" : s.status === "partial" ? "bg-gold" : "bg-emerald-500")} style={{ width: `${pct}%` }} />
+          <div className={cn("h-full rounded-full", bad ? "bg-red-400" : (s.status === "partial" || s.status === "stale") ? "bg-gold" : "bg-emerald-500")} style={{ width: `${pct}%` }} />
         </div>
       )}
       {(s.lastError || s.status === "blocked" || s.status === "error") && <FriendlyError raw={s.lastError} status={s.status} />}
     </li>
-  );
-}
-
-/* ---------- site health (zenith-watchdog) ---------- */
-
-type BadgeTone = "success" | "warning" | "destructive" | "secondary" | "outline" | "default";
-type DotTone = "success" | "warning" | "destructive" | "muted";
-type PageFilter = "all" | "problems";
-
-const VERDICT_META: Record<ProbeVerdict, { label: string; badge: BadgeTone; dot: DotTone; rank: number }> = {
-  fail: { label: "Fail", badge: "destructive", dot: "destructive", rank: 0 },
-  warn: { label: "Warn", badge: "warning", dot: "warning", rank: 1 },
-  blocked: { label: "Blocked", badge: "outline", dot: "muted", rank: 2 },
-  unknown: { label: "Not checked", badge: "outline", dot: "muted", rank: 3 },
-  pass: { label: "Pass", badge: "success", dot: "success", rank: 4 },
-};
-
-const STAGE_META: Record<MigrationStage, { label: string; badge: BadgeTone }> = {
-  cms_only: { label: "CMS only", badge: "outline" },
-  discovered: { label: "Found", badge: "outline" },
-  mapped: { label: "Mapped", badge: "secondary" },
-  parity_failed: { label: "Parity failed", badge: "destructive" },
-  ready: { label: "Ready", badge: "success" },
-  verified: { label: "Verified", badge: "success" },
-  cut_over: { label: "Cut over", badge: "default" },
-};
-
-const PAGE_LIMIT = 40;
-
-function urlPath(url: string): string {
-  try {
-    const u = new URL(url);
-    return `${u.host}${u.pathname === "/" ? "" : u.pathname}`;
-  } catch {
-    return url;
-  }
-}
-
-function sourceLabel(source: string): string {
-  if (/^(cms|zenith)/i.test(source)) return "CMS";
-  if (/^(wp|wordpress)/i.test(source)) return "WP";
-  return source.toUpperCase().slice(0, 6);
-}
-
-function fmtMs(ms: number | null | undefined): string {
-  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? `${Math.round(ms).toLocaleString()} ms` : "n/a";
-}
-
-function SpeedBadge({ pct }: { pct: number | null }) {
-  if (pct === null || !Number.isFinite(pct)) return <span className="text-xs text-zinc-400">n/a</span>;
-  const r = Math.round(pct);
-  if (r > 0) return <TruncBadge variant="success">{r}% faster</TruncBadge>;
-  if (r < 0) return <TruncBadge variant="destructive">{Math.abs(r)}% slower</TruncBadge>;
-  return <TruncBadge variant="outline">Same speed</TruncBadge>;
-}
-
-function ParityMark({ ok, label }: { ok: boolean; label: string }) {
-  return (
-    <span className={cn("inline-flex min-w-0 items-center gap-1 text-xs font-medium", ok ? "text-emerald-700" : "text-red-700")}>
-      {ok ? <Check className="size-3.5 shrink-0" /> : <X className="size-3.5 shrink-0" />}
-      <span className="truncate">{ok ? "Match" : "Mismatch"}</span>
-      <span className="sr-only">{label}</span>
-    </span>
-  );
-}
-
-function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
-  const m = VERDICT_META[verdict] || VERDICT_META.unknown;
-  return (
-    <Badge variant={m.badge === "default" ? "secondary" : m.badge}>
-      <StatusDot tone={m.dot} />
-      {m.label}
-    </Badge>
-  );
-}
-
-function SummaryTile({
-  label,
-  value,
-  sub,
-  dot,
-  active,
-  onClick,
-}: {
-  label: string;
-  value: number;
-  sub: string;
-  dot: DotTone;
-  active?: boolean;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      className={cn(
-        "flex min-w-0 cursor-pointer flex-col gap-1 rounded-lg border bg-white px-3 py-2.5 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50/60",
-        RING,
-        active ? "border-zinc-900 shadow-[0_0_0_1px_#18181b]" : "border-zinc-200",
-      )}
-    >
-      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
-        <StatusDot tone={dot} />
-        <span className="truncate">{label}</span>
-      </span>
-      <span className="font-mono text-xl leading-7 font-semibold text-zinc-950 tabular-nums">{value.toLocaleString()}</span>
-      <span className="truncate text-[11px] text-zinc-500">{sub}</span>
-    </button>
-  );
-}
-
-function SpeedCompare({ cms, wp }: { cms: number | null; wp: number | null }) {
-  const max = Math.max(cms || 0, wp || 0, 1);
-  const times = cms && wp && cms > 0 ? wp / cms : null;
-  const rows = [
-    { k: "Zenith CMS", v: cms, bar: "bg-zinc-900" },
-    { k: "WordPress", v: wp, bar: "bg-zinc-300" },
-  ];
-  return (
-    <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-zinc-200 bg-white px-3 py-3">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
-          <Gauge className="size-3.5 shrink-0" />
-          <span className="truncate">How fast pages start loading</span>
-        </span>
-        {times !== null && times >= 1.05 && <TruncBadge variant="success">{times.toFixed(1)}x faster on CMS</TruncBadge>}
-      </div>
-      <dl className="grid min-w-0 gap-2">
-        {rows.map((r) => (
-          <div key={r.k} className="grid min-w-0 grid-cols-[84px_minmax(0,1fr)_64px] items-center gap-2 text-xs">
-            <dt className="truncate text-zinc-600">{r.k}</dt>
-            <span className="block h-1.5 min-w-0 overflow-hidden rounded-full bg-zinc-100">
-              <span className={cn("block h-full rounded-full", r.bar)} style={{ width: r.v ? `${Math.max(4, (r.v / max) * 100)}%` : "0%" }} />
-            </span>
-            <dd className="truncate text-right font-mono text-zinc-900 tabular-nums">{fmtMs(r.v)}</dd>
-          </div>
-        ))}
-      </dl>
-      <p className="truncate text-[11px] text-zinc-500">Median time to first byte. Lower is better.</p>
-    </div>
-  );
-}
-
-function CacheTile({ pct }: { pct: number | null }) {
-  const v = pct !== null && Number.isFinite(pct) ? Math.round(pct) : null;
-  return (
-    <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-zinc-200 bg-white px-3 py-3">
-      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
-        <BarChart3 className="size-3.5 shrink-0" />
-        <span className="truncate">Served from cache</span>
-      </span>
-      <span className="font-mono text-xl leading-7 font-semibold text-zinc-950 tabular-nums">{v === null ? "n/a" : `${v}%`}</span>
-      <span role="img" aria-label={v === null ? "No cache data yet" : `${v}% cache hit rate`} className="block h-1.5 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
-        <span className="block h-full rounded-full bg-emerald-500" style={{ width: `${v ?? 0}%` }} />
-      </span>
-      <p className="truncate text-[11px] text-zinc-500">Higher means faster pages for visitors.</p>
-    </div>
-  );
-}
-
-function IncidentRow({ inc, acking, onAck }: { inc: WatchdogIncidentView; acking: boolean; onAck: (id: string) => void }) {
-  const critical = inc.severity === "critical";
-  const acked = inc.status === "acknowledged";
-  return (
-    <li className="grid min-w-0 grid-cols-[3px_minmax(0,1fr)] gap-3 px-4 py-3">
-      <span aria-hidden="true" className={cn("rounded-full", critical ? "bg-red-500" : "bg-amber-400")} />
-      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 space-y-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <Badge variant={critical ? "destructive" : "warning"}>
-              <StatusDot tone={critical ? "destructive" : "warning"} />
-              {critical ? "Critical" : "Warning"}
-            </Badge>
-            {acked && <TruncBadge variant="outline">Seen by {inc.ackBy || "a teammate"}</TruncBadge>}
-          </div>
-          <p className="text-[13px] leading-5 font-medium break-words text-zinc-950 [overflow-wrap:anywhere]">{inc.detail || inc.title}</p>
-          <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-zinc-500">
-            <a
-              href={inc.url}
-              target="_blank"
-              rel="noreferrer"
-              className={cn("inline-flex max-w-full min-w-0 items-center gap-0.5 rounded-sm font-mono text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
-            >
-              <span className="truncate">{urlPath(inc.url)}</span>
-              <ArrowUpRight className="size-3 shrink-0" />
-            </a>
-            <span aria-hidden="true" className="text-zinc-300">·</span>
-            <span className="truncate">Since {inc.openedPh}</span>
-          </p>
-        </div>
-        {!acked && (
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            onClick={() => onAck(inc.incidentId)}
-            aria-disabled={acking || undefined}
-            className="shrink-0 self-start focus-visible:ring-2 focus-visible:ring-zinc-900"
-          >
-            {acking ? <RefreshCw className="animate-spin" /> : <Check />}
-            Acknowledge
-          </Button>
-        )}
-      </div>
-    </li>
-  );
-}
-
-function MigrationTracker({ migrations }: { migrations: SiteHealthSummary["migrations"] }) {
-  const pairs = migrations.pairs;
-  const total = Math.max(migrations.totalPairs, pairs.length);
-  const readyPct = total > 0 ? (migrations.readyOrVerified / total) * 100 : 0;
-  const cutPct = total > 0 ? (migrations.cutOver / total) * 100 : 0;
-  return (
-    <div className={PANEL}>
-      <PanelHeader
-        title="WordPress to Zenith CMS migration"
-        description={
-          total > 0
-            ? `${migrations.readyOrVerified} of ${total} pages ready or verified, ${migrations.cutOver} cut over. Each pair checks speed, tracking, and checkout links.`
-            : "Page pairs show up here once a WordPress page is mapped to its CMS copy."
-        }
-        icon={<Gauge />}
-      />
-      {total > 0 && (
-        <div className="min-w-0 space-y-1.5 border-b border-zinc-100 px-4 py-3">
-          <div role="img" aria-label={`${migrations.cutOver} cut over, ${migrations.readyOrVerified} ready or verified, of ${total}`} className="flex h-2 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
-            <span className="h-full bg-zinc-900" style={{ width: `${cutPct}%` }} />
-            <span className="h-full bg-emerald-500" style={{ width: `${Math.max(0, readyPct - cutPct)}%` }} />
-          </div>
-          <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-500">
-            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-900" />Cut over</span>
-            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-500" />Ready or verified</span>
-            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-200" />Still in progress</span>
-          </div>
-        </div>
-      )}
-      {pairs.length > 0 ? (
-        <>
-          <ul className="divide-y divide-zinc-100 lg:hidden">
-            {pairs.map((m) => (
-              <MigrationCard key={`c-${m.pairId}`} m={m} />
-            ))}
-          </ul>
-          <table className="hidden w-full table-fixed border-collapse text-[13px] lg:table">
-            <thead>
-              <tr className="border-b border-zinc-100 bg-zinc-50/60 text-left text-[11px] font-medium tracking-wide text-zinc-500 uppercase">
-                <th scope="col" className="px-4 py-2 font-medium">Page</th>
-                <th scope="col" className="w-[92px] px-3 py-2 text-right font-medium">WordPress</th>
-                <th scope="col" className="w-[92px] px-3 py-2 text-right font-medium">Zenith CMS</th>
-                <th scope="col" className="w-[124px] px-3 py-2 font-medium">Speed</th>
-                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Tracking</th>
-                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Checkout</th>
-                <th scope="col" className="w-[124px] px-4 py-2 font-medium">Stage</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100">
-              {pairs.map((m) => {
-                const stage = STAGE_META[m.stage] || STAGE_META.discovered;
-                return (
-                  <tr key={m.pairId} className={cn("transition-colors hover:bg-zinc-50/70", m.stage === "parity_failed" && "bg-red-50/30")}>
-                    <td className="min-w-0 px-4 py-2.5">
-                      <p className="truncate font-mono text-[12.5px] font-medium text-zinc-950" title={m.slug}>{m.slug}</p>
-                      <p className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
-                        <PairLink href={m.wpUrl} label="WP" />
-                        <PairLink href={m.cmsUrl} label="CMS" />
-                        {m.notes && <span className="min-w-0 truncate" title={m.notes}>{m.notes}</span>}
-                      </p>
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-xs text-zinc-600 tabular-nums">{fmtMs(m.wpTtfbMs)}</td>
-                    <td className="px-3 py-2.5 text-right font-mono text-xs font-medium text-zinc-900 tabular-nums">{fmtMs(m.cmsTtfbMs)}</td>
-                    <td className="px-3 py-2.5"><SpeedBadge pct={m.speedupPct} /></td>
-                    <td className="px-3 py-2.5"><ParityMark ok={m.trackingParity} label="Tracking" /></td>
-                    <td className="px-3 py-2.5"><ParityMark ok={m.checkoutParity} label="Checkout" /></td>
-                    <td className="px-4 py-2.5"><TruncBadge variant={stage.badge === "default" ? "secondary" : stage.badge} className={stage.badge === "default" ? "border-transparent bg-zinc-900 text-white" : undefined}>{stage.label}</TruncBadge></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </>
-      ) : (
-        <EmptyState icon={<Globe />} title="No page pairs yet" body="Once a WordPress page and its Zenith CMS copy are paired, their speed and parity checks show here." />
-      )}
-    </div>
-  );
-}
-
-function PairLink({ href, label }: { href: string; label: string }) {
-  if (!href) return null;
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      className={cn("inline-flex shrink-0 items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
-    >
-      {label}
-      <ArrowUpRight className="size-3" />
-    </a>
-  );
-}
-
-function MigrationCard({ m }: { m: MigrationPairView }) {
-  const stage = STAGE_META[m.stage] || STAGE_META.discovered;
-  return (
-    <li className="min-w-0 space-y-2.5 px-4 py-3">
-      <div className="flex min-w-0 items-start justify-between gap-2">
-        <p className="min-w-0 truncate font-mono text-[12.5px] font-medium text-zinc-950" title={m.slug}>{m.slug}</p>
-        <TruncBadge variant={stage.badge === "default" ? "secondary" : stage.badge} className={cn("max-w-[45%] shrink-0", stage.badge === "default" && "border-transparent bg-zinc-900 text-white")}>
-          {stage.label}
-        </TruncBadge>
-      </div>
-      <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <dt className="shrink-0 text-zinc-500">WordPress</dt>
-          <dd className="truncate font-mono text-zinc-700 tabular-nums">{fmtMs(m.wpTtfbMs)}</dd>
-        </div>
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <dt className="shrink-0 text-zinc-500">CMS</dt>
-          <dd className="truncate font-mono font-medium text-zinc-950 tabular-nums">{fmtMs(m.cmsTtfbMs)}</dd>
-        </div>
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <dt className="shrink-0 text-zinc-500">Tracking</dt>
-          <dd className="min-w-0"><ParityMark ok={m.trackingParity} label="Tracking" /></dd>
-        </div>
-        <div className="flex min-w-0 items-center justify-between gap-2">
-          <dt className="shrink-0 text-zinc-500">Checkout</dt>
-          <dd className="min-w-0"><ParityMark ok={m.checkoutParity} label="Checkout" /></dd>
-        </div>
-      </dl>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <SpeedBadge pct={m.speedupPct} />
-        <PairLink href={m.wpUrl} label="WP" />
-        <PairLink href={m.cmsUrl} label="CMS" />
-      </div>
-      {m.notes && <p className="text-[11.5px] leading-4 break-words text-zinc-500">{m.notes}</p>}
-    </li>
-  );
-}
-
-function CheckoutCell({ t }: { t: WatchdogTargetHealthView }) {
-  if (t.checkoutLinksCount <= 0) return <span className="text-zinc-400">None</span>;
-  const ok = Math.max(0, t.checkoutLinksCount - t.brokenCheckoutCount);
-  return (
-    <span className={cn("font-mono tabular-nums", t.brokenCheckoutCount > 0 ? "font-medium text-red-600" : "text-zinc-700")}>
-      {ok}/{t.checkoutLinksCount}
-      <span className="ml-1 font-sans text-[11px] text-zinc-500">ok</span>
-    </span>
-  );
-}
-
-function TrackingCell({ t }: { t: WatchdogTargetHealthView }) {
-  if (t.verdict === "unknown" || t.verdict === "blocked") return <span className="text-xs text-zinc-400">n/a</span>;
-  return t.trackingOk ? (
-    <Badge variant="success" className="px-1.5 py-0 text-[11px]">
-      <Check />
-      OK
-    </Badge>
-  ) : (
-    <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">
-      <X />
-      Missing
-    </Badge>
-  );
-}
-
-function CacheCell({ status }: { status: string }) {
-  const v = (status || "").trim().toUpperCase();
-  if (!v) return <span className="text-xs text-zinc-400">n/a</span>;
-  return (
-    <TruncBadge variant={v === "HIT" ? "success" : "secondary"} className="px-1.5 py-0 font-mono text-[10.5px]">
-      {v}
-    </TruncBadge>
-  );
-}
-
-function RecheckButton({ t, busy, onRecheck }: { t: WatchdogTargetHealthView; busy: boolean; onRecheck: (id: string) => void }) {
-  return (
-    <Button
-      type="button"
-      size="xs"
-      variant="outline"
-      onClick={() => onRecheck(t.targetId)}
-      aria-disabled={busy || undefined}
-      aria-label={`Recheck ${t.title || t.slug}`}
-      className="shrink-0 focus-visible:ring-2 focus-visible:ring-zinc-900"
-    >
-      <RefreshCw className={cn(busy && "animate-spin")} />
-      Recheck
-    </Button>
-  );
-}
-
-function problemsOf(t: WatchdogTargetHealthView) {
-  return (t.checks || []).filter((c) => c.verdict !== "pass");
-}
-
-function MonitoredPages({
-  targets,
-  recheckingId,
-  onRecheck,
-  filter,
-  setFilter,
-}: {
-  targets: WatchdogTargetHealthView[];
-  recheckingId: string | null;
-  onRecheck: (id: string) => void;
-  filter: PageFilter;
-  setFilter: (f: PageFilter) => void;
-}) {
-  const [query, setQuery] = React.useState("");
-  const [showAll, setShowAll] = React.useState(false);
-  const q = query.trim().toLowerCase();
-  const problemCount = targets.filter((t) => t.verdict !== "pass").length;
-  const rows = React.useMemo(
-    () =>
-      targets
-        .filter((t) => (filter === "problems" ? t.verdict !== "pass" : true))
-        .filter((t) => !q || [t.title, t.slug, t.url, t.campaignSlug, t.source].some((p) => (p || "").toLowerCase().includes(q)))
-        .sort((a, b) => (VERDICT_META[a.verdict]?.rank ?? 3) - (VERDICT_META[b.verdict]?.rank ?? 3) || a.slug.localeCompare(b.slug)),
-    [targets, filter, q],
-  );
-  const visible = showAll ? rows : rows.slice(0, PAGE_LIMIT);
-
-  return (
-    <div className={PANEL}>
-      <PanelHeader
-        title="Live pages we watch"
-        description={`${targets.length} CMS and WordPress pages, checked for errors, speed, checkout links, and tracking.`}
-        icon={<Globe />}
-        right={
-          <Segmented
-            label="Page filter"
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: "all", label: <>All <span className="text-zinc-400 tabular-nums">{targets.length}</span></> },
-              { value: "problems", label: <>Problems <span className={cn("tabular-nums", problemCount > 0 ? "text-red-500" : "text-zinc-400")}>{problemCount}</span></> },
-            ]}
-          />
-        }
-      />
-      <div className="border-b border-zinc-100 px-4 py-2.5">
-        <div className="relative min-w-0 sm:max-w-[320px]">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-400" />
-          <Input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search pages or URLs"
-            aria-label="Search monitored pages"
-            className="h-8 bg-white pr-8 pl-8 [&::-webkit-search-cancel-button]:hidden"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              aria-label="Clear page search"
-              className={cn("absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900", RING)}
-            >
-              <X className="size-3.5" />
-            </button>
-          )}
-        </div>
-      </div>
-      {rows.length > 0 ? (
-        <>
-          <ul className="divide-y divide-zinc-100 lg:hidden">
-            {visible.map((t) => {
-              const problems = problemsOf(t);
-              return (
-                <li key={`c-${t.targetId}`} className="min-w-0 space-y-2 px-4 py-3">
-                  <div className="flex min-w-0 items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 font-mono text-[10px] leading-4 text-zinc-600">{sourceLabel(t.source)}</span>
-                        <span className="truncate text-[13px] font-medium text-zinc-950" title={t.title || t.slug}>{t.title || t.slug}</span>
-                      </p>
-                      <a href={t.url} target="_blank" rel="noreferrer" className={cn("block max-w-full truncate rounded-sm font-mono text-[11.5px] text-zinc-500 hover:text-zinc-950", RING)}>
-                        {urlPath(t.url)}
-                      </a>
-                    </div>
-                    <VerdictBadge verdict={t.verdict} />
-                  </div>
-                  <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 text-xs min-[420px]:grid-cols-3">
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <dt className="shrink-0 text-zinc-500">HTTP</dt>
-                      <dd className={cn("font-mono tabular-nums", t.httpStatus >= 400 ? "font-medium text-red-600" : "text-zinc-700")}>{t.httpStatus || "n/a"}</dd>
-                    </div>
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <dt className="shrink-0 text-zinc-500">Speed</dt>
-                      <dd className={cn("truncate font-mono tabular-nums", t.ttfbMs > 800 ? "text-amber-700" : "text-zinc-700")}>{fmtMs(t.ttfbMs)}</dd>
-                    </div>
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <dt className="shrink-0 text-zinc-500">Cache</dt>
-                      <dd className="min-w-0"><CacheCell status={t.cacheStatus} /></dd>
-                    </div>
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <dt className="shrink-0 text-zinc-500">Checkout</dt>
-                      <dd className="min-w-0 text-xs"><CheckoutCell t={t} /></dd>
-                    </div>
-                    <div className="flex min-w-0 items-center justify-between gap-2">
-                      <dt className="shrink-0 text-zinc-500">Tracking</dt>
-                      <dd className="min-w-0"><TrackingCell t={t} /></dd>
-                    </div>
-                  </dl>
-                  {problems.length > 0 && (
-                    <ul className="min-w-0 space-y-1">
-                      {problems.slice(0, 3).map((c) => (
-                        <li key={c.code} className={cn("flex min-w-0 items-start gap-1.5 text-[11.5px] leading-4", c.verdict === "fail" ? "text-red-700" : "text-amber-800")}>
-                          <span aria-hidden="true" className={cn("mt-1 size-1.5 shrink-0 rounded-full", c.verdict === "fail" ? "bg-red-500" : "bg-amber-500")} />
-                          <span className="min-w-0 break-words">{c.message}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <div className="flex min-w-0 items-center justify-between gap-2">
-                    <span className="truncate text-[11px] text-zinc-500">{t.checkedLabel ? `Checked ${t.checkedLabel}` : "Not checked yet"}</span>
-                    <RecheckButton t={t} busy={recheckingId === t.targetId} onRecheck={onRecheck} />
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-          <table className="hidden w-full table-fixed border-collapse text-[13px] lg:table">
-            <thead>
-              <tr className="border-b border-zinc-100 bg-zinc-50/60 text-left text-[11px] font-medium tracking-wide text-zinc-500 uppercase">
-                <th scope="col" className="px-4 py-2 font-medium">Page</th>
-                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Status</th>
-                <th scope="col" className="w-[60px] px-3 py-2 text-right font-medium">HTTP</th>
-                <th scope="col" className="w-[84px] px-3 py-2 text-right font-medium">Speed</th>
-                <th scope="col" className="w-[92px] px-3 py-2 font-medium">Cache</th>
-                <th scope="col" className="w-[92px] px-3 py-2 font-medium">Checkout</th>
-                <th scope="col" className="w-[96px] px-3 py-2 font-medium">Tracking</th>
-                <th scope="col" className="w-[108px] px-4 py-2 text-right font-medium"><span className="sr-only">Recheck</span></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100">
-              {visible.map((t) => {
-                const problems = problemsOf(t);
-                return (
-                  <tr key={t.targetId} className={cn("align-top transition-colors hover:bg-zinc-50/70", t.verdict === "fail" && "bg-red-50/30")}>
-                    <td className="min-w-0 px-4 py-2.5">
-                      <p className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 font-mono text-[10px] leading-4 text-zinc-600">{sourceLabel(t.source)}</span>
-                        <span className="truncate font-medium text-zinc-950" title={t.title || t.slug}>{t.title || t.slug}</span>
-                      </p>
-                      <p className="flex min-w-0 items-center gap-1.5 text-xs text-zinc-500">
-                        <a href={t.url} target="_blank" rel="noreferrer" className={cn("min-w-0 truncate rounded-sm font-mono text-[11.5px] hover:text-zinc-950", RING)}>
-                          {urlPath(t.url)}
-                        </a>
-                        {t.checkedLabel && <span className="shrink-0 text-zinc-400">· {t.checkedLabel}</span>}
-                      </p>
-                      {problems.length > 0 && (
-                        <p className={cn("mt-0.5 truncate text-[11.5px]", problems[0]!.verdict === "fail" ? "text-red-700" : "text-amber-800")} title={problems.map((c) => c.message).join("\n")}>
-                          {problems[0]!.message}
-                          {problems.length > 1 && <span className="text-zinc-500"> +{problems.length - 1} more</span>}
-                        </p>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5"><VerdictBadge verdict={t.verdict} /></td>
-                    <td className={cn("px-3 py-2.5 text-right font-mono text-xs tabular-nums", t.httpStatus >= 400 ? "font-medium text-red-600" : "text-zinc-600")}>{t.httpStatus || "n/a"}</td>
-                    <td className={cn("px-3 py-2.5 text-right font-mono text-xs tabular-nums", t.ttfbMs > 800 ? "text-amber-700" : "text-zinc-700")}>{fmtMs(t.ttfbMs)}</td>
-                    <td className="px-3 py-2.5"><CacheCell status={t.cacheStatus} /></td>
-                    <td className="px-3 py-2.5 text-xs"><CheckoutCell t={t} /></td>
-                    <td className="px-3 py-2.5"><TrackingCell t={t} /></td>
-                    <td className="px-4 py-2 text-right"><RecheckButton t={t} busy={recheckingId === t.targetId} onRecheck={onRecheck} /></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {rows.length > PAGE_LIMIT && (
-            <div className="border-t border-zinc-100 px-4 py-2.5 text-center">
-              <Button type="button" size="xs" variant="ghost" onClick={() => setShowAll((v) => !v)} className="focus-visible:ring-2 focus-visible:ring-zinc-900">
-                {showAll ? "Show fewer" : `Show all ${rows.length} pages`}
-              </Button>
-            </div>
-          )}
-        </>
-      ) : (
-        <EmptyState
-          icon={<Globe />}
-          title={filter === "problems" && !q ? "Every page passes" : "No pages match"}
-          body={filter === "problems" && !q ? "No warnings or failures on the last check." : "Try another name or clear the filter."}
-        />
-      )}
-    </div>
-  );
-}
-
-function SiteHealthView({
-  health,
-  verifying,
-  onVerifyAll,
-  recheckingId,
-  onRecheck,
-  ackingId,
-  onAck,
-}: {
-  health: SiteHealthSummary | null;
-  verifying: boolean;
-  onVerifyAll: () => void;
-  recheckingId: string | null;
-  onRecheck: (id: string) => void;
-  ackingId: string | null;
-  onAck: (id: string) => void;
-}) {
-  const [pageFilter, setPageFilter] = React.useState<PageFilter>("all");
-  const pagesRef = React.useRef<HTMLDivElement | null>(null);
-
-  const verifyButton = (
-    <Button type="button" size="sm" onClick={onVerifyAll} aria-disabled={verifying || undefined} className="focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
-      <RefreshCw className={cn("size-3.5", verifying && "animate-spin")} />
-      {verifying ? "Checking pages" : "Verify live pages now"}
-    </Button>
-  );
-
-  if (!health) {
-    return (
-      <div className={PANEL}>
-        <PanelHeader title="Live site health" description="Checks every live campaign page for errors, speed, checkout links, and tracking." icon={<Globe />} right={verifyButton} />
-        <EmptyState icon={<Globe />} title="Site checks are not reporting yet" body="The page watchdog has not sent results. Try Verify live pages now, or tell Neil if this stays empty." />
-      </div>
-    );
-  }
-
-  const c = health.counts;
-  const openIncidents = health.incidents.filter((i) => i.status !== "resolved");
-  const jumpToPages = (f: PageFilter) => {
-    setPageFilter(f);
-    window.requestAnimationFrame(() => pagesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
-  };
-
-  return (
-    <div className="min-w-0 space-y-3">
-      <div className={PANEL}>
-        <PanelHeader
-          title="Live site health"
-          description={
-            <>
-              Checked {c.checkedTargets} of {c.totalTargets} live pages. Last check <PhTooltip label={health.generatedAtPh.replace(/\s*PHT.*$/i, "")} ph={health.generatedAtPh} />.
-            </>
-          }
-          icon={<Globe />}
-          right={verifyButton}
-        />
-        {health.stale && (
-          <p className="flex min-w-0 items-center gap-2 border-b border-amber-200/70 bg-amber-50/60 px-4 py-2 text-xs text-amber-900">
-            <AlertTriangle className="size-3.5 shrink-0" />
-            <span className="min-w-0">These results are older than usual. Press Verify live pages now for a fresh check.</span>
-          </p>
-        )}
-        <div className="grid min-w-0 gap-3 p-3">
-          <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-4">
-            <SummaryTile label="Passing" value={c.passing} sub="All checks green" dot="success" onClick={() => jumpToPages("all")} />
-            <SummaryTile label="Warning" value={c.warning} sub="Worth a look" dot="warning" onClick={() => jumpToPages("problems")} />
-            <SummaryTile label="Failing" value={c.failing} sub="Fix these first" dot="destructive" onClick={() => jumpToPages("problems")} />
-            <SummaryTile label="Blocked" value={c.blocked} sub={c.unchecked > 0 ? `${c.unchecked} not checked yet` : "Could not load"} dot="muted" onClick={() => jumpToPages("problems")} />
-          </div>
-          <div className="grid min-w-0 gap-2 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
-            <SpeedCompare cms={health.performance.cmsMedianTtfbMs} wp={health.performance.wpMedianTtfbMs} />
-            <CacheTile pct={health.performance.cacheHitRatePct} />
-          </div>
-        </div>
-      </div>
-
-      {openIncidents.length > 0 && (
-        <div className={cn(PANEL, c.criticalIncidents > 0 ? "border-red-200" : "border-amber-200")}>
-          <PanelHeader
-            title="Open production problems"
-            description="Found by the page watchdog. Acknowledge one to tell the team you are on it."
-            icon={<ShieldAlert />}
-            right={
-              <Badge variant={c.criticalIncidents > 0 ? "destructive" : "warning"} className="tabular-nums">
-                {openIncidents.length} open
-              </Badge>
-            }
-          />
-          <ul className="divide-y divide-zinc-100">
-            {openIncidents.map((inc) => (
-              <IncidentRow key={inc.incidentId} inc={inc} acking={ackingId === inc.incidentId} onAck={onAck} />
-            ))}
-          </ul>
-        </div>
-      )}
-
-      <MigrationTracker migrations={health.migrations} />
-
-      <div ref={pagesRef} className="min-w-0 scroll-mt-20">
-        <MonitoredPages targets={health.targets} recheckingId={recheckingId} onRecheck={onRecheck} filter={pageFilter} setFilter={setPageFilter} />
-      </div>
-    </div>
   );
 }
 
@@ -2467,27 +1737,25 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [activeTab, setActiveTab] = React.useState<MonitorTab>(initTab);
   const [selectedHours, setSelectedHours] = React.useState<number>(data.snapshot.windowHours);
   const [todayOnly, setTodayOnly] = React.useState<boolean>(Boolean(data.snapshot.todayPh));
-  const [tasksLimit, setTasksLimit] = React.useState<number>(60);
-  const [eventsLimit, setEventsLimit] = React.useState<number>(80);
-  const [category, setCategory] = React.useState<CategoryFilter>(initCat);
+  const [tasksOffset, setTasksOffset] = React.useState(0);
+  const [eventsOffset, setEventsOffset] = React.useState(0);
+  const [taskFilter, setTaskFilter] = React.useState<TaskFilter>("all");
+  const [category, setSelectedCategory] = React.useState<CategoryFilter>(initCat);
+  const setCategory = (next: CategoryFilter) => {
+    setSelectedCategory(next);
+    setTasksOffset(0);
+    setEventsOffset(0);
+  };
   const [query, setQuery] = React.useState(initQ);
-  const [scope, setScope] = React.useState<ScopeMode>(data.snapshot.scope);
-  const [scopeSwitching, setScopeSwitching] = React.useState(false);
+  const scope = data.snapshot.scope;
+  const mine = scope === "personal";
+  const endpoint = mine ? "/api/my-work/snapshot" : "/api/monitor/snapshot";
   const [refreshing, setRefreshing] = React.useState(false);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
-  const [autoRefresh, setAutoRefresh] = React.useState(true);
   const [answeredOpen, setAnsweredOpen] = React.useState(false);
   const [showAllAnswered, setShowAllAnswered] = React.useState(false);
-  const [verifying, setVerifying] = React.useState(false);
-  const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
-  const [ackingId, setAckingId] = React.useState<string | null>(null);
   const [busyAskId, setBusyAskId] = React.useState<string | null>(null);
   const [savingView, setSavingView] = React.useState(false);
-  const [extraTasks, setExtraTasks] = React.useState<MonitorTaskView[]>([]);
-  const [extraEvents, setExtraEvents] = React.useState<MonitorEventView[]>([]);
-  const [tasksHasMoreState, setTasksHasMoreState] = React.useState<boolean>(Boolean(data.snapshot.tasksHasMore));
-  const [eventsHasMoreState, setEventsHasMoreState] = React.useState<boolean>(Boolean(data.snapshot.eventsHasMore));
-  const [loadingMore, setLoadingMore] = React.useState<"tasks" | "events" | null>(null);
   const [recapOpen, setRecapOpen] = React.useState(false);
   const [prefsOpen, setPrefsOpen] = React.useState(false);
   const [savingPrefs, setSavingPrefs] = React.useState(false);
@@ -2503,7 +1771,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const abortRef = React.useRef<AbortController | null>(null);
   const etagRef = React.useRef<{ hours: number; key: string; etag: string } | null>(null);
   const tabsRef = React.useRef<HTMLDivElement | null>(null);
-  const searchDebounceRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     if (data.flash) toast.success(data.flash.slice(0, 160), { id: "monitor-flash" });
@@ -2526,121 +1793,88 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     else u.searchParams.set("hours", String(selectedHours));
     if (todayOnly) u.searchParams.set("today", "1");
     else u.searchParams.delete("today");
-    if (scope === "shared") u.searchParams.delete("scope");
-    else u.searchParams.set("scope", "personal");
+    u.searchParams.delete("scope");
+    for (const key of ["tasksLimit", "tasksOffset", "eventsLimit", "eventsOffset", "taskFilter"]) u.searchParams.delete(key);
     window.history.replaceState(null, "", u.pathname + u.search + u.hash);
   }, [activeTab, category, query, selectedHours, todayOnly, scope]);
 
-  const fetchFresh = React.useCallback(async (
-    hrs: number,
-    silent = false,
-    overrides?: { scope?: "shared" | "personal"; today?: boolean; q?: string; tasksLimit?: number; eventsLimit?: number },
-  ) => {
+  const fetchFresh = React.useCallback(async () => {
     const seq = ++reqSeqRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRefreshing(true);
     try {
-      const effScope = overrides?.scope ?? scope;
-      const effToday = overrides?.today ?? todayOnly;
-      const effQ = overrides?.q ?? query;
-      const effTL = overrides?.tasksLimit ?? tasksLimit;
-      const effEL = overrides?.eventsLimit ?? eventsLimit;
+      const hrs = selectedHours;
       const qs = new URLSearchParams({
         hours: String(hrs),
-        scope: effScope,
-        tasksLimit: String(effTL),
-        eventsLimit: String(effEL),
+        tasksLimit: "60",
+        tasksOffset: String(tasksOffset),
+        eventsLimit: "80",
+        eventsOffset: String(eventsOffset),
+        cat: category,
+        taskFilter,
       });
-      if (effToday) qs.set("today", "1");
-      if (effQ.trim()) qs.set("q", effQ.trim());
+      if (todayOnly) qs.set("today", "1");
+      if (query.trim()) qs.set("q", query.trim());
       const cacheKeyStr = qs.toString();
       const headers: Record<string, string> = { Accept: "application/json" };
       const known = etagRef.current;
       if (known && known.hours === hrs && known.key === cacheKeyStr) headers["If-None-Match"] = known.etag;
-      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
+      const res = await fetch(`${endpoint}?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
       if (seq !== reqSeqRef.current) return;
       if (res.status === 304) {
         setLastCheckedMs(Date.now());
         setRefreshError(null);
-        if (!silent) toast.success("Already up to date");
         return;
       }
       if (!res.ok) throw new Error(res.status === 401 ? "Your session ended. Refresh the page." : `HTTP ${res.status}`);
       const next = (await res.json()) as MonitorSnapshot;
       if (seq !== reqSeqRef.current) return;
+      if (next.scope !== scope) throw new Error("The view changed. Reload this page.");
+      if (tasksOffset && tasksOffset >= next.counts.tasksMatched) setTasksOffset(0);
+      if (eventsOffset && eventsOffset >= next.counts.eventsInWindow) setEventsOffset(0);
       const tag = res.headers.get("ETag");
       etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
       setSnap(next);
-      setScope(next.scope);
-      setScopeSwitching(false);
-      setExtraTasks([]);
-      setExtraEvents([]);
-      setTasksHasMoreState(Boolean(next.tasksHasMore));
-      setEventsHasMoreState(Boolean(next.eventsHasMore));
-      if (next.prefs && next.scope === "personal") {
-        setRoleView(next.prefs.roleView);
-        setLang(next.prefs.lang);
-        setDigestOptIn(next.prefs.digestOptIn);
-        setQuietStartPh(next.prefs.quietStartPh);
-        setQuietEndPh(next.prefs.quietEndPh);
-        if (category === "all" && next.prefs.roleView !== "all") {
-          setCategory(roleDefaultCat(next.prefs.roleView));
-        }
-      }
       setLastCheckedMs(Date.now());
       setRefreshError(null);
-      if (!silent) toast.success("Updated with the latest data");
     } catch (e) {
       if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
       const msg = e instanceof Error ? e.message : "Could not refresh";
       setRefreshError(msg);
-      setScopeSwitching(false);
-      if (!silent) toast.error(msg);
     } finally {
       if (seq === reqSeqRef.current) setRefreshing(false);
     }
-  }, [eventsLimit, query, scope, tasksLimit, todayOnly]);
+  }, [category, endpoint, eventsOffset, query, scope, selectedHours, taskFilter, tasksOffset, todayOnly]);
 
   React.useEffect(() => {
-    if (!autoRefresh) return;
     const tick = () => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      void fetchFresh(selectedHours, true);
+      if (document.visibilityState === "visible") void fetchFresh();
     };
-    const id = window.setInterval(tick, 60_000);
-    const onVis = () => {
-      if (document.visibilityState === "visible") void fetchFresh(selectedHours, true);
-    };
-    document.addEventListener("visibilitychange", onVis);
+    const pending = window.setTimeout(() => void fetchFresh(), 250);
+    const interval = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
     return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVis);
+      window.clearTimeout(pending);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", tick);
+      abortRef.current?.abort();
+      reqSeqRef.current++;
     };
-  }, [autoRefresh, fetchFresh, selectedHours]);
+  }, [fetchFresh]);
 
   const reloadAfterAction = React.useCallback(async () => {
     etagRef.current = null;
-    await fetchFresh(selectedHours, true);
-  }, [fetchFresh, selectedHours]);
+    await fetchFresh();
+  }, [fetchFresh]);
 
-  const handleSwitchScope = React.useCallback((nextScope: ScopeMode) => {
-    if (nextScope === scope && !scopeSwitching) return;
-    setScope(nextScope);
-    setScopeSwitching(true);
-    etagRef.current = null;
-    void fetchFresh(selectedHours, false, { scope: nextScope });
-  }, [fetchFresh, scope, scopeSwitching, selectedHours]);
-
-  const handleQueryChange = React.useCallback((nextQ: string) => {
+  const handleQueryChange = (nextQ: string) => {
     setQuery(nextQ);
-    if (searchDebounceRef.current) window.clearTimeout(searchDebounceRef.current);
-    searchDebounceRef.current = window.setTimeout(() => {
-      etagRef.current = null;
-      void fetchFresh(selectedHours, true, { q: nextQ });
-    }, 320);
-  }, [fetchFresh, selectedHours]);
+    setTaskFilter("all");
+    setTasksOffset(0);
+    setEventsOffset(0);
+  };
 
   const handleItemState = React.useCallback(async (
     ask: MonitorAskView,
@@ -2648,7 +1882,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   ) => {
     setBusyAskId(ask.id);
     try {
-      await postMonitorAction("/monitor/item-state", { itemKey: `ask:${ask.id}`, ...patch });
+      await postMonitorAction("/my-work/item-state", { itemKey: `ask:${ask.id}`, ...patch });
       await reloadAfterAction();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not save item state");
@@ -2660,13 +1894,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const handleAskStatus = React.useCallback(async (ask: MonitorAskView, nextStatus: "answered" | "open") => {
     setBusyAskId(ask.id);
     try {
-      await postMonitorAction("/monitor/asks/update", { askId: ask.id, status: nextStatus });
+      await postMonitorAction("/my-work/asks/update", { askId: ask.id, status: nextStatus });
       await reloadAfterAction();
       toast.success(nextStatus === "answered" ? "Marked answered" : "Marked still waiting", {
         action: {
           label: "Undo",
           onClick: () => {
-            void postMonitorAction("/monitor/asks/update", { askId: ask.id, status: ask.status }).then(() => reloadAfterAction());
+            void postMonitorAction("/my-work/asks/update", { askId: ask.id, status: ask.status }).then(() => reloadAfterAction());
           },
         },
       });
@@ -2682,7 +1916,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     if (!label || !label.trim()) return;
     setSavingView(true);
     try {
-      await postMonitorAction("/monitor/saved-views", {
+      await postMonitorAction("/my-work/saved-views", {
         action: "save",
         label: label.trim().slice(0, 60),
         queryJson: JSON.stringify({ tab: activeTab, cat: category, q: query, hours: selectedHours, today: todayOnly }),
@@ -2698,7 +1932,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
 
   const handleDeleteView = React.useCallback(async (id: string) => {
     try {
-      await postMonitorAction("/monitor/saved-views", { action: "delete", id });
+      await postMonitorAction("/my-work/saved-views", { action: "delete", id });
       await reloadAfterAction();
       toast.success("Removed saved view");
     } catch (e) {
@@ -2710,7 +1944,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     setBusyAskId(ask.id);
     try {
       if (action === "take") {
-        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, assigneeEmail: data.user.email });
+        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, assigneeEmail: data.user.email });
         toast.success("Assigned to you");
       } else if (action === "assign") {
         const assignee = window.prompt("Assignee email (leave blank to keep current)", ask.assigneeEmail || data.user.email);
@@ -2719,12 +1953,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
         if (backup === null) { setBusyAskId(null); return; }
         const note = window.prompt("Handoff note (optional)", ask.handoffNote || "");
         if (note === null) { setBusyAskId(null); return; }
-        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, assigneeEmail: assignee, backupEmail: backup, handoffNote: note });
+        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, assigneeEmail: assignee, backupEmail: backup, handoffNote: note });
         toast.success("Saved owner and handoff details");
       } else {
         const reminderAt = new Date(Date.now() + 2 * 3600_000).toISOString();
         const escalateAt = new Date(Date.now() + 6 * 3600_000).toISOString();
-        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, reminderAt, escalateAt });
+        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, reminderAt, escalateAt });
         toast.success("Reminder set for 2 hours, backup escalation at 6 hours");
       }
       await reloadAfterAction();
@@ -2734,16 +1968,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       setBusyAskId(null);
     }
   }, [data.user.email, reloadAfterAction]);
-
-  const handleSplitTopicItem = React.useCallback(async (itemKey: string, topicId: string) => {
-    try {
-      await postMonitorAction("/monitor/topics/override", { itemKey, topicId, split: true });
-      await reloadAfterAction();
-      toast.success("Removed item from topic group");
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not update topic group");
-    }
-  }, [reloadAfterAction]);
 
   const handleSavePrefs = React.useCallback(async (next?: Partial<{ roleView: "all" | "marketing" | "design" | "engineering" | "leadership"; lang: "en" | "tl"; digestOptIn: boolean; quietStartPh: string; quietEndPh: string }>) => {
     const effRole = next?.roleView ?? roleView;
@@ -2762,7 +1986,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     else setCategory("all");
     setSavingPrefs(true);
     try {
-      await postMonitorAction("/monitor/prefs", {
+      await postMonitorAction("/my-work/prefs", {
         roleView: effRole,
         lang: effLang,
         digestOptIn: effDigest,
@@ -2779,158 +2003,40 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     }
   }, [digestOptIn, lang, quietEndPh, quietStartPh, reloadAfterAction, roleView]);
 
-  const handleLoadMoreTasks = React.useCallback(async () => {
-    if (loadingMore) return;
-    setLoadingMore("tasks");
-    try {
-      const offset = snap.tasks.length + extraTasks.length;
-      const qs = new URLSearchParams({ hours: String(selectedHours), scope, tasksLimit: "100", tasksOffset: String(offset), eventsLimit: "20" });
-      if (todayOnly) qs.set("today", "1");
-      if (query.trim()) qs.set("q", query.trim());
-      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const page = (await res.json()) as MonitorSnapshot;
-      setExtraTasks((prev) => {
-        const seen = new Set([...snap.tasks.map((t) => t.id), ...prev.map((t) => t.id)]);
-        return [...prev, ...page.tasks.filter((t) => !seen.has(t.id))];
-      });
-      setTasksHasMoreState(Boolean(page.tasksHasMore));
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not load more tasks");
-    } finally {
-      setLoadingMore(null);
-    }
-  }, [extraTasks.length, loadingMore, query, scope, selectedHours, snap.tasks, todayOnly]);
-
-  const handleLoadMoreEvents = React.useCallback(async () => {
-    if (loadingMore) return;
-    setLoadingMore("events");
-    try {
-      const offset = snap.events.length + extraEvents.length;
-      const qs = new URLSearchParams({ hours: String(selectedHours), scope, tasksLimit: "20", eventsLimit: "100", eventsOffset: String(offset) });
-      if (todayOnly) qs.set("today", "1");
-      if (query.trim()) qs.set("q", query.trim());
-      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const page = (await res.json()) as MonitorSnapshot;
-      setExtraEvents((prev) => {
-        const seen = new Set([...snap.events.map((e) => e.id), ...prev.map((e) => e.id)]);
-        return [...prev, ...page.events.filter((e) => !seen.has(e.id))];
-      });
-      setEventsHasMoreState(Boolean(page.eventsHasMore));
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not load more updates");
-    } finally {
-      setLoadingMore(null);
-    }
-  }, [extraEvents.length, loadingMore, query, scope, selectedHours, snap.events, todayOnly]);
-
-  const verifyAll = React.useCallback(async () => {
-    if (verifying) return;
-    setVerifying(true);
-    const id = toast.loading("Checking live pages...");
-    try {
-      await postMonitorAction("/monitor/site-health/verify", {});
-      await reloadAfterAction();
-      toast.success("Live pages checked", { id });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not check pages", { id });
-    } finally {
-      setVerifying(false);
-    }
-  }, [verifying, reloadAfterAction]);
-
-  const recheck = React.useCallback(
-    async (targetId: string) => {
-      if (recheckingId) return;
-      setRecheckingId(targetId);
-      try {
-        await postMonitorAction("/monitor/site-health/verify", { target: targetId });
-        await reloadAfterAction();
-        toast.success("Page rechecked");
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : "Could not recheck the page");
-      } finally {
-        setRecheckingId(null);
-      }
-    },
-    [recheckingId, reloadAfterAction],
-  );
-
-  const acknowledge = React.useCallback(
-    async (incidentId: string) => {
-      if (ackingId) return;
-      setAckingId(incidentId);
-      try {
-        await postMonitorAction("/monitor/incidents/ack", { incidentId });
-        await reloadAfterAction();
-        toast.success("Marked as seen. The team knows you are on it.");
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : "Could not acknowledge");
-      } finally {
-        setAckingId(null);
-      }
-    },
-    [ackingId, reloadAfterAction],
-  );
-
-  // Single source of truth: server snapshot defines scope, never mix client guesses with mismatched payload
-  const scopeMatchesPayload = !scopeSwitching && snap.scope === scope;
-  const mine = snap.scope === "personal";
-  const scopedOpenAsks = scopeMatchesPayload ? snap.openAsks : [];
-  const scopedAnswered = scopeMatchesPayload ? snap.answeredAsks : [];
-  const scopedTasks = scopeMatchesPayload ? [...snap.tasks, ...extraTasks] : [];
-  const scopedCalendar = scopeMatchesPayload ? (snap.calendarItems || []) : [];
-
+  const { openAsks, answeredAsks, tasks, events, calendarItems, campaigns, splits } = snap;
   const q = query.trim().toLowerCase();
   const hasFilter = Boolean(q) || category !== "all";
-  const narrowed = hasFilter || mine;
-  const catOk = (c: MonitorCategory) => category === "all" || c === category;
-  const textOk = (...parts: Array<string | null | undefined>) => !q || parts.some((p) => (p || "").toLowerCase().includes(q));
-
-  const openAsks = scopedOpenAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
-  const answeredAsks = scopedAnswered.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
-  const tasks = scopedTasks.filter((t) => catOk(t.category) && textOk(t.name, t.boardName, t.groupTitle, t.owner, t.status));
-  const events = (scopeMatchesPayload ? [...snap.events, ...extraEvents] : []).filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
-  const calendarItems = scopedCalendar.filter((c) => catOk(c.category) && textOk(c.title, c.subtitle, c.owner, c.status));
-  const campaigns = snap.campaigns.filter((c) => catOk("campaigns") && textOk(c.slug, c.landingPage, c.status, c.endsAt));
-  const splits = snap.splits.filter((s) => catOk("checkout") && textOk(s.name, s.leader, s.status));
+  const period = snap.todayPh ? "since midnight PH" : `in the last ${windowLabel(snap.windowHours)}`;
   const actionAlerts = snap.alerts.filter((a) => a.level !== "info");
 
   const sortedSources = React.useMemo(() => {
     const rank = (st: string, per: boolean) => {
       if (st === "error" || st === "blocked") return 0;
       if (st === "missing" && !per) return 1;
-      if (st === "partial") return 2;
+      if (st === "partial" || st === "stale") return 2;
       if (st === "complete") return 3;
       return 4;
     };
     return [...snap.sources].sort((a, b) => rank(a.status, a.perTeammate) - rank(b.status, b.perTeammate));
   }, [snap.sources]);
 
-  const sharedSources = snap.sources.filter((s) => !s.perTeammate);
-  const healthyShared = sharedSources.filter((s) => s.status === "complete").length;
-  const healthTone: "success" | "warning" | "destructive" =
-    healthyShared === sharedSources.length ? "success" : healthyShared >= sharedSources.length - 1 ? "warning" : "destructive";
+  const missing = snap.counts.totalSources - snap.counts.healthySources;
+  const healthTone = missing === 0 ? "success" : missing === 1 ? "warning" : "destructive";
   const statusMix = {
     live: snap.sources.filter((s) => s.status === "complete").length,
     partial: snap.sources.filter((s) => s.status === "partial").length,
+    stale: snap.sources.filter(s => s.status === "stale").length,
     down: snap.sources.filter((s) => s.status === "error" || s.status === "blocked" || (s.status === "missing" && !s.perTeammate)).length,
     optional: snap.sources.filter((s) => s.status === "missing" && s.perTeammate).length,
   };
   const visibleAnswered = showAllAnswered ? answeredAsks : answeredAsks.slice(0, 15);
-  const newAskCount = scopedOpenAsks.filter((a) => !a.reviewed).length;
+  const newAskCount = mine ? openAsks.filter(a => !a.reviewed).length : 0;
   const readyTotal = snap.counts.readyTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
   const progressTotal = snap.counts.inProgressTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
   const unknownTotal = snap.counts.unknownStatusTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + (o.unknown ?? 0), 0);
   const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
-  const liveTone = refreshError ? "bg-red-500" : autoRefresh ? "bg-emerald-500" : "bg-zinc-400";
-
-  const site = snap.siteHealth;
-  const criticalAsks = scopedOpenAsks.filter((a) => a.severity === "critical").length;
-  const overdueCount = scopedCalendar.filter((c) => c.overdue).length;
-  const siteProblems = site ? site.counts.failing + site.counts.warning : 0;
-  const siteTone: DotTone = !site ? "muted" : site.counts.failing > 0 || site.counts.criticalIncidents > 0 ? "destructive" : site.counts.warning > 0 ? "warning" : "success";
+  const criticalAsks = openAsks.filter(a => a.severity === "critical").length;
+  const overdueCount = snap.counts.overdueTasks;
 
   const openTab = (tab: MonitorTab) => {
     setActiveTab(tab);
@@ -2940,10 +2046,10 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const tabDefs: Array<{ id: MonitorTab; label: string; count: number | string; alert?: boolean }> = [
     { id: "asks", label: "Needs a reply", count: openAsks.length },
     { id: "calendar", label: "Calendar", count: calendarItems.length },
-    { id: "tasks", label: "Tasks", count: tasks.length },
+    { id: "tasks", label: "Tasks", count: snap.counts.tasksMatched },
     { id: "campaigns", label: "Campaigns", count: campaigns.length + splits.length },
-    { id: "events", label: "What happened", count: events.length },
-    { id: "health", label: "Data status", count: `${snap.counts.healthySources}/${snap.counts.totalSources}`, alert: statusMix.down > 0 },
+    { id: "events", label: "What happened", count: snap.counts.eventsInWindow },
+    { id: "health", label: "Data status", count: `${snap.counts.healthySources}/${snap.counts.totalSources}`, alert: missing > 0 },
   ];
 
   return (
@@ -2956,11 +2062,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <div className="min-w-0">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-600 shadow-xs">
-                  <span className="relative inline-flex size-1.5">
-                    {autoRefresh && !refreshError && <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60 motion-reduce:animate-none" />}
-                    <span className={cn("relative inline-flex size-1.5 rounded-full", liveTone)} />
-                  </span>
-                  {refreshError ? "Reconnecting" : autoRefresh ? "Live" : "Paused"}
+                  <span className={cn("size-1.5 rounded-full", refreshError ? "bg-red-500" : "bg-zinc-500")} />
+                  {refreshError ? "Reconnecting" : refreshing ? "Checking" : "Auto refresh every minute"}
                 </span>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -2974,52 +2077,24 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   <TooltipContent>Open data status</TooltipContent>
                 </Tooltip>
               </div>
-              <h1 className="mt-2.5 text-[28px] leading-9 font-semibold tracking-[-0.035em] text-zinc-950">Live Team Monitor</h1>
+              <h1 className="mt-2.5 text-[28px] leading-9 font-semibold tracking-[-0.035em] text-zinc-950">{mine ? "My work" : "Live Team Monitor"}</h1>
               <p className="mt-1 max-w-[62ch] text-sm leading-[22px] text-zinc-500">
-                Pumble, Monday, Zenith CMS, WordPress, Checkout, Klaviyo, and your own accounts in one view. Updated{" "}
+                {mine ? "Your tasks and private updates." : "Shared updates for the team. Changes come from the connected apps."} Last checked{" "}
                 <PhTooltip label={formatRelativeSince(lastUpdateMs, nowMs)} ph={Number.isFinite(lastUpdateMs) && lastUpdateMs > 0 ? manilaStamp(lastUpdateMs) : snap.generatedAtPh} />.
                 {refreshError && <span className="ml-1.5 text-red-600">Last refresh failed ({refreshError}).</span>}
               </p>
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2 md:shrink-0 md:justify-end">
               <Segmented
-                label="Whose work to show"
-                value={scope}
-                onChange={handleSwitchScope}
-                options={[
-                  { value: "shared", label: "Team (shared)" },
-                  { value: "personal", label: "My work" },
-                ]}
-              />
-              <Segmented
                 label="Time window"
                 value={selectedHours}
                 onChange={(hrs) => {
                   setSelectedHours(hrs);
                   setTodayOnly(false);
-                  void fetchFresh(hrs, true, { today: false });
+                  setEventsOffset(0);
                 }}
                 options={WINDOW_OPTIONS.map((o) => ({ value: o.hrs as number, label: o.label }))}
               />
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoRefresh}
-                onClick={() => setAutoRefresh((v) => !v)}
-                className={cn(
-                  "inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 shadow-xs transition-colors hover:bg-zinc-50",
-                  RING,
-                )}
-              >
-                <span className={cn("relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors", autoRefresh ? "bg-zinc-900" : "bg-zinc-200")}>
-                  <span className={cn("absolute size-3 rounded-full bg-white shadow-sm transition-transform", autoRefresh ? "translate-x-3.5" : "translate-x-0.5")} />
-                </span>
-                Auto refresh
-              </button>
-              <Button type="button" size="sm" onClick={() => void fetchFresh(selectedHours, false)} aria-disabled={refreshing || undefined} className="focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
-                <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
-                Refresh
-              </Button>
             </div>
           </div>
 
@@ -3041,19 +2116,16 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     <a href="/connections" className={cn("inline-flex min-h-8 items-center underline hover:text-amber-950", RING)}>Open Connections</a>
                   </p>
                 )}
-                {snap.scope === "shared" && snap.counts.privateHiddenCount > 0 && (
-                  <p className="text-xs text-zinc-600">
-                    {snap.counts.privateHiddenCount} private item{snap.counts.privateHiddenCount === 1 ? "" : "s"} hidden from this shared view. Switch to My work to review them.
-                  </p>
-                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button type="button" size="xs" variant="outline" onClick={() => setRecapOpen((v) => !v)} className={RING}>
                   {recapOpen ? "Hide shift recap" : "Shift recap preview"}
                 </Button>
-                <Button type="button" size="xs" variant="outline" onClick={() => setPrefsOpen((v) => !v)} className={RING}>
-                  {lang === "tl" ? "Taglish" : "English"} · Prefs
-                </Button>
+                {mine && (
+                  <Button type="button" size="xs" variant="outline" onClick={() => setPrefsOpen(v => !v)} className={RING}>
+                    {lang === "tl" ? "Taglish" : "English"} · Preferences
+                  </Button>
+                )}
                 <Button asChild size="xs" variant="outline">
                   <a href="/site-health">Website health</a>
                 </Button>
@@ -3086,7 +2158,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <pre className="mt-2 max-h-56 overflow-auto rounded-md border border-zinc-200 bg-white p-2.5 font-mono text-[11.5px] whitespace-pre-wrap text-zinc-800">{snap.safeRecap.text}</pre>
               </div>
             )}
-            {prefsOpen && (
+            {mine && prefsOpen && (
               <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
                 <div className="flex flex-wrap items-center gap-3">
                   <label className="flex items-center gap-1.5">
@@ -3143,7 +2215,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               tone={snap.counts.activeCampaigns > 0 ? "success" : "muted"}
               onClick={() => openTab("campaigns")}
             />
-            <TodayChip count={snap.counts.overdueItems} label="overdue across all boards" tone={snap.counts.overdueItems > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
+            <TodayChip count={snap.counts.overdueItems} label="overdue tasks and asks" tone={snap.counts.overdueItems > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
             <TodayChip
               count={criticalAsks}
               label={criticalAsks === 1 ? "critical ask" : "critical asks"}
@@ -3157,7 +2229,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <KpiCard
               icon={<Inbox />}
               label={mine ? "My open asks" : "Open asks"}
-              value={narrowed ? `${openAsks.length} / ${snap.counts.openAsks}` : snap.counts.openAsks.toLocaleString()}
+              value={snap.counts.openAsks.toLocaleString()}
               pill={newAskCount > 0 ? <Badge variant="success" className="px-1.5 py-0 text-[11px]">{newAskCount} new</Badge> : undefined}
               sub={`${snap.counts.answeredAsks} recently answered`}
             >
@@ -3172,7 +2244,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <KpiCard
               icon={<ListChecks />}
               label={<><span className="sm:hidden">Monday tasks</span><span className="hidden sm:inline">Active Monday tasks</span></>}
-              value={mine ? `${scopedTasks.length} mine` : snap.counts.activeTasks.toLocaleString()}
+              value={snap.counts.activeTasks.toLocaleString()}
               pill={
                 overdueCount > 0 ? (
                   <button type="button" onClick={() => openTab("calendar")} className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-md", RING)}>
@@ -3194,9 +2266,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             </KpiCard>
             <KpiCard
               icon={<Rss />}
-              label={`Updates, last ${windowLabel(snap.windowHours)}`}
-              value={hasFilter ? `${events.length} / ${snap.counts.eventsInWindow}` : snap.counts.eventsInWindow.toLocaleString()}
-              sub={`Across ${snap.counts.totalSources} synced tools`}
+              label={`Updates ${period}`}
+              value={snap.counts.eventsInWindow.toLocaleString()}
+              sub={`${snap.counts.healthySources} of ${snap.counts.totalSources} sources current`}
             >
               <Sparkline values={(snap.activityByDay || []).map((d) => d.count)} />
             </KpiCard>
@@ -3228,10 +2300,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                         const nextQ = parsed.q || "";
                         const nextHrs = parsed.hours || selectedHours;
                         const nextToday = Boolean(parsed.today);
-                        setQuery(nextQ);
+                        handleQueryChange(nextQ);
                         setSelectedHours(nextHrs);
                         setTodayOnly(nextToday);
-                        void fetchFresh(nextHrs, true, { q: nextQ, today: nextToday });
                       } catch {}
                     }}
                     className={cn("cursor-pointer pr-1.5 hover:text-zinc-950", RING)}
@@ -3262,7 +2333,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => void postMonitorAction("/monitor/notifications/read", { all: true }).then(() => reloadAfterAction())}
+                  onClick={() => void postMonitorAction("/my-work/notifications/read", { all: true }).then(() => reloadAfterAction())}
                   className={RING}
                 >
                   Mark all read
@@ -3282,7 +2353,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     {!n.read && (
                       <button
                         type="button"
-                        onClick={() => void postMonitorAction("/monitor/notifications/read", { id: n.id }).then(() => reloadAfterAction())}
+                        onClick={() => void postMonitorAction("/my-work/notifications/read", { id: n.id }).then(() => reloadAfterAction())}
                         className={cn("shrink-0 cursor-pointer rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-50", RING)}
                       >
                         Mark read
@@ -3303,7 +2374,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               activeCategory={category}
               onPickCategory={setCategory}
               onPickOwner={(owner) => {
-                handleSwitchScope("shared");
                 handleQueryChange(owner);
                 openTab("tasks");
               }}
@@ -3339,10 +2409,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 );
               })}
             </div>
-            {(hasFilter || mine) && (
+            {hasFilter && (
               <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-zinc-500">
                 <span>Showing</span>
-                {mine && <Badge variant="outline">Mine: asks, tasks, calendar</Badge>}
                 {category !== "all" && <Badge variant="outline">{CATEGORY_LABEL[category]}</Badge>}
                 {q && <Badge variant="outline" className="max-w-[60%]"><span className="truncate">"{query.trim()}"</span></Badge>}
                 {(snap.parsedQueryTokens || []).map((tok) => (
@@ -3353,7 +2422,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   onClick={() => {
                     setCategory("all");
                     handleQueryChange("");
-                    handleSwitchScope("shared");
                   }}
                   className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-sm px-1 font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
                 >
@@ -3428,7 +2496,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     title={mine ? "Waiting on you" : "Needs attention"}
                     description="Open questions and action items caught across team channels. They clear on their own once someone replies."
                     icon={<Inbox />}
-                    right={<Badge variant="outline" className="tabular-nums">{narrowed ? `${openAsks.length} of ${snap.counts.openAsks}` : `${snap.counts.openAsks} open`}</Badge>}
+                    right={<Badge variant="outline" className="tabular-nums">{snap.counts.openAsks} open</Badge>}
                   />
                   {openAsks.length > 0 ? (
                     <ul className="divide-y divide-zinc-100">
@@ -3436,12 +2504,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                         <AskCard
                           key={a.id}
                           ask={a}
-                          isNew={!a.reviewed}
+                          isNew={mine && !a.reviewed}
                           todayKey={snap.manilaDate}
                           busy={busyAskId === a.id}
                           onItemState={scope === "personal" ? (it, p) => void handleItemState(it, p) : undefined}
-                          onAskStatus={(it, nextStatus) => void handleAskStatus(it, nextStatus)}
-                          onAskMeta={(it, act) => void handleAskMeta(it, act)}
+                          onAskStatus={mine && a.isPrivate ? (it, nextStatus) => void handleAskStatus(it, nextStatus) : undefined}
+                          onAskMeta={mine && a.isPrivate ? (it, act) => void handleAskMeta(it, act) : undefined}
                         />
                       ))}
                     </ul>
@@ -3453,7 +2521,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                         hasFilter
                           ? "No open asks match your current search or category filter."
                           : mine
-                            ? "Nothing is waiting on you right now. Switch to Team to see everyone's asks."
+                            ? "Nothing is waiting on you right now. Open Team Monitor to see everyone's asks."
                             : "No open asks waiting right now."
                       }
                     />
@@ -3488,7 +2556,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                             isNew={false}
                             todayKey={snap.manilaDate}
                             busy={busyAskId === a.id}
-                            onAskStatus={(it, nextStatus) => void handleAskStatus(it, nextStatus)}
+                            onAskStatus={mine && a.isPrivate ? (it, nextStatus) => void handleAskStatus(it, nextStatus) : undefined}
                           />
                         ))}
                       </ul>
@@ -3507,7 +2575,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   <div className={PANEL}>
                     <PanelHeader
                       title="Grouped topics across tools"
-                      description="Related asks, tasks, campaigns, and updates matched by verified slug or campaign ID. Split any item that does not belong."
+                      description="Related asks, tasks, campaigns, and updates matched by verified slug or campaign ID."
                       icon={<Sparkles />}
                       right={<Badge variant="outline" className="tabular-nums">{snap.topicGroups.length}</Badge>}
                     />
@@ -3532,13 +2600,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                                     <a href={it.link} target="_blank" rel="noreferrer" className={cn("ml-1.5 inline-flex min-h-8 items-center px-1 text-zinc-700 underline hover:text-zinc-950", RING)}>Source</a>
                                   )}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleSplitTopicItem(it.itemKey, tg.topicId)}
-                                  className={cn("inline-flex min-h-8 shrink-0 cursor-pointer items-center rounded border border-zinc-200 px-2.5 text-xs text-zinc-700 hover:bg-zinc-50 hover:text-zinc-950", RING)}
-                                >
-                                  Split
-                                </button>
                               </li>
                             ))}
                           </ul>
@@ -3549,18 +2610,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 )}
               </TabsContent>
 
-              <TabsContent value="site-health" className="mt-3 min-w-0">
-                <SiteHealthView
-                  health={site}
-                  verifying={verifying}
-                  onVerifyAll={() => void verifyAll()}
-                  recheckingId={recheckingId}
-                  onRecheck={(id) => void recheck(id)}
-                  ackingId={ackingId}
-                  onAck={(id) => void acknowledge(id)}
-                />
-              </TabsContent>
-
               <TabsContent value="calendar" className="mt-3 min-w-0">
                 <TeamCalendarView items={calendarItems} todayKey={snap.manilaDate} />
               </TabsContent>
@@ -3568,12 +2617,15 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               <TabsContent value="tasks" className="mt-3 min-w-0">
                 <TasksView
                   tasks={tasks}
-                  total={snap.counts.activeTasks}
+                  counts={snap.counts}
                   todayKey={snap.manilaDate}
-                  hasFilter={narrowed}
-                  hasMore={tasksHasMoreState}
-                  loadingMore={loadingMore === "tasks"}
-                  onLoadMore={() => void handleLoadMoreTasks()}
+                  filter={taskFilter}
+                  onFilter={next => {
+                    setTaskFilter(next);
+                    setTasksOffset(0);
+                  }}
+                  hasFilter={hasFilter}
+                  pages={<ResultPages offset={snap.tasksOffset} size={60} total={snap.counts.tasksMatched} onChange={setTasksOffset} />}
                 />
               </TabsContent>
 
@@ -3581,11 +2633,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <FeedView
                   events={events}
                   total={snap.counts.eventsInWindow}
-                  hours={snap.windowHours}
+                  period={period}
                   hasFilter={hasFilter}
-                  hasMore={eventsHasMoreState}
-                  loadingMore={loadingMore === "events"}
-                  onLoadMore={() => void handleLoadMoreEvents()}
+                  pages={<ResultPages offset={snap.eventsOffset} size={80} total={snap.counts.eventsInWindow} onChange={setEventsOffset} />}
                 />
               </TabsContent>
 
@@ -3636,25 +2686,22 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <div className={PANEL}>
                   <PanelHeader
                     title="Data status"
-                    description="Where this page gets its data. Shared tools sync for the whole team. Personal ones sync only for you."
+                    description={mine ? "Your personal and shared sources." : "These sources sync automatically for everyone on the team."}
                     icon={<HeartPulse />}
-                    right={
-                      <Button asChild size="xs" variant="outline" className="focus-visible:ring-2 focus-visible:ring-zinc-900">
-                        <a href="/connections">Manage connections</a>
-                      </Button>
-                    }
                   />
                   <div className="min-w-0 space-y-2 border-b border-zinc-100 px-4 py-3">
                     <div className="flex h-2 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
                       {statusMix.down > 0 && <span className="h-full bg-red-500" style={{ width: `${(statusMix.down / snap.sources.length) * 100}%` }} />}
                       {statusMix.partial > 0 && <span className="h-full bg-amber-400" style={{ width: `${(statusMix.partial / snap.sources.length) * 100}%` }} />}
+                      {statusMix.stale > 0 && <span className="h-full bg-orange-500" style={{ width: `${(statusMix.stale / snap.sources.length) * 100}%` }} />}
                       {statusMix.live > 0 && <span className="h-full bg-emerald-500" style={{ width: `${(statusMix.live / snap.sources.length) * 100}%` }} />}
                     </div>
                     <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-500">
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-500" />{statusMix.live} live</span>
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-amber-400" />{statusMix.partial} partial</span>
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-red-500" />{statusMix.down} need action</span>
-                      <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-200" />{statusMix.optional} optional</span>
+                      {statusMix.stale > 0 && <span>{statusMix.stale} overdue</span>}
+                      {mine && <span>{statusMix.optional} optional</span>}
                     </div>
                   </div>
                   <ul className="grid min-w-0 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3">

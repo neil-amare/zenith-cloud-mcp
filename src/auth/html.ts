@@ -324,7 +324,8 @@ export function renderMonitorPage(opts: {
     flash: opts.flash || null,
     error: opts.error || null,
   };
-  return pageShell(`Live Monitor | ${opts.brand} Cloud MCP`, data);
+  const title = opts.snapshot.scope === "personal" ? "My work" : "Live Monitor";
+  return pageShell(`${title} | ${opts.brand} Cloud MCP`, data);
 }
 
 export function renderSiteHealthPage(opts: {

@@ -102,6 +102,12 @@ function AccountMenu({ user, active, mcpUrl }: { user: PortalUser; active: Activ
         <DropdownMenuGroup>
           <MenuLinks active={active} />
           <DropdownMenuItem asChild>
+            <a href="/my-work">
+              <Activity />
+              My work
+            </a>
+          </DropdownMenuItem>
+          <DropdownMenuItem asChild>
             <a href="/connections" aria-current={active === "connections" ? "page" : undefined}>
               <Plug />
               My connections

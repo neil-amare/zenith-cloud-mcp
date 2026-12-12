@@ -268,6 +268,8 @@ function monitor(empty: boolean): PortalData {
       answeredAsks: answeredAsks.length,
       activeTasks: empty ? 0 : 214,
       completedTasks: empty ? 0 : 12,
+      referenceItems: 0,
+      overdueTasks: calendarItems.filter(c => c.kind === "task" && c.overdue).length,
       excludedTasks: 0,
       unknownStatusTasks: 0,
       readyTasks: empty ? 0 : 88,

@@ -2,6 +2,7 @@ import { humanHeaders, humanPause } from "../shared/human.js";
 import { deleteFtsDocKeys, normalizeIsoUtc, resolvePumbleMentions, upsertFtsDocs } from "../shared/intelligence.js";
 import { extractLinks, scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
+import { sharedPumbleChannelSql } from "../shared/syncScope.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import { getCredential, putCredential, resolveCredentialForActor } from "../shared/vault.js";
 
@@ -620,10 +621,8 @@ export class PumbleConnector {
     const channels = (
       this.userId === WORKSPACE_USER_ID
         ? rawChannels.filter((ch) => {
-            if (ch.kind === "direct" || ch.kind === "self") return false;
-            const explicit = policyMap.get(ch.id);
-            if (explicit !== undefined) return explicit;
-            return true;
+            if (!["channel", "public", "private"].includes(ch.kind)) return false;
+            return policyMap.get(ch.id) ?? (!ch.isPrivate && ch.kind !== "private");
           })
         : rawChannels
     ).sort((a, b) => b.remoteLastMsgTs - a.remoteLastMsgTs);
@@ -1121,7 +1120,7 @@ export class PumbleConnector {
     const cap = Math.min(Math.max(limit, 1), 300);
     const visibilityClause =
       this.userId === WORKSPACE_USER_ID
-        ? "AND c.kind NOT IN ('direct', 'self') AND NOT EXISTS (SELECT 1 FROM shared_channel_policies p WHERE p.source = 'pumble' AND p.channel_id = c.id AND p.allowed = 0)"
+        ? `AND ${sharedPumbleChannelSql}`
         : "";
     const [rows, ppl] = await Promise.all([
       this.db
