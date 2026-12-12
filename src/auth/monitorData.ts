@@ -469,14 +469,22 @@ export async function buildMonitorSnapshot(
   const eventsOffset = Math.max(0, Math.floor(opts.eventsOffset ?? 0));
   const scopeOwnerA = scope === "shared" ? WORKSPACE_USER_ID : actorUserId;
   const scopeOwnerB = WORKSPACE_USER_ID;
-  const likeQ = q ? `%${q}%` : "";
+  const ownerWhere = "((owner_user_id=?1 AND ?1<>?2) OR (owner_user_id=?2 AND source NOT IN ('amare','gmail','drive')))";
+  const requiresTaskFields = parsedQ.onlyNoDate || parsedQ.onlyOverdue || parsedQ.onlyUnassigned || Boolean(parsedQ.status);
+  const feedWhere = `${ownerWhere} AND ts >= ?3
+    AND (?4='' OR source=?4)
+    AND (?5='' OR instr(lower(actor),?5)>0)
+    AND (?6='' OR instr(lower(title),?6)>0 OR instr(lower(summary),?6)>0 OR instr(lower(container),?6)>0
+      OR instr(lower(actor),?6)>0 OR instr(lower(source),?6)>0)
+    AND ?7=0`;
+  const feedArgs = (since: string) => [
+    scopeOwnerA, scopeOwnerB, since, parsedQ.source ?? "", parsedQ.owner ?? "", q, Number(requiresTaskFields),
+  ];
 
   const [
     syncStates,
     openAsksRes,
     answeredAsksRes,
-    feedRes,
-    feedTotalRes,
     boardsRes,
     mondayRes,
     cmsSnap,
@@ -486,7 +494,7 @@ export async function buildMonitorSnapshot(
     dailyFeedRes,
     itemStateRes,
     savedViewsRes,
-    feedCatRes,
+    matchingFeed,
     actorUserRow,
     allUsersNameRes,
     identityLinksRes,
@@ -501,7 +509,7 @@ export async function buildMonitorSnapshot(
       .prepare(
         `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
          FROM open_asks
-         WHERE owner_user_id IN (?1, ?2) AND status = 'open'
+         WHERE ${ownerWhere} AND status = 'open'
          ORDER BY updated_at DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
@@ -522,7 +530,7 @@ export async function buildMonitorSnapshot(
       .prepare(
         `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
          FROM open_asks
-         WHERE owner_user_id IN (?1, ?2) AND status IN ('answered', 'likely_cleared')
+         WHERE ${ownerWhere} AND status IN ('answered', 'likely_cleared')
          ORDER BY updated_at DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
@@ -539,51 +547,6 @@ export async function buildMonitorSnapshot(
         cleared_reason: string | null;
         updated_at: string;
       }>(),
-    (q
-      ? db
-          .prepare(
-            `SELECT id, owner_user_id, ts, source, kind, ref_id, container, actor, title, summary, link
-             FROM change_feed
-             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
-               AND (LOWER(title) LIKE ?4 OR LOWER(summary) LIKE ?4 OR LOWER(container) LIKE ?4 OR LOWER(actor) LIKE ?4 OR LOWER(source) LIKE ?4)
-             ORDER BY ts DESC LIMIT ?5 OFFSET ?6`,
-          )
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso, likeQ, eventsLimit + 1, eventsOffset)
-      : db
-          .prepare(
-            `SELECT id, owner_user_id, ts, source, kind, ref_id, container, actor, title, summary, link
-             FROM change_feed
-             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
-             ORDER BY ts DESC LIMIT ?4 OFFSET ?5`,
-          )
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso, eventsLimit + 1, eventsOffset)
-    )
-      .all<{
-        id: number;
-        owner_user_id: string;
-        ts: string;
-        source: string;
-        kind: string;
-        ref_id: string;
-        container: string;
-        actor: string;
-        title: string;
-        summary: string;
-        link: string | null;
-      }>(),
-    (q
-      ? db
-          .prepare(
-            `SELECT COUNT(*) as c FROM change_feed
-             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
-               AND (LOWER(title) LIKE ?4 OR LOWER(summary) LIKE ?4 OR LOWER(container) LIKE ?4 OR LOWER(actor) LIKE ?4 OR LOWER(source) LIKE ?4)`,
-          )
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso, likeQ)
-      : db
-          .prepare("SELECT COUNT(*) as c FROM change_feed WHERE owner_user_id IN (?1, ?2) AND ts >= ?3")
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso)
-    )
-      .first<{ c: number }>(),
     db
       .prepare("SELECT id, name, workspace_id, columns_json FROM monday_boards WHERE LOWER(COALESCE(kind, '')) != 'private'")
       .all<{ id: string; name: string; workspace_id: string | null; columns_json: string | null }>(),
@@ -593,7 +556,7 @@ export async function buildMonitorSnapshot(
          FROM monday_items i
          LEFT JOIN monday_boards b ON b.id = i.board_id
          WHERE i.deleted = 0 AND i.archived = 0 AND LOWER(COALESCE(b.kind, '')) != 'private'
-         ORDER BY i.updated_at DESC`,
+         ORDER BY i.updated_at DESC, i.id DESC`,
       )
       .all<{
         id: string;
@@ -614,10 +577,10 @@ export async function buildMonitorSnapshot(
       .prepare(
         `SELECT date(datetime(substr(ts, 1, 19), '+8 hours')) as manila_day, COUNT(*) as c
          FROM change_feed
-         WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
+         WHERE ${feedWhere}
          GROUP BY manila_day`,
       )
-      .bind(scopeOwnerA, scopeOwnerB, new Date(nowMs - 7 * 86400_000).toISOString())
+      .bind(...feedArgs(new Date(nowMs - 7 * 86400_000).toISOString()))
       .all<{ manila_day: string; c: number }>()
       .catch(() => ({ results: [] as Array<{ manila_day: string; c: number }> })),
     scope === "personal"
@@ -634,25 +597,10 @@ export async function buildMonitorSnapshot(
           .all<{ id: string; label: string; query_json: string; created_at: string }>()
           .catch(() => ({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }))
       : Promise.resolve({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }),
-    (q
-      ? db
-          .prepare(
-            `SELECT owner_user_id, source, container, actor, title, summary
-             FROM change_feed
-             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
-               AND (LOWER(title) LIKE ?4 OR LOWER(summary) LIKE ?4 OR LOWER(container) LIKE ?4 OR LOWER(actor) LIKE ?4 OR LOWER(source) LIKE ?4)`,
-          )
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso, likeQ)
-      : db
-          .prepare(
-            `SELECT owner_user_id, source, container, actor, title, summary
-             FROM change_feed
-             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3`,
-          )
-          .bind(scopeOwnerA, scopeOwnerB, sinceIso)
-    )
-      .all<{ owner_user_id: string; source: string; container: string; actor: string; title: string; summary: string }>()
-      .catch(() => ({ results: [] as Array<{ owner_user_id: string; source: string; container: string; actor: string; title: string; summary: string }> })),
+    db.prepare(`SELECT id, owner_user_id, ts, source, kind, container, actor, title, summary, link
+         FROM change_feed WHERE ${feedWhere} ORDER BY ts DESC, id DESC`)
+      .bind(...feedArgs(sinceIso))
+      .all<{ id: number; owner_user_id: string; ts: string; source: string; kind: string; container: string; actor: string; title: string; summary: string; link: string | null }>(),
     scope === "personal" && actorUserId !== WORKSPACE_USER_ID
       ? db.prepare("SELECT id, email, name FROM users WHERE id = ?1").bind(actorUserId).first<{ id: string; email: string; name: string | null }>().catch(() => null)
       : Promise.resolve(null),
@@ -990,7 +938,7 @@ export async function buildMonitorSnapshot(
   const tasksHasMore = tasksOffset + tasksLimit < actionableTasks.length;
   const tasks = actionableTasks.slice(tasksOffset, tasksOffset + tasksLimit);
 
-  const rawFeedRows = feedRes.results || [];
+  const rawFeedRows = matchingFeed.results.slice(eventsOffset, eventsOffset + eventsLimit + 1);
   const eventsHasMore = rawFeedRows.length > eventsLimit;
   const events: MonitorEventView[] = rawFeedRows.slice(0, eventsLimit).map((e) => {
     const ph = formatPhTime(e.ts) || e.ts;
@@ -1036,14 +984,16 @@ export async function buildMonitorSnapshot(
       endsAt: null,
       kind: "draft_in_window" as const,
     })),
-  ].filter((c) => Boolean(c.slug));
+  ].filter((c) => Boolean(c.slug) && (!parsedQ.source || parsedQ.source === "cms") &&
+    !requiresTaskFields && !parsedQ.owner && (!q || [c.slug,c.landingPage,c.status].join(" ").toLowerCase().includes(q)));
 
   const chkPayload = (chkDiff?.payload || {}) as {
     splitDeltas?: Array<{ name: string; status: string; leader: string; leaderChanged?: boolean; day: string; visitors: number; orders: number; ordersDelta?: number }>;
     changedPagesCount?: number;
     changedOffersCount?: number;
   };
-  const splits: MonitorSplitView[] = (chkPayload.splitDeltas || []).map((s) => ({
+  const splits: MonitorSplitView[] = (chkPayload.splitDeltas || []).filter(s => (!parsedQ.source || parsedQ.source === "checkout") &&
+    !requiresTaskFields && !parsedQ.owner && (!q || s.name.toLowerCase().includes(q))).map((s) => ({
     name: s.name,
     status: s.status,
     leader: s.leader,
@@ -1112,7 +1062,7 @@ export async function buildMonitorSnapshot(
   };
   for (const a of openAsks) categoryCounts[a.category]++;
   for (const t of actionableTasks) categoryCounts[t.category]++;
-  for (const e of feedCatRes.results || []) {
+  for (const e of matchingFeed.results || []) {
     categoryCounts[categorizeItem(`${e.title} ${e.summary}`, e.source, e.container)]++;
   }
 
@@ -1270,9 +1220,13 @@ export async function buildMonitorSnapshot(
   });
   const topicGroups = buildTopicGroups([
     ...openAsks.map((a) => ({ itemKey: `ask:${a.id}`, kind: "ask" as const, source: a.source, title: a.text.slice(0, 120), container: a.container, owner: a.owner, status: a.status, atPh: a.updatedPh, link: a.evidenceUrl, isPrivate: a.isPrivate })),
-    ...actionableTasks.slice(0, 200).map((t) => ({ itemKey: `task:${t.id}`, kind: "task" as const, source: "monday", title: t.name, container: t.boardName, owner: t.owner, status: t.status, atPh: t.updatedPh, link: t.url, isPrivate: false })),
+    ...actionableTasks.map((t) => ({ itemKey: `task:${t.id}`, kind: "task" as const, source: "monday", title: t.name, container: t.boardName, owner: t.owner, status: t.status, atPh: t.updatedPh, link: t.url, isPrivate: false })),
     ...campaigns.map((c) => ({ itemKey: `camp:${c.slug}`, kind: "campaign" as const, source: "cms", title: `Campaign ${c.slug}`, explicitSlug: c.landingPage || c.slug, owner: "Zenith CMS", status: c.kind === "active" ? "Running" : "Draft", atPh: c.endsAt || "", link: c.landingPage ? `https://promo.tryzenith.ph/${c.landingPage}/` : null, isPrivate: false })),
-    ...events.slice(0, 80).map((e) => ({ itemKey: `ev:${e.id}`, kind: "event" as const, source: e.source, title: e.summary.slice(0, 120), container: e.container, owner: e.actor || e.source, status: e.kind, atPh: e.atPh, link: e.link, isPrivate: e.isPrivate })),
+    ...matchingFeed.results.map((e) => ({
+      itemKey: `ev:${e.id}`, kind: "event" as const, source: e.source, title: (e.summary || e.title || "").slice(0, 120),
+      container: e.container, owner: e.actor || e.source, status: e.kind, atPh: formatPhTime(e.ts) || "",
+      link: e.link && /^https?:\/\//i.test(e.link) ? e.link : null, isPrivate: e.owner_user_id !== WORKSPACE_USER_ID,
+    })),
   ], topicOverrides);
   const safeRecap = buildSafeSharedRecap({
     generatedAtPh: formatPhTime(nowMs) || "",
@@ -1337,7 +1291,7 @@ export async function buildMonitorSnapshot(
       overdueItems,
       missingDueDateTasks,
       unassignedTasks,
-      eventsInWindow: Number(feedTotalRes?.c ?? events.length),
+      eventsInWindow: matchingFeed.results.length,
       eventsShown: events.length,
       activeCampaigns: activeCampCount,
       alerts: alerts.filter((a) => a.level !== "info").length,

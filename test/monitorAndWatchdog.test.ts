@@ -424,10 +424,25 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(unconfSnap.identityStatus.unconfirmedTasksCount).toBe(1);
     expect(unconfSnap.identityStatus.note).toContain("unconfirmed Monday ID");
 
+    const feed = sqlite.prepare("INSERT INTO change_feed (ts,source,kind,ref_id,dedupe_key,owner_user_id,summary) VALUES (?,?, 'update',?,?,'__workspace__',?)");
+    for (const source of ["monday", "cms", "pumble", "gmail"]) {
+      feed.run(nowIso,source,source,source,"lp-1 price");
+    }
+    const bySource = await buildMonitorSnapshot(db, "u1", { scope: "shared", query: "source:cms lp-1", nowMs: now });
+    expect(bySource.counts.eventsInWindow).toBe(1);
+    expect(bySource.events.map(e=>e.source)).toEqual(["cms"]);
+    expect(bySource.activityByDay.reduce((n,day)=>n+day.count,0)).toBe(1);
+    const scoped = await buildMonitorSnapshot(db, "u1", { scope: "shared", eventsLimit: 1, eventsOffset: 1, nowMs: now });
+    expect(scoped.counts.eventsInWindow).toBe(3);
+    expect(scoped.events.map(e=>e.source)).toEqual(["cms"]);
+    expect(scoped.eventsHasMore).toBe(true);
+    expect(scoped.topicGroups.flatMap(g=>g.items).filter(i=>i.kind==="event")).toHaveLength(3);
+
     // Quoted status + overdue filter works on tasks and recap
     const filtered = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", query: 'status:"In Progress" overdue', nowMs: now });
     expect(filtered.tasks.map((t) => t.id)).toEqual(["t_unconf"]);
     expect(filtered.safeRecap.text).toContain("Needs confirm");
+    expect(filtered.counts.eventsInWindow).toBe(0);
   });
 
   it("enforces opt-in, PH quiet hours, dedupe, private-ask isolation, and adoption milestones for in-portal notifications", async () => {
