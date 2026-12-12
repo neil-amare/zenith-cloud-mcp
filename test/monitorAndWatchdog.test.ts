@@ -6,6 +6,8 @@ import { liveSources } from "../src/auth/html.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
 import { verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../src/shared/identityLinks.js";
 import { upsertOpenAsks } from "../src/shared/intelligence.js";
+import { PumbleConnector } from "../src/connectors/pumble.js";
+import { syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
@@ -491,6 +493,30 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(ms.first_connection_at).toBe("2026-12-10T01:00:00.000Z");
     expect(ms.first_connection_service).toBe("monday");
     expect(ms.first_brief_at).toBe("2026-12-12T02:00:00.000Z");
+  });
+
+  it("fills a week of approved Pumble messages behind the cursor once, even over 300 rows", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.now();
+    const stamp = new Date(now).toISOString();
+    sqlite.prepare("INSERT INTO sync_state (source,status,cursor_meta_json) VALUES ('pumble','complete',?)")
+      .run(JSON.stringify({ newestTs: now }));
+    const channel = sqlite.prepare("INSERT INTO pumble_channels (id,name,kind,is_private,captured_at) VALUES (?,?,'private',1,?)");
+    channel.run("team", "team", stamp);
+    channel.run("hidden", "hidden", stamp);
+    sqlite.prepare("INSERT INTO shared_channel_policies (source,channel_id,allowed,updated_at) VALUES ('pumble','team',1,?)").run(stamp);
+    const add = sqlite.prepare("INSERT INTO pumble_messages (id,channel_id,text,ts,captured_at) VALUES (?,?,?, ?,?)");
+    for (let i = 0; i < 305; i++) add.run(String(i), "team", "Published", now - 86400000 + i, stamp);
+    add.run("blocked", "hidden", "Private", now - 86400000, stamp);
+    const pumble = new PumbleConnector(db, "test", "https://api-ga.pumble.com");
+    const deps = { db, pumble } as SyncEngineDeps;
+    await syncPumbleSource(deps, false);
+    await syncPumbleSource(deps, false);
+    const snap = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", hours: 168, eventsLimit: 500 });
+    expect(snap.events).toHaveLength(305);
+    expect(snap.events.every(e => e.container === "team")).toBe(true);
+    expect(sqlite.prepare("SELECT count(*) AS n FROM change_feed").get()).toEqual({ n: 305 });
   });
 
   it("keeps shared requests automatic and restores questions cut off in old Pumble previews", async () => {

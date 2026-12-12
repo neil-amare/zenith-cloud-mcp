@@ -1116,8 +1116,8 @@ export class PumbleConnector {
     };
   }
 
-  async messagesSince(sinceTs: number, limit = 100) {
-    const cap = Math.min(Math.max(limit, 1), 300);
+  async messagesSince(sinceTs: number, limit: number | null = 100, repairSinceTs = sinceTs) {
+    const cap = limit === null ? -1 : Math.min(Math.max(limit, 1), 300);
     const visibilityClause =
       this.userId === WORKSPACE_USER_ID
         ? `AND ${sharedPumbleChannelSql}`
@@ -1127,9 +1127,13 @@ export class PumbleConnector {
         .prepare(
           `SELECT m.id, m.channel_id, c.name as channel_name, m.author_name, m.text, m.ts, m.thread_root_id
            FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id
-           WHERE m.deleted = 0 ${visibilityClause} AND m.ts > ?1 ORDER BY m.ts DESC LIMIT ?2`,
+           WHERE m.deleted = 0 ${visibilityClause} AND m.ts > ?1
+             AND (m.ts > ?2 OR NOT EXISTS (
+               SELECT 1 FROM change_feed f WHERE f.dedupe_key = 'pumble:' || m.id
+             ))
+           ORDER BY m.ts DESC, m.id DESC LIMIT ?3`,
         )
-        .bind(sinceTs, cap)
+        .bind(Math.min(sinceTs, repairSinceTs), sinceTs, cap)
         .all<{ id: string; channel_id: string; channel_name: string | null; author_name: string | null; text: string; ts: number; thread_root_id: string | null }>(),
       this.getPeopleMap(),
     ]);

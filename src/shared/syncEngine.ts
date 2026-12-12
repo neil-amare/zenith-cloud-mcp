@@ -261,7 +261,7 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
   const live = refreshLive ? await deps.pumble.syncLive({ maxMessagesPerChannel: 50 }).catch((e) => ({ liveError: String(e) })) : null;
   const [st, newRows] = await Promise.all([
     deps.pumble.status(),
-    deps.pumble.messagesSince(querySinceTs, 300),
+    deps.pumble.messagesSince(querySinceTs, null, Date.now() - 7 * 86400_000),
   ]);
   const liveObj = live as {
     complete?: boolean;
