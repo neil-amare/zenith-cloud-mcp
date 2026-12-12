@@ -640,8 +640,8 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
       if (u.includes("tryzenith.monday.com/v2")) {
         return new Response(JSON.stringify({ data: { me: { id: "55555", name: "Other", email: "other@amaregroup.ph" } } }), { status: 200 });
       }
-      if (u.includes("workspaceUsers/me")) {
-        return new Response(JSON.stringify({ workspaceUser: { id: "pum_123", name: "Neil D", email: "neil.d@amaregroup.ph" } }), { status: 200 });
+      if (u.endsWith("/info")) {
+        return new Response(JSON.stringify({ workspaceUser: { workspaceId: "ws_abc", id: "pum_123", name: "Neil D", email: "neil.d@amaregroup.ph" } }), { status: 200 });
       }
       return new Response("Not found", { status: 404 });
     }) as typeof fetch;
@@ -671,7 +671,6 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(badMon.error).not.toContain("other@amaregroup.ph");
     expect(badMon.error).not.toContain("neil.d@amaregroup.ph");
 
-    // Pumble verifies via workspaceUsers/me and links exact match
     const okPum = await verifyAndLinkPersonalPumble(db, {
       userId: "usr_neil",
       expectedEmail: "neil.d@amaregroup.ph",
@@ -700,9 +699,9 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
       ...base, userId, baseUrl: "https://tryzenith.monday.com", cred: { apiToken: "fixture" },
       fetchImpl: async () => Response.json({ data: { me: { id, email: address } } }),
     });
-    const checkPumble = (workspaceId: string, id: string) => verifyAndLinkPersonalPumble(db, {
+    const checkPumble = (workspaceId: string, id: string, returnedWorkspace = workspaceId) => verifyAndLinkPersonalPumble(db, {
       ...base, cred: { workspaceId, authToken: "fixture" },
-      fetchImpl: async () => Response.json({ workspaceUser: { id, email } }),
+      fetchImpl: async () => Response.json({ workspaceUser: { id, email, workspaceId: returnedWorkspace } }),
     });
     expect((await checkMonday("42", email, "other")).ok).toBe(false);
     expect((await checkMonday("43", email)).ok).toBe(false);
@@ -722,6 +721,7 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect((await checkPumble("ws", "p1")).ok).toBe(false);
     sqlite.exec("UPDATE user_identity_links SET verified_by='admin_confirmed' WHERE service='pumble'");
     expect((await checkPumble("another", "p1")).ok).toBe(false);
+    expect((await checkPumble("ws", "p1", "other-workspace")).ok).toBe(false);
     expect((await checkPumble("ws", "other")).ok).toBe(false);
     expect((await checkPumble("ws", "p1")).ok).toBe(true);
     sqlite.exec("UPDATE user_identity_links SET status='revoked'");
