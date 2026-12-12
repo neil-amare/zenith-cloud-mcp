@@ -984,10 +984,12 @@ export class MondayConnector {
       await this.db.batch(stmts.slice(i, i + 60));
     }
     if (saved.length > 0) {
+      const ownerUid = this.userId || WORKSPACE_USER_ID;
       await upsertFtsDocs(
         this.db,
         saved.map((u) => ({
-          docKey: `monday_update:${u.id}`,
+          docKey: ownerUid === WORKSPACE_USER_ID ? `monday_update:${u.id}` : `monday_update:${ownerUid}:${u.id}`,
+          ownerUserId: ownerUid,
           source: "monday_update",
           refId: u.itemId,
           container: u.itemName,

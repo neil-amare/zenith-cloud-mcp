@@ -1,6 +1,17 @@
-// Dev-only sample bootstraps for `npm run dev:web` (?page=setup|benchmarks|benchmarks-guest|connections|team|login|signup|reset|expired|consent).
+// Dev-only sample bootstraps for `npm run dev:web` (?page=setup|benchmarks|benchmarks-guest|connections|team|login|signup|reset|expired|consent|monitor|monitor-empty).
 // Loaded behind import.meta.env.DEV, so production builds drop this module.
 
+import type {
+  MonitorAskView,
+  MonitorCalendarItem,
+  MonitorCampaignView,
+  MonitorCategory,
+  MonitorDayActivity,
+  MonitorEventView,
+  MonitorSnapshot,
+  MonitorSourceHealth,
+  MonitorTaskView,
+} from "../../../src/auth/monitorData";
 import { SERVICE_CATALOG, type ConnectionsData, type LiveSourceView, type PortalData, type ServiceView } from "../../../src/auth/portalData";
 
 const brand = "Zenith";
@@ -101,8 +112,218 @@ function benchmarks(guest: boolean): PortalData {
   };
 }
 
+function monitor(empty: boolean): PortalData {
+  const ph = (day: number, time: string) => `Dec ${day}, 2026 ${time} PHT (GMT+8)`;
+  const ask = (id: string, source: string, container: string, owner: string, text: string, category: MonitorCategory, updatedLabel: string, updatedPh: string, over: Partial<MonitorAskView> = {}): MonitorAskView => ({
+    ...{ severity: "normal" as const },
+    id,
+    source,
+    container,
+    owner,
+    text,
+    status: "open",
+    category,
+    dueDate: null,
+    evidenceUrl: null,
+    updatedLabel,
+    updatedPh,
+    isPrivate: false,
+    ...over,
+  });
+  const task = (id: string, name: string, status: string, owner: string, dueDate: string | null, category: MonitorCategory, boardName = "Zenith LP Pipeline", groupTitle = "This week"): MonitorTaskView => ({
+    id,
+    boardName,
+    groupTitle,
+    name,
+    status,
+    owner,
+    dueDate,
+    category,
+    updatedLabel: "2 hr ago",
+    updatedPh: ph(12, "3:10 PM"),
+  });
+  const event = (id: string, source: string, actor: string, container: string, summary: string, category: MonitorCategory, atLabel: string, atPh: string, link: string | null = null): MonitorEventView => ({
+    id,
+    source,
+    kind: "message",
+    container,
+    actor,
+    title: summary.slice(0, 60),
+    summary,
+    link,
+    category,
+    atLabel,
+    atPh,
+    isPrivate: false,
+  });
+  const src = (source: string, name: string, status: MonitorSourceHealth["status"], perTeammate: boolean, lastSyncLabel: string | null, fetched: number | null, lastError: string | null = null): MonitorSourceHealth => ({
+    source,
+    name,
+    status,
+    perTeammate,
+    lastSyncLabel,
+    lastSyncPh: lastSyncLabel ? ph(12, "5:15 PM") : null,
+    newestLabel: lastSyncLabel ? "6 min ago" : null,
+    newestPh: lastSyncLabel ? ph(12, "5:13 PM") : null,
+    fetched,
+    expected: fetched,
+    ageMinutes: lastSyncLabel ? 4 : null,
+    lastError,
+  });
+
+  const openAsks: MonitorAskView[] = empty
+    ? []
+    : [
+        ask("a1", "pumble", "#zenith-campaigns", "Reinart Dela Cruz", "Can we push the 12.12 banner swap live before 6 PM? The countdown on lp-3 still shows the payday copy.", "campaigns", "8 min ago", ph(12, "5:11 PM"), { dueDate: "2026-12-12", evidenceUrl: "https://pumble.example/c/zenith-campaigns/p/1", ...{ severity: "critical" as const } }),
+        ask("a2", "monday", "Zenith LP Pipeline", "Mika Santos", "Need final hero copy for the Big Pack landing page so I can send it for review.", "landing_pages", "41 min ago", ph(12, "4:38 PM"), { dueDate: "2026-12-10", ...{ severity: "high" as const } }),
+        ask("a3", "amare", "DM with Ana", "Ana Cruz", "Checkout split test B is winning on mobile, should we promote it now or wait for the weekend traffic?", "checkout", "1 hr ago", ph(12, "4:02 PM"), { isPrivate: true }),
+        ask("a4", "gmail", "Inbox", "Klaviyo Support", "Your sending domain verification for mail.amaregroup.ph is pending. Please confirm the DKIM record https://www.klaviyo.com/settings/account/domains-and-hosting/verify-dkim-record-for-a-very-long-domain-name-example", "email_klaviyo", "3 hr ago", ph(12, "2:20 PM")),
+        ask("a5", "pumble", "#engineering", "Jo Reyes", "Is the Cloudflare cutover for the auth worker still scheduled for Monday?", "engineering", "5 hr ago", ph(12, "12:05 PM"), { dueDate: "2026-12-15" }),
+        ask("a6", "pumble", "#general", "Maximiliano Bartholomew Villanueva-Santiago", "Who is covering the Sunday sale switch shift?", "team_ops", "yesterday", ph(11, "6:40 PM")),
+      ];
+  const answeredAsks: MonitorAskView[] = empty
+    ? []
+    : [
+        ask("b1", "pumble", "#zenith-campaigns", "Sam Rivera", "Did the payday banner go out on all three pages?", "campaigns", "2 hr ago", ph(12, "3:01 PM"), { status: "answered" }),
+        ask("b2", "monday", "Zenith LP Pipeline", "Mika Santos", "Please confirm the lp-7 review is done.", "landing_pages", "6 hr ago", ph(12, "11:10 AM"), { status: "likely_cleared" }),
+        ask("b3", "pumble", "#engineering", "Jo Reyes", "Is staging back after the data copy?", "engineering", "yesterday", ph(11, "4:20 PM"), { status: "answered" }),
+      ];
+  const tasks: MonitorTaskView[] = empty
+    ? []
+    : [
+        task("t1", "12.12 sale flip on lp-1, lp-3 and lp-9", "Working on it", "Reinart Dela Cruz", "2026-12-12", "campaigns"),
+        task("t2", "Big Pack hero copy review", "Ready for review", "Mika Santos", "2026-12-10", "landing_pages"),
+        task("t3", "Checkout bump offer for Hydra", "Stuck", "Ana Cruz", "2026-12-09", "checkout", "Checkout Board", "Blocked"),
+        task("t4", "Christmas email flow QA", "Done", "Sam Rivera", "2026-12-08", "email_klaviyo", "Email Board", "Shipped"),
+        task("t5", "Migrate auth worker to new zone", "Working on it", "Jo Reyes", "2026-12-15", "engineering", "Engineering", "Next week"),
+        task("t6", "Write the payday recap for the team channel with every number from the dashboard pasted inline", "Not started", "Maximiliano Bartholomew Villanueva-Santiago", "2026-12-18", "team_ops", "Team Ops", "Backlog"),
+        task("t7", "Refresh product images on lp-5", "Published", "Mika Santos", "2026-12-11", "landing_pages"),
+        task("t8", "Split test readout for Zenith Gold", "Waiting for approval from marketing leadership", "Ana Cruz", "2026-12-20", "checkout", "Checkout Board", "This week"),
+        task("t9", "New Year teaser page", "Working on it", "Reinart Dela Cruz", "2026-12-28", "campaigns"),
+        task("t10", "Unassigned QA sweep", "Not started", "", null, "team_ops", "Team Ops", "Backlog"),
+      ];
+  const events: MonitorEventView[] = empty
+    ? []
+    : [
+        event("e1", "pumble", "Reinart Dela Cruz", "#zenith-campaigns", "Banner swap ready on staging, need a final look before we flip prod.", "campaigns", "8 min ago", ph(12, "5:11 PM"), "https://pumble.example/c/1"),
+        event("e2", "cms", "Zenith CMS", "lp-3", "Page lp-3 published with 12.12 countdown block.", "campaigns", "22 min ago", ph(12, "4:57 PM")),
+        event("e3", "checkout", "Amare Checkout", "Hydra split", "Leader changed from A to B after 412 new visitors.", "checkout", "1 hr ago", ph(12, "4:10 PM")),
+        event("e4", "monday", "Mika Santos", "Zenith LP Pipeline", "Moved Big Pack hero copy review to Ready for review.", "landing_pages", "2 hr ago", ph(12, "3:10 PM")),
+        event("e5", "klaviyo", "Klaviyo", "Christmas flow", "Flow Christmas Countdown switched to live.", "email_klaviyo", "5 hr ago", ph(12, "12:20 PM")),
+        event("e6", "wordpress", "WordPress", "lp.tryzenith.ph", "Updated https://lp.tryzenith.ph/products/zenith-gold-ultra-premium-bundle-with-extra-long-slug-for-testing-overflow", "landing_pages", "yesterday", ph(11, "8:12 PM")),
+        event("e7", "pumble", "Jo Reyes", "#engineering", "Auth worker deploy finished, smoke test is green.", "engineering", "yesterday", ph(11, "2:45 PM")),
+        event("e8", "drive", "Sam Rivera", "Campaign plans", "Edited 12.12 Master Plan sheet.", "campaigns", "2 days ago", ph(10, "10:05 AM")),
+      ];
+  const campaigns: MonitorCampaignView[] = empty
+    ? []
+    : [
+        { slug: "twelve-twelve-2026", status: "published", landingPage: "lp-3", startAtIso: "2026-12-10T16:00:00.000Z", endAtIso: "2026-12-13T15:59:00.000Z", endsAt: "Dec 13, 11:59 PM", kind: "active" },
+        { slug: "christmas-countdown-gold-bundle-extended-window", status: "published", landingPage: "lp-9", startAtIso: "2026-12-01T16:00:00.000Z", endAtIso: "2026-12-25T15:59:00.000Z", endsAt: "Dec 25, 11:59 PM", kind: "active" },
+        { slug: "new-year-teaser", status: "draft", landingPage: null, startAtIso: "2026-12-11T16:00:00.000Z", endAtIso: "2027-01-01T15:59:00.000Z", endsAt: "Jan 1, 11:59 PM", kind: "draft_in_window" },
+      ];
+  const calendarItems: MonitorCalendarItem[] = [];
+  const doneRe = /^\s*(done|published|live|complete|completed)\b/i;
+  for (const t of tasks) {
+    if (!t.dueDate) continue;
+    calendarItems.push({ id: `task:${t.id}`, dateKey: t.dueDate, kind: "task", title: t.name, subtitle: `${t.boardName} · ${t.groupTitle}`, status: t.status, owner: t.owner, category: t.category, overdue: t.dueDate < "2026-12-12" && !doneRe.test(t.status) });
+  }
+  for (const c of campaigns) {
+    calendarItems.push({ id: `camp-end:${c.slug}`, dateKey: (c.endAtIso || "").slice(0, 10), kind: "campaign_end", title: `Campaign ends: ${c.slug}`, subtitle: c.landingPage ? `Landing page: ${c.landingPage}` : "Zenith CMS", status: c.kind === "active" ? "Running" : "Draft", owner: "Zenith CMS", category: "campaigns", overdue: false });
+    calendarItems.push({ id: `camp-start:${c.slug}`, dateKey: (c.startAtIso || "").slice(0, 10), kind: "campaign_start", title: `Campaign starts: ${c.slug}`, subtitle: c.landingPage ? `Landing page: ${c.landingPage}` : "Zenith CMS", status: c.kind === "active" ? "Running" : "Draft", owner: "Zenith CMS", category: "campaigns", overdue: false });
+  }
+  for (const a of openAsks) {
+    if (!a.dueDate) continue;
+    calendarItems.push({ id: `ask:${a.id}`, dateKey: a.dueDate, kind: "ask", title: a.text.slice(0, 100), subtitle: `${a.source} · ${a.container}`, status: "Open ask", owner: a.owner, category: a.category, overdue: a.dueDate < "2026-12-12" });
+  }
+  calendarItems.sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.title.localeCompare(b.title));
+
+  const counts = [182, 240, 96, 311, 274, 158, 203];
+  const activityByDay: MonitorDayActivity[] = counts.map((count, i) => ({ dateKey: `2026-12-${String(6 + i).padStart(2, "0")}`, label: `Dec ${6 + i}`, count: empty ? 0 : count }));
+
+  const snapshot: MonitorSnapshot = {
+    generatedAt: "2026-12-12T09:19:00.000Z",
+    generatedAtPh: ph(12, "5:19 PM"),
+    manilaDate: "2026-12-12",
+    windowHours: 24,
+    counts: {
+      healthySources: empty ? 2 : 6,
+      totalSources: 9,
+      openAsks: openAsks.length,
+      answeredAsks: answeredAsks.length,
+      activeTasks: empty ? 0 : 214,
+      overdueItems: calendarItems.filter((c) => c.overdue).length,
+      unassignedTasks: 1,
+      eventsInWindow: empty ? 0 : 203,
+      eventsShown: events.length,
+      activeCampaigns: campaigns.filter((c) => c.kind === "active").length,
+      alerts: 2,
+    },
+    categoryCounts: empty
+      ? { campaigns: 0, landing_pages: 0, checkout: 0, email_klaviyo: 0, team_ops: 0, engineering: 0 }
+      : { campaigns: 9, landing_pages: 6, checkout: 4, email_klaviyo: 3, team_ops: 3, engineering: 3 },
+    alerts: empty
+      ? []
+      : [
+          { level: "warning", title: "1 draft campaign in window", detail: "new-year-teaser is inside its schedule window but still a draft.", source: "Zenith CMS" },
+          { level: "error", title: "Checkout sync is stale", detail: "Last successful sync was 7 hours ago. Re-check the session cookie.", source: "Amare Checkout" },
+        ],
+    sources: [
+      src("pumble", "Pumble", "complete", false, "4 min ago", 1280),
+      src("amare", "Amare Work", empty ? "missing" : "complete", true, empty ? null : "4 min ago", null),
+      src("monday", "Monday.com", "complete", false, "19 min ago", 729),
+      src("cms", "Zenith CMS", empty ? "error" : "complete", false, "19 min ago", 96, empty ? "HTTP 401 from /_emdash/api/content" : null),
+      src("wordpress", "WordPress", empty ? "partial" : "complete", false, "19 min ago", 100),
+      src("checkout", "Amare Checkout", "blocked", false, "7 hr ago", 426, "Session cookie expired. Sign in again on the Connections page to resume the always-on checkout sync."),
+      src("klaviyo", "Klaviyo", "partial", false, "19 min ago", 226),
+      src("gmail", "Gmail", empty ? "missing" : "complete", true, empty ? null : "12 hr ago", null),
+      src("drive", "Google Drive", "missing", true, null, null),
+    ],
+    openAsks,
+    answeredAsks,
+    tasks,
+    events,
+    campaigns,
+    splits: empty
+      ? []
+      : [
+          { name: "Hydra checkout A vs B", status: "active", leader: "Variant B", leaderChanged: true, day: "2026-12-12", visitors: 4120, orders: 187, ordersDelta: 23 },
+          { name: "Zenith Gold upsell placement test with a deliberately long name", status: "active", leader: "Control", leaderChanged: false, day: "2026-12-12", visitors: 2210, orders: 61, ordersDelta: 4 },
+          { name: "Big Pack price anchor", status: "paused", leader: "", leaderChanged: false, day: "2026-12-11", visitors: 0, orders: 0, ordersDelta: 0 },
+        ],
+    calendarItems,
+    activityByDay,
+    ownerWorkload: empty
+      ? []
+      : [
+          { owner: "Reinart Dela Cruz", tasks: 14, ready: 5, inProgress: 9 },
+          { owner: "Mika Santos", tasks: 11, ready: 7, inProgress: 4 },
+          { owner: "Maximiliano Bartholomew Villanueva-Santiago", tasks: 9, ready: 2, inProgress: 7 },
+          { owner: "Ana Cruz", tasks: 7, ready: 3, inProgress: 4 },
+          { owner: "Jo Reyes", tasks: 5, ready: 1, inProgress: 4 },
+          { owner: "Unassigned", tasks: 3, ready: 0, inProgress: 3 },
+        ],
+    stats: {
+      cmsPages: 96,
+      cmsPublished: 71,
+      cmsDrafts: 25,
+      klaviyoCampaigns: 42,
+      klaviyoLiveFlows: 9,
+      wpChanged: 4,
+      checkoutChangedPages: 2,
+      checkoutChangedOffers: 1,
+      mondayTotalItems: 729,
+    },
+  };
+
+  return { page: "monitor", brand, issuer, mcpUrl, user: admin, snapshot, flash: null, error: null };
+}
+
 export function devFixture(page: string | null): PortalData {
   switch (page) {
+    case "monitor":
+      return monitor(false);
+    case "monitor-empty":
+      return monitor(true);
     case "connections":
       return connections("personal");
     case "workspace":

@@ -1,7 +1,9 @@
 import {
+  classifyAskSeverity,
   getSourceSnapshot,
   listAllSyncStates,
   safeJsonParse,
+  type AskSeverity,
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -61,6 +63,7 @@ export interface MonitorAskView {
   owner: string;
   text: string;
   status: "open" | "answered" | "likely_cleared" | "cleared";
+  severity: AskSeverity;
   category: MonitorCategory;
   dueDate: string | null;
   evidenceUrl: string | null;
@@ -480,7 +483,9 @@ export async function buildMonitorSnapshot(
     status: string;
     evidence_url: string | null;
     updated_at: string;
-  }): MonitorAskView => {
+  }): MonitorAskView | null => {
+    const severity = classifyAskSeverity(r.ask_text, r.owner || "", r.source_ref || "");
+    if (!severity) return null;
     const ph = formatPhTime(r.updated_at) || r.updated_at;
     return {
       id: r.id,
@@ -489,6 +494,7 @@ export async function buildMonitorSnapshot(
       owner: r.owner || "Team",
       text: r.ask_text,
       status: (r.status as MonitorAskView["status"]) || "open",
+      severity,
       category: categorizeItem(r.ask_text, r.source, r.source_ref || ""),
       dueDate: r.due_date || null,
       evidenceUrl: r.evidence_url || null,
@@ -498,8 +504,14 @@ export async function buildMonitorSnapshot(
     };
   };
 
-  const openAsks = (openAsksRes.results || []).map(mapAsk);
-  const answeredAsks = (answeredAsksRes.results || []).map(mapAsk);
+  const sevRank: Record<AskSeverity, number> = { critical: 0, high: 1, normal: 2 };
+  const openAsks = (openAsksRes.results || [])
+    .map(mapAsk)
+    .filter((a): a is MonitorAskView => a !== null)
+    .sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+  const answeredAsks = (answeredAsksRes.results || [])
+    .map(mapAsk)
+    .filter((a): a is MonitorAskView => a !== null);
 
   const tasks: MonitorTaskView[] = (mondayRes.results || []).map((t) => {
     const { status, owner, dueDate } = extractMondayFields(t.columns_json || "{}", boardSchemas.get(t.board_id));
@@ -757,8 +769,8 @@ export async function buildMonitorSnapshot(
     counts: {
       healthySources,
       totalSources: sources.length,
-      openAsks: Number(openAsksTotalRes?.c ?? openAsks.length),
-      answeredAsks: Number(answeredAsksTotalRes?.c ?? answeredAsks.length),
+      openAsks: openAsks.length,
+      answeredAsks: answeredAsks.length,
       activeTasks: Number(mondayTotalRes?.c ?? tasks.length),
       overdueItems,
       unassignedTasks,

@@ -1319,5 +1319,22 @@ describe("accuracy & completeness fixes", () => {
     expect(by.gmail.lastSync.ph).toContain("5:00 PM");
     expect(data.renderedPh).toContain("5:19 PM");
   });
+
+  it("categorizes monitor items cleanly and rejects negative replies in ask auto-clear", async () => {
+    const { categorizeItem } = await import("../src/auth/monitorData.js");
+    const { classifyAskSeverity, detectResolutionText } = await import("../src/shared/intelligence.js");
+    expect(categorizeItem("12.12 payday sale switch on lp-1", "cms", "zenith_cms")).toBe("campaigns");
+    expect(categorizeItem("Fix checkout split test pricing arm", "checkout", "split_tests")).toBe("checkout");
+    expect(categorizeItem("Deploy Cloudflare D1 migration PR #42", "pumble", "#engr-amr-lp")).toBe("engineering");
+    expect(categorizeItem("Update lp-1-8 hero section copy", "wordpress", "lp.tryzenith.ph")).toBe("landing_pages");
+    expect(detectResolutionText("Done and pushed live!")).toBe(true);
+    expect(detectResolutionText("No idea, still checking on that")).toBe(false);
+    expect(detectResolutionText("Not yet, waiting on Mark")).toBe(false);
+    expect(classifyAskSeverity("✅ Checkout -> Shopify E2E · Zenith 27/27 scenarios passed · staging", "Amare Staging Check", "engr-notifs-stg")).toBeNull();
+    expect(classifyAskSeverity("yeah just need to retire our old infra then we can start", "Neil Daquioag", "Reinart")).toBeNull();
+    expect(classifyAskSeverity("**lp scope and pause:** noted, only /lp-1/. I'll give Kinah a heads-up", "Neil Daquioag", "engr-amr-lp")).toBeNull();
+    expect(classifyAskSeverity("One more PR #51. CI green. Ok to merge #51 with the others?", "Neil Daquioag", "engr-amr-lp")).toBe("high");
+    expect(classifyAskSeverity("❌ Checkout -> Shopify E2E failed 3/27 scenarios on prod", "Amare Staging Check", "engr-notifs-stg")).toBe("critical");
+  });
 });
 

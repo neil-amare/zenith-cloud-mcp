@@ -464,10 +464,12 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   ]);
 
   if (newItems.length > 0) {
+    const monOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
     await upsertFtsDocs(
       deps.db,
       newItems.slice(0, 120).map((it) => ({
-        docKey: `monday:${it.id}`,
+        docKey: monOwnerUid === WORKSPACE_USER_ID ? `monday:${it.id}` : `monday:${monOwnerUid}:${it.id}`,
+        ownerUserId: monOwnerUid,
         source: "monday",
         refId: it.id,
         container: it.board || it.boardId,

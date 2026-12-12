@@ -446,7 +446,14 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
       const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh });
-      return Response.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
+      const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
+      const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
+      const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
+      const inm = request.headers.get("if-none-match") || "";
+      if (inm && inm.split(",").some((t) => t.trim() === etag || t.trim() === "*")) {
+        return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+      }
+      return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
     }
 
     if (url.pathname === "/monitor/asks/update" && request.method === "POST") {

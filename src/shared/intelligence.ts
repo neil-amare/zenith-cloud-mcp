@@ -729,12 +729,46 @@ export function diffWordPressPages(
   return { added, modified, addedTotal: added.length, modifiedTotal: modified.length, removedCount: removedIds.length, removedIds };
 }
 
+const BOT_AUTHOR_RE = /(staging check|bot\b|webhook|notifier|github actions|ci\b|monitor\b|cron\b|health check)/i;
+const NOTIF_CHANNEL_RE = /(^|[-_#])(notifs?|notifications?|alerts?|logs?|ci|deploys?|staging-check)([-_]|$)/i;
+const PASSING_BOT_RE = /(scenarios? passed|all checks? passed|build succeeded|deploy succeeded|100% passed|\b\d+\/\d+\s+(scenarios?\s+)?passed\b)/i;
+const CRITICAL_SIGNAL_RE = /(❌|🔴|\b(failed|failure|outage|down|broken|incident|rollback|reverted|timed out|urgent|asap|blocker|blocked|not working|stopped working|500|502|503)\b)/i;
+const HIGH_ASK_RE = /\b(ok to merge|okay to merge|can you|could you|can we|should we|please check|please review|please confirm|pls check|pls confirm|pls review|need your|need approval|waiting on|let me know|approve|approval|deadline|due today|before launch|before flip|go ahead\?)\b/i;
+const CASUAL_FYI_RE = /^(\*\*[^*]+\*\*\s*)?(noted\b|got it\b|fyi\b|heads[- ]up\b|yeah\b|yep\b|yup\b|lol\b|haha|just saying\b|all good\b)/i;
+
+export type AskSeverity = "critical" | "high" | "normal";
+
+export function classifyAskSeverity(text: string, author = "", ref = ""): AskSeverity | null {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length < 18) return null;
+  const noUrls = normalized.replace(/https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim();
+  if (noUrls.length < 12) return null;
+
+  const isBotOrNotif = BOT_AUTHOR_RE.test(author) || NOTIF_CHANNEL_RE.test(ref);
+  if (isBotOrNotif) {
+    // Never turn passing automated CI/E2E notifications into open asks; only surface real failures
+    if (PASSING_BOT_RE.test(noUrls) && !CRITICAL_SIGNAL_RE.test(noUrls)) return null;
+    if (CRITICAL_SIGNAL_RE.test(noUrls)) return "critical";
+    return null;
+  }
+
+  if (PASSING_BOT_RE.test(noUrls) && !CRITICAL_SIGNAL_RE.test(noUrls)) return null;
+  if (CRITICAL_SIGNAL_RE.test(noUrls)) return "critical";
+
+  const hasDirectQuestion = /[^\s]\?(?:\s|$|["')])/.test(noUrls);
+  if (HIGH_ASK_RE.test(noUrls) || hasDirectQuestion) {
+    if (CASUAL_FYI_RE.test(noUrls) && !hasDirectQuestion) return null;
+    return "high";
+  }
+  return null;
+}
+
 export function extractAskCandidates(items: Array<{ id: string; source: string; ref: string; author: string; text: string; ts: string }>) {
-  const askRe = /\?|can you|could you|please\b|pls\b|need to|waiting on|let me know|confirm|heads-up|follow-up|action item|deadline|by (mon|tue|wed|thu|fri|sat|sun|dec|jan)/i;
   const out: Array<{ id: string; source: string; sourceRef: string; askText: string; owner: string; evidenceUrl: string | null; ts: string }> = [];
   for (const it of items) {
     const text = it.text.replace(/\s+/g, " ").trim();
-    if (text.length < 18 || !askRe.test(text)) continue;
+    const severity = classifyAskSeverity(text, it.author || "", it.ref || "");
+    if (!severity) continue;
     const links = extractLinks(text);
     out.push({
       id: `${it.source}:${it.id}`,
@@ -958,6 +992,9 @@ export function isActiveManilaHours(utcDate: Date): boolean {
 }
 
 export function detectResolutionText(text: string): boolean {
+  if (/\b(no idea|not yet|not sure|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later)\b/i.test(text)) {
+    return false;
+  }
   return /\b(done|fixed|live now|pushed|merged|cleared|resolved|confirmed|completed|all clear|removed|updated on prod|applied|yess*!?|yes\b|keep it|got it|sounds good|approved|looks good|lgtm|noted|thanks|thank you|go ahead|ok\b|okay\b)\b/i.test(text);
 }
 
@@ -968,11 +1005,12 @@ export async function autoDetectClearedAsks(
 ): Promise<number> {
   if (recentMessages.length === 0) return 0;
   const openRows = await db
-    .prepare("SELECT id, source, source_ref, ask_text, owner, created_at FROM open_asks WHERE status = 'open' AND owner_user_id = ?1 ORDER BY updated_at DESC LIMIT 80")
+    .prepare("SELECT id, source, source_ref, ask_text, owner, created_at FROM open_asks WHERE status = 'open' AND owner_user_id = ?1 ORDER BY updated_at DESC LIMIT 200")
     .bind(ownerUserId)
     .all<{ id: string; source: string; source_ref: string | null; ask_text?: string | null; owner: string | null; created_at: string }>();
-  let marked = 0;
+  const updates: D1PreparedStatement[] = [];
   const now = new Date().toISOString();
+  const negativeReplyRe = /\b(no idea|not sure|not yet|still checking|still working|can't|cannot|haven't|didn't|idk|dunno|not me)\b/i;
   const extractKeywords = (s: string) =>
     new Set(
       s
@@ -991,6 +1029,7 @@ export async function autoDetectClearedAsks(
       if (m.source !== ask.source) return false;
       if (!m.ref || !ask.source_ref || m.ref !== ask.source_ref) return false;
       if (m.ts <= ask.created_at) return false;
+      if (negativeReplyRe.test(m.text)) return false;
       const replyAuthor = (m.author || "").trim().toLowerCase();
       const differentPersonReplied = Boolean(askOwner && replyAuthor && replyAuthor !== askOwner);
       const sameThread = Boolean(m.threadRootId && m.threadRootId === askIdTail);
@@ -1010,14 +1049,17 @@ export async function autoDetectClearedAsks(
     });
     if (match) {
       const replyEvidence = match.id ? `reply:${match.source}:${match.id} by ${match.author || "user"}` : null;
-      await db
-        .prepare(
-          "UPDATE open_asks SET status = 'answered', updated_at = ?1, cleared_at = ?2, evidence_url = COALESCE(evidence_url, ?3) WHERE id = ?4 AND status = 'open'",
-        )
-        .bind(now, match.ts, replyEvidence, ask.id)
-        .run();
-      marked++;
+      updates.push(
+        db
+          .prepare(
+            "UPDATE open_asks SET status = 'answered', updated_at = ?1, cleared_at = ?2, evidence_url = COALESCE(evidence_url, ?3) WHERE id = ?4 AND status = 'open'",
+          )
+          .bind(now, match.ts, replyEvidence, ask.id),
+      );
     }
   }
-  return marked;
+  for (let i = 0; i < updates.length; i += 60) {
+    await db.batch(updates.slice(i, i + 60));
+  }
+  return updates.length;
 }
