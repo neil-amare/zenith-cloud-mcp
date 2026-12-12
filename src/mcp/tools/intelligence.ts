@@ -21,11 +21,13 @@ import { syncAmareSource, syncPumbleSource, withSourceLease, type SyncEngineDeps
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../../shared/timePh.js";
 import { WORKSPACE_USER_ID } from "../../shared/users.js";
 import type { ToolRegistrar } from "./registrar.js";
+import type { WatchdogRpc } from "./siteHealth.js";
 
 export function registerIntelligenceTools(
   reg: ToolRegistrar,
   deps: SyncEngineDeps,
   actorUserId: string = WORKSPACE_USER_ID,
+  watchdog?: WatchdogRpc,
 ) {
   reg(
     "zenith_search_all",
@@ -489,6 +491,7 @@ export function registerIntelligenceTools(
         getSourceSnapshot<Record<string, unknown>>(deps.db, "cms_summary"),
         getSourceSnapshot<Record<string, unknown>>(deps.db, "klaviyo_summary"),
       ]);
+      const siteHealth = watchdog ? await watchdog.getSiteHealth().catch(() => null) : null;
 
       const filteredFeed = sourceFilter ? feedRows.results.filter((r) => sourceFilter.has(r.source as never)) : feedRows.results;
       const totalFeedInWindow = sourceFilter ? filteredFeed.length : (feedTotalRow?.c ?? filteredFeed.length);
@@ -609,6 +612,30 @@ export function registerIntelligenceTools(
             cms: compactCms,
             klaviyo: compactKlaviyo,
             wordpress: wpDiff?.payload ?? null,
+            ...(siteHealth
+              ? {
+                  siteHealth: {
+                    checkedAtPH: siteHealth.generatedAtPh,
+                    stale: siteHealth.stale,
+                    passing: siteHealth.counts.passing,
+                    failing: siteHealth.counts.failing,
+                    warning: siteHealth.counts.warning,
+                    totalTargets: siteHealth.counts.totalTargets,
+                    openIncidents: siteHealth.counts.openIncidents,
+                    criticalIncidents: siteHealth.counts.criticalIncidents,
+                    cmsMedianTtfbMs: siteHealth.performance.cmsMedianTtfbMs,
+                    wpMedianTtfbMs: siteHealth.performance.wpMedianTtfbMs,
+                    migrationReady: siteHealth.migrations.readyOrVerified,
+                    migrationTotal: siteHealth.migrations.totalPairs,
+                    incidents: siteHealth.incidents.slice(0, 5).map((i) => ({
+                      sev: i.severity,
+                      title: i.title,
+                      detail: i.detail.slice(0, 120),
+                      url: i.url,
+                    })),
+                  },
+                }
+              : {}),
           },
         };
       }

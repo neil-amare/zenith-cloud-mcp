@@ -1,4 +1,4 @@
-import { Activity, BarChart3, BookOpen, Copy, LogOut, Plug, Share2, Users } from "lucide-react";
+import { Activity, BookOpen, Copy, LogIn, LogOut, Menu, Plug, Share2, Sparkles, UserPlus, Users } from "lucide-react";
 
 import type { PortalUser } from "../../../src/auth/portalData";
 import { BrandLockup, ZenithWordmark } from "@/components/BrandIcons";
@@ -17,13 +17,23 @@ import {
 import { copyText } from "@/lib/copy";
 import { cn } from "@/lib/utils";
 
+type ActivePage = "setup" | "monitor" | "benchmarks" | "connections";
+
+const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
+
+const NAV = [
+  { href: "/setup", page: "setup", label: "Start", icon: BookOpen },
+  { href: "/benchmarks", page: "benchmarks", label: "Why switch", icon: Sparkles },
+  { href: "/monitor", page: "monitor", label: "Team Monitor", icon: Activity },
+] as const;
+
 function NavLink({ href, active, children, className }: { href: string; active?: boolean; children: React.ReactNode; className?: string }) {
   return (
     <a
       href={href}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "inline-flex h-8 items-center rounded-md px-2.5 text-[13.5px] text-zinc-500 transition-colors outline-none hover:text-zinc-950",
+        "inline-flex h-8 shrink-0 items-center rounded-md px-2.5 text-[13.5px] whitespace-nowrap text-zinc-500 transition-colors outline-none hover:text-zinc-950 focus-visible:bg-zinc-100 focus-visible:text-zinc-950",
         active && "font-medium text-zinc-950",
         className,
       )}
@@ -45,128 +55,161 @@ export function Avatar({ initials, size = 28, className }: { initials: string; s
   );
 }
 
-export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: "setup" | "monitor" | "benchmarks" | "connections"; user: PortalUser | null; mcpUrl: string }) {
+function MenuLinks({ active }: { active: ActivePage }) {
+  return (
+    <>
+      {NAV.map(({ href, page, label, icon: Icon }) => (
+        <DropdownMenuItem key={page} asChild>
+          <a href={href} aria-current={active === page ? "page" : undefined}>
+            <Icon />
+            {label}
+          </a>
+        </DropdownMenuItem>
+      ))}
+    </>
+  );
+}
+
+function AccountMenu({ user, active, mcpUrl }: { user: PortalUser; active: ActivePage; mcpUrl: string }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={`Account menu for ${user.email}`}
+          className={cn("ml-1 inline-flex shrink-0 cursor-pointer items-center rounded-full outline-none transition-shadow hover:ring-4 hover:ring-zinc-100", FOCUS)}
+        >
+          <Avatar initials={user.initials} size={30} />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuLabel className="flex items-start gap-2.5 py-2">
+          <Avatar initials={user.initials} size={32} />
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="flex items-center gap-1.5">
+              <span className="truncate text-[13px] font-medium text-zinc-950">{user.name || user.email.split("@")[0]}</span>
+              <Badge variant="secondary" className="px-1 py-0 text-[11px] leading-4">
+                {user.role === "admin" ? "Admin" : "Member"}
+              </Badge>
+            </span>
+            <span className="truncate font-mono text-[11.5px] font-normal text-zinc-500">{user.email}</span>
+          </span>
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <MenuLinks active={active} />
+          <DropdownMenuItem asChild>
+            <a href="/connections" aria-current={active === "connections" ? "page" : undefined}>
+              <Plug />
+              My connections
+            </a>
+          </DropdownMenuItem>
+          {user.role === "admin" && (
+            <>
+              <DropdownMenuItem asChild>
+                <a href="/connections?scope=workspace">
+                  <Share2 />
+                  Shared workspace
+                </a>
+              </DropdownMenuItem>
+              <DropdownMenuItem asChild>
+                <a href="/connections?scope=team">
+                  <Users />
+                  Team
+                </a>
+              </DropdownMenuItem>
+            </>
+          )}
+          <DropdownMenuItem onSelect={() => void copyText(mcpUrl, "Zenith link")}>
+            <Copy />
+            Copy connector link
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => submitFormById("logoutForm")}>
+          <LogOut />
+          Sign out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function GuestMenu({ active }: { active: ActivePage }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button type="button" variant="ghost" size="icon-sm" aria-label="Open menu" className={cn("ml-0.5 text-zinc-700 md:hidden", FOCUS)}>
+          <Menu />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-56">
+        <DropdownMenuGroup>
+          <MenuLinks active={active} />
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <a href="/login">
+            <LogIn />
+            Sign in
+          </a>
+        </DropdownMenuItem>
+        <DropdownMenuItem asChild>
+          <a href="/signup">
+            <UserPlus />
+            Create account
+          </a>
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: ActivePage; user: PortalUser | null; mcpUrl: string }) {
   const isZenith = brand.toLowerCase() === "zenith";
   return (
     <header className="sticky top-0 z-40 border-b border-zinc-200/80 bg-white/90 backdrop-blur-md supports-[backdrop-filter]:bg-white/75">
-      <div className="shell flex h-14 items-center justify-between gap-4">
-        <a href="/setup" aria-label={`${brand} Cloud MCP`} className="inline-flex min-h-8 items-center rounded-md py-1 text-[13.5px] outline-none">
+      <div className="shell flex h-14 min-w-0 items-center justify-between gap-3">
+        <a href="/setup" aria-label={`${brand} Cloud MCP`} className={cn("inline-flex min-h-8 min-w-0 shrink items-center rounded-md py-1 text-[13.5px] outline-none", FOCUS)}>
           {isZenith ? (
-            <span className="inline-flex items-center gap-2.5">
+            <span className="inline-flex min-w-0 items-center gap-2.5">
               <ZenithWordmark height={20} />
-              <span aria-hidden="true" className="hidden h-3.5 w-px bg-zinc-300 min-[480px]:inline-block" />
-              <span className="hidden text-zinc-500 min-[480px]:inline">Cloud MCP</span>
+              <span aria-hidden="true" className="hidden h-3.5 w-px bg-zinc-300 lg:inline-block" />
+              <span className="hidden whitespace-nowrap text-zinc-500 lg:inline">Cloud MCP</span>
             </span>
           ) : (
             <BrandLockup brand={brand} />
           )}
         </a>
 
-        <nav aria-label="Primary" className="flex items-center gap-0.5">
-          <NavLink href="/setup" active={active === "setup"} className="hidden sm:inline-flex">
-            Overview
-          </NavLink>
-          {user && (
-            <NavLink href="/monitor" active={active === "monitor"}>
-              Monitor
+        <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5">
+          {NAV.map(({ href, page, label }) => (
+            <NavLink key={page} href={href} active={active === page} className="hidden md:inline-flex">
+              {label}
             </NavLink>
-          )}
-          <NavLink href="/benchmarks" active={active === "benchmarks"} className={user ? "hidden sm:inline-flex" : undefined}>
-            Benchmarks
-          </NavLink>
+          ))}
           {user ? (
             <>
+              <NavLink href="/monitor" active={active === "monitor"} className="md:hidden">
+                Monitor
+              </NavLink>
               <NavLink href="/connections" active={active === "connections"}>
                 Connections
               </NavLink>
-              <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 sm:inline-block" />
+              <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
               <form id="logoutForm" method="POST" action="/logout" hidden />
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label={`Account menu for ${user.email}`}
-                    className="ml-1 inline-flex cursor-pointer items-center rounded-full outline-none transition-shadow hover:ring-4 hover:ring-zinc-100 sm:ml-0"
-                  >
-                    <Avatar initials={user.initials} size={30} />
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-64">
-                  <DropdownMenuLabel className="flex items-start gap-2.5 py-2">
-                    <Avatar initials={user.initials} size={32} />
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-zinc-950">{user.name || user.email.split("@")[0]}</span>
-                        <Badge variant={user.role === "admin" ? "warning" : "secondary"} className="px-1 py-0 text-[11px] leading-4">
-                          {user.role === "admin" ? "Admin" : "Member"}
-                        </Badge>
-                      </span>
-                      <span className="truncate font-mono text-[11.5px] font-normal text-zinc-500">{user.email}</span>
-                    </span>
-                  </DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuGroup>
-                    <DropdownMenuItem asChild>
-                      <a href="/monitor">
-                        <Activity />
-                        Live monitor
-                      </a>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem asChild>
-                      <a href="/connections">
-                        <Plug />
-                        My connections
-                      </a>
-                    </DropdownMenuItem>
-                    {user.role === "admin" && (
-                      <>
-                        <DropdownMenuItem asChild>
-                          <a href="/connections?scope=workspace">
-                            <Share2 />
-                            Shared workspace
-                          </a>
-                        </DropdownMenuItem>
-                        <DropdownMenuItem asChild>
-                          <a href="/connections?scope=team">
-                            <Users />
-                            Team
-                          </a>
-                        </DropdownMenuItem>
-                      </>
-                    )}
-                    <DropdownMenuItem asChild>
-                      <a href="/setup">
-                        <BookOpen />
-                        Setup guide
-                      </a>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem asChild>
-                      <a href="/benchmarks">
-                        <BarChart3 />
-                        Benchmarks
-                      </a>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => void copyText(mcpUrl, "MCP URL")}>
-                      <Copy />
-                      Copy MCP URL
-                    </DropdownMenuItem>
-                  </DropdownMenuGroup>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => submitFormById("logoutForm")}>
-                    <LogOut />
-                    Sign out
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <AccountMenu user={user} active={active} mcpUrl={mcpUrl} />
             </>
           ) : (
             <>
-              <NavLink href="/login" className="hidden sm:inline-flex">
+              <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
+              <NavLink href="/login" className="hidden md:inline-flex">
                 Sign in
               </NavLink>
-              <Button asChild size="sm" className="ml-1.5">
+              <Button asChild size="sm" className={cn("ml-1.5", FOCUS)}>
                 <a href="/signup">Create account</a>
               </Button>
+              <GuestMenu active={active} />
             </>
           )}
         </nav>

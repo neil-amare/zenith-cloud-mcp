@@ -51,6 +51,8 @@ import {
   ZENITH_WORDMARK_SVG,
 } from "./html.js";
 import { buildMonitorSnapshot } from "./monitorData.js";
+import type { ConnectedAppView, LiveCountsView, TeamAdoptionView } from "./portalData.js";
+import type { WatchdogRpc } from "../mcp/tools/siteHealth.js";
 
 const SERVICE_LABELS: Record<string, string> = {
   zenith_cms: "Zenith CMS",
@@ -83,6 +85,7 @@ export interface AuthEnv {
   DB: D1Database;
   ARTIFACTS: R2Bucket;
   BROWSER?: Fetcher;
+  WATCHDOG?: WatchdogRpc;
   SESSION_SECRET: string;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
@@ -408,8 +411,28 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     // Public turnkey setup wizard (no login required to see instructions; personalizes once signed in)
     if (url.pathname === "/setup" && request.method === "GET") {
-      const user = await getSignedInUser(request, this.env);
+      const [user, syncStates] = await Promise.all([
+        getSignedInUser(request, this.env),
+        listAllSyncStates(this.env.DB).catch(() => []),
+      ]);
       const vault = await listVaultSummaries(this.env.DB, user ? user.id : WORKSPACE_USER_ID);
+      const bySrc = new Map(syncStates.map((s) => [s.source, s]));
+      const sumOf = (k: string) => (bySrc.get(k)?.summary || {}) as Record<string, unknown>;
+      const coreSources = ["pumble", "monday", "cms", "wordpress", "checkout", "klaviyo", "amare", "gmail", "drive"];
+      const healthySources = coreSources.filter((src) =>
+        syncStates.some((s) => (s.source === src || s.source.startsWith(`${src}:`)) && s.status === "complete"),
+      ).length;
+      const liveCounts: Partial<LiveCountsView> = {
+        healthySources,
+        totalSources: 9,
+        checkoutPages: Number(sumOf("checkout").pagesCount || 0) || undefined,
+        checkoutOffers: Number(sumOf("checkout").offersCount || 0) || undefined,
+        cmsPages: Number(sumOf("cms").landingPagesCount || 0) || undefined,
+        cmsActive: Number(sumOf("cms").activeCampaigns || 0) || undefined,
+        klaviyoCampaigns: Number(sumOf("klaviyo").emailCampaigns || 0) || undefined,
+        mondayItems: Number(sumOf("monday").items || sumOf("monday").fetchedItems || 0) || undefined,
+        wpPages: Number(sumOf("wordpress").totalPages || 0) || undefined,
+      };
       return renderSetupWizardPage({
         brand,
         issuer: this.env.ISSUER,
@@ -417,6 +440,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         user,
         vault,
         googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
+        liveCounts,
       });
     }
 
@@ -427,7 +451,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh });
+      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh, siteHealth });
       return renderMonitorPage({
         brand,
         issuer: this.env.ISSUER,
@@ -445,7 +470,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh });
+      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh, siteHealth });
       const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
       const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
       const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
@@ -456,7 +482,67 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
     }
 
+    if (url.pathname === "/monitor/site-health/verify" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
+      if (!user) return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      if (!this.env.WATCHDOG) {
+        return wantsJson ? Response.json({ ok: false, error: "Watchdog not configured" }, { status: 503 }) : Response.redirect(`${this.env.ISSUER}/monitor?error=Watchdog+unavailable`, 302);
+      }
+      const ct = request.headers.get("Content-Type") || "";
+      let target = "";
+      if (ct.includes("application/json")) {
+        const body = (await request.json().catch(() => null)) as { target?: string } | null;
+        target = String(body?.target || "").trim();
+      } else {
+        const form = await request.formData().catch(() => null);
+        target = String(form?.get("target") || "").trim();
+      }
+      const res = target
+        ? await this.env.WATCHDOG.checkTargetNow(target)
+        : await this.env.WATCHDOG.runPrioritySweep(16);
+      await logAudit(this.env.DB, user.email, "watchdog", target ? "verify_target" : "priority_sweep", true, 0, { target: target || "priority_16" });
+      if (wantsJson) return Response.json({ ok: true, result: res });
+      return Response.redirect(`${this.env.ISSUER}/monitor?tab=site-health&flash=${encodeURIComponent(target ? `Checked ${target}` : "Verified live pages")}`, 302);
+    }
+
+    if (url.pathname === "/monitor/incidents/ack" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
+      if (!user) return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      const ct = request.headers.get("Content-Type") || "";
+      let incidentId = "";
+      if (ct.includes("application/json")) {
+        const body = (await request.json().catch(() => null)) as { incidentId?: string } | null;
+        incidentId = String(body?.incidentId || "").trim();
+      } else {
+        const form = await request.formData().catch(() => null);
+        incidentId = String(form?.get("incidentId") || "").trim();
+      }
+      const ack = incidentId && this.env.WATCHDOG ? await this.env.WATCHDOG.acknowledgeIncident(incidentId, user.email) : { ok: false };
+      await logAudit(this.env.DB, user.email, "watchdog", "ack_incident", ack.ok, 0, { incidentId });
+      if (wantsJson) return Response.json(ack, { status: ack.ok ? 200 : 404 });
+      return Response.redirect(`${this.env.ISSUER}/monitor?tab=site-health&flash=${encodeURIComponent(ack.ok ? "Incident acknowledged" : "Incident not found")}`, 302);
+    }
+
+    // Revoke a connected AI app OAuth grant (ChatGPT, Claude, etc.) from /connections
+    if (url.pathname === "/connections/apps/revoke" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const grantId = String(form.get("grantId") || "").trim();
+      if (grantId) {
+        await oauth.revokeGrant(grantId, user.id).catch(() => {});
+        await logAudit(this.env.DB, user.email, "auth", "oauth_revoke_app", true, 0, { grantId });
+      }
+      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Disconnected AI app")}`, 302);
+    }
+
     if (url.pathname === "/monitor/asks/update" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
       const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
       if (!user) {
@@ -787,12 +873,82 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
             : "personal";
       const reqScope: "personal" | "workspace" = reqTab === "workspace" ? "workspace" : "personal";
       const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
-      const [vault, tokens, syncStates] = await Promise.all([
+      const [vault, tokens, syncStates, grantsRes] = await Promise.all([
         listVaultSummaries(this.env.DB, targetUserId),
         listUserApiTokens(this.env.DB, user.id),
         listAllSyncStates(this.env.DB).catch(() => []),
+        oauth.listUserGrants(user.id, { limit: 30 }).catch(() => ({ items: [] as Array<{ id: string; clientId: string; scope?: string[]; createdAt?: number; metadata?: Record<string, unknown> }> })),
       ]);
-      const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
+      const connectedApps: ConnectedAppView[] = (grantsRes?.items || []).map((g) => {
+        const cid = String(g.clientId || "");
+        const lower = cid.toLowerCase();
+        const metaName = typeof (g.metadata as { clientName?: unknown } | undefined)?.clientName === "string"
+          ? String((g.metadata as { clientName?: string }).clientName)
+          : "";
+        const name =
+          metaName ||
+          (lower.includes("openai") || lower.includes("chatgpt")
+            ? "ChatGPT"
+            : lower.includes("claude") || lower.includes("anthropic")
+              ? "Claude"
+              : lower.includes("cursor")
+                ? "Cursor"
+                : cid.replace(/^https?:\/\//, "").slice(0, 40) || "Connected AI app");
+        const icon = lower.includes("openai") || lower.includes("chatgpt")
+          ? ("chatgpt" as const)
+          : lower.includes("claude") || lower.includes("anthropic")
+            ? ("claude" as const)
+            : ("terminal" as const);
+        const sc = Array.isArray(g.scope) ? g.scope : [];
+        const accessMode: ConnectedAppView["accessMode"] = sc.includes("mcp:full")
+          ? "full"
+          : sc.every((s) => s.endsWith(":read"))
+            ? "readonly"
+            : "custom";
+        const createdMs = typeof g.createdAt === "number" ? (g.createdAt < 1e12 ? g.createdAt * 1000 : g.createdAt) : Date.now();
+        return {
+          grantId: g.id,
+          clientId: cid,
+          name,
+          icon,
+          accessMode,
+          createdDate: new Date(createdMs).toISOString().slice(0, 10),
+        };
+      });
+      let teamUsers: UserRecord[] | undefined;
+      let teamActivityByEmail: Record<string, { lastActiveIso: string | null; weeklyCalls: number }> | undefined;
+      let teamAdoption: TeamAdoptionView | null = null;
+      if (user.role === "admin") {
+        const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
+        const [usersList, auditRows] = await Promise.all([
+          listAllUsers(this.env.DB),
+          this.env.DB
+            .prepare("SELECT lower(actor) as email, MAX(ts) as last_ts, COUNT(*) as calls FROM audit_log WHERE ts >= ?1 AND actor LIKE '%@%' GROUP BY lower(actor)")
+            .bind(weekAgo)
+            .all<{ email: string; last_ts: string | null; calls: number }>()
+            .catch(() => ({ results: [] as Array<{ email: string; last_ts: string | null; calls: number }> })),
+        ]);
+        teamUsers = usersList;
+        teamActivityByEmail = {};
+        let weeklyToolCalls = 0;
+        let activeThisWeek = 0;
+        for (const r of auditRows.results || []) {
+          teamActivityByEmail[r.email] = { lastActiveIso: r.last_ts, weeklyCalls: Number(r.calls || 0) };
+          weeklyToolCalls += Number(r.calls || 0);
+        }
+        const activeMembers = usersList.filter((u) => u.status === "active");
+        for (const u of activeMembers) {
+          const em = u.email.toLowerCase();
+          const hasAudit = (teamActivityByEmail[em]?.weeklyCalls ?? 0) > 0;
+          const recentLogin = Boolean(u.lastLoginAt && u.lastLoginAt >= weekAgo);
+          if (hasAudit || recentLogin) activeThisWeek++;
+        }
+        teamAdoption = {
+          activeThisWeek,
+          totalActiveMembers: activeMembers.length,
+          weeklyToolCalls,
+        };
+      }
       // Mint separate 10-minute 1-time import codes for Pumble and Monday so syncing one does not invalidate the other
       const pumbleImportCode = randomToken(18);
       const mondayImportCode = randomToken(18);
@@ -832,7 +988,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         editingScope: reqScope,
         vault,
         tokens,
+        connectedApps,
         teamUsers,
+        teamActivityByEmail,
+        teamAdoption,
         syncStates,
         googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
         pumbleImportCode,

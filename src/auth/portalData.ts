@@ -96,6 +96,36 @@ export interface TeamMemberView {
   role: "admin" | "member";
   status: "active" | "disabled";
   isSelf: boolean;
+  lastActiveLabel?: string | null;
+  lastActivePh?: string | null;
+  weeklyCalls?: number;
+}
+
+export interface ConnectedAppView {
+  grantId: string;
+  clientId: string;
+  name: string;
+  icon: IconId | null;
+  accessMode: "full" | "readonly" | "custom";
+  createdDate: string;
+}
+
+export interface TeamAdoptionView {
+  activeThisWeek: number;
+  totalActiveMembers: number;
+  weeklyToolCalls: number;
+}
+
+export interface LiveCountsView {
+  healthySources: number;
+  totalSources: number;
+  checkoutPages: number;
+  checkoutOffers: number;
+  cmsPages: number;
+  cmsActive: number;
+  klaviyoCampaigns: number;
+  mondayItems: number;
+  wpPages: number;
 }
 
 export interface RevealView {
@@ -159,6 +189,7 @@ export interface SetupData extends PageBase {
   mcpUrl: string;
   user: PortalUser | null;
   googleOAuthReady: boolean;
+  liveCounts: LiveCountsView;
 }
 
 export interface ConnectionsData extends PageBase {
@@ -176,7 +207,9 @@ export interface ConnectionsData extends PageBase {
   bookmarklets: { pumble: string; monday: string };
   services: ServiceView[];
   tokens: TokenView[];
+  connectedApps: ConnectedAppView[];
   team: TeamMemberView[] | null;
+  teamAdoption: TeamAdoptionView | null;
   reveal: RevealView | null;
   flash: string | null;
   error: string | null;

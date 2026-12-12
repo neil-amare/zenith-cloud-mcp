@@ -36,6 +36,12 @@
   "browser": {
     "binding": "BROWSER"
   },
+  "services": [
+    {
+      "binding": "WATCHDOG",
+      "service": "zenith-watchdog"
+    }
+  ],
   "assets": {
     "directory": "./dist/web",
     "binding": "ASSETS",

@@ -52,6 +52,11 @@ function connections(tab: ConnectionsData["activeTab"]): ConnectionsData {
     googleOAuthReady: true,
     smsPending: false,
     bookmarklets: { pumble: "javascript:void(0)", monday: "javascript:void(0)" },
+    connectedApps: [
+      { grantId: "g_1", clientId: "chatgpt.com", name: "ChatGPT", icon: "chatgpt", accessMode: "full", createdDate: "2026-12-10" },
+      { grantId: "g_2", clientId: "claude.ai", name: "Claude", icon: "claude", accessMode: "readonly", createdDate: "2026-12-11" },
+    ],
+    teamAdoption: { activeThisWeek: 11, totalActiveMembers: 15, weeklyToolCalls: 428 },
     services: [
       service("zenith_cms", { state: "connected", identity: "sam.r@amaregroup.ph via OAuth", ownScope: true, canDisconnect: true, sync: sync("4 min ago"), expiry: { label: "Session valid ~27d", ph: "Jan 8, 2027 9:41 AM PHT (GMT+8)", warn: false } }),
       service("amare_work_web"),
@@ -313,6 +318,31 @@ function monitor(empty: boolean): PortalData {
       checkoutChangedOffers: 1,
       mondayTotalItems: 729,
     },
+    siteHealth: empty
+      ? null
+      : {
+          generatedAt: "2026-12-12T09:19:00.000Z",
+          generatedAtPh: ph(12, "5:19 PM"),
+          stale: false,
+          counts: { totalTargets: 18, checkedTargets: 18, passing: 16, warning: 1, failing: 1, blocked: 0, unchecked: 0, openIncidents: 2, criticalIncidents: 1 },
+          performance: { cmsMedianTtfbMs: 74, wpMedianTtfbMs: 412, cacheHitRatePct: 91 },
+          incidents: [
+            { incidentId: "inc_1", targetId: "cms:lp-1-scratch", url: "https://promo.tryzenith.ph/lp-1-scratch/", checkCode: "missing_checkout_cta", severity: "warning", status: "open", title: "lp-1-scratch: missing checkout cta", detail: "Active campaign page had no checkout links in initial HTML.", openedMs: Date.now() - 1200_000, openedPh: ph(12, "4:59 PM"), lastSeenPh: ph(12, "5:18 PM"), ackBy: null },
+          ],
+          targets: [
+            { targetId: "cms:lp-1", source: "cms", slug: "lp-1", title: "lp-1 (Active campaign)", url: "https://promo.tryzenith.ph/lp-1/", kind: "landing_page", campaignSlug: "lp-1-1212-2026", verdict: "pass", httpStatus: 200, ttfbMs: 68, cacheStatus: "HIT", checkoutLinksCount: 3, brokenCheckoutCount: 0, trackingOk: true, checkedPh: ph(12, "5:18 PM"), checkedLabel: "1 min ago", checks: [] },
+            { targetId: "wp:lp-1", source: "wordpress", slug: "lp-1", title: "Night Cream LP-1 (WordPress)", url: "https://lp.tryzenith.ph/lp-1/", kind: "landing_page", campaignSlug: "lp-1-1212-2026", verdict: "pass", httpStatus: 200, ttfbMs: 398, cacheStatus: "HIT", checkoutLinksCount: 3, brokenCheckoutCount: 0, trackingOk: true, checkedPh: ph(12, "5:15 PM"), checkedLabel: "4 min ago", checks: [] },
+          ],
+          migrations: {
+            totalPairs: 5,
+            readyOrVerified: 4,
+            cutOver: 2,
+            pairs: [
+              { pairId: "pair:lp-1", slug: "lp-1", wpUrl: "https://lp.tryzenith.ph/lp-1/", cmsUrl: "https://promo.tryzenith.ph/lp-1/", wpTtfbMs: 398, cmsTtfbMs: 68, speedupPct: 83, stage: "ready", trackingParity: true, checkoutParity: true, notes: "" },
+              { pairId: "pair:lp-1-8", slug: "lp-1-8", wpUrl: "https://lp.tryzenith.ph/lp-1-8/", cmsUrl: "https://promo.tryzenith.ph/lp-1-8/", wpTtfbMs: 440, cmsTtfbMs: 79, speedupPct: 82, stage: "verified", trackingParity: true, checkoutParity: true, notes: "" },
+            ],
+          },
+        },
   };
 
   return { page: "monitor", brand, issuer, mcpUrl, user: admin, snapshot, flash: null, error: null };
@@ -359,6 +389,14 @@ export function devFixture(page: string | null): PortalData {
     case "benchmarks-guest":
       return benchmarks(true);
     default:
-      return { page: "setup", brand, issuer, mcpUrl, user: admin, googleOAuthReady: false };
+      return {
+        page: "setup",
+        brand,
+        issuer,
+        mcpUrl,
+        user: admin,
+        googleOAuthReady: true,
+        liveCounts: { healthySources: 9, totalSources: 9, checkoutPages: 282, checkoutOffers: 144, cmsPages: 96, cmsActive: 4, klaviyoCampaigns: 226, mondayItems: 729, wpPages: 100 },
+      };
   }
 }

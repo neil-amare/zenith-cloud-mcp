@@ -7,6 +7,7 @@ import {
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
+import type { SiteHealthSummary } from "../watchdog/types.js";
 
 export type MonitorCategory =
   | "campaigns"
@@ -198,6 +199,7 @@ export interface MonitorSnapshot {
   calendarItems: MonitorCalendarItem[];
   activityByDay: MonitorDayActivity[];
   ownerWorkload: MonitorOwnerLoad[];
+  siteHealth: SiteHealthSummary | null;
   stats: {
     cmsPages: number;
     cmsPublished: number;
@@ -232,25 +234,30 @@ interface BoardColumnSchema {
 function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardColumnSchema {
   const cols = safeJsonParse<Array<{ id?: string; title?: string; type?: string }>>(columnsJson, []).value;
   const statusIds: string[] = [];
-  const peopleIds: string[] = [];
+  const primaryPeopleIds: string[] = [];
+  const secondaryPeopleIds: string[] = [];
   const dateIds: string[] = [];
-  const fallbackDateIds: string[] = [];
   for (const c of cols) {
     const id = String(c?.id || "");
     const type = String(c?.type || "").toLowerCase();
-    const title = String(c?.title || "").toLowerCase();
+    const title = String(c?.title || "").trim().toLowerCase();
     if (!id) continue;
-    if (type === "status" || title === "status" || title.includes("stage")) {
+    if (title === "status" || title === "stage" || title === "task status") {
       statusIds.push(id);
-    } else if (type === "people" || type === "multiple_person" || title.includes("owner") || title.includes("assign") || title.includes("person")) {
-      peopleIds.push(id);
-    } else if (title.includes("due") || title.includes("deadline") || title.includes("launch") || title.includes("target")) {
+    } else if (title === "owner" || title === "task owner" || title === "people" || title === "assignee") {
+      primaryPeopleIds.push(id);
+    } else if ((type === "people" || type === "multiple_person") && !title.includes("requested by") && !title.includes("reviewer")) {
+      secondaryPeopleIds.push(id);
+    } else if (
+      (title.includes("due") || title.includes("deadline") || title === "date") &&
+      !title.includes("added") &&
+      !title.includes("created") &&
+      !title.includes("updated")
+    ) {
       dateIds.push(id);
-    } else if (type === "date" && !title.includes("created") && !title.includes("updated")) {
-      fallbackDateIds.push(id);
     }
   }
-  return { statusIds, peopleIds, dateIds: [...dateIds, ...fallbackDateIds] };
+  return { statusIds, peopleIds: [...primaryPeopleIds, ...secondaryPeopleIds], dateIds };
 }
 
 function extractMondayFields(
@@ -279,13 +286,9 @@ function extractMondayFields(
       if (v) { dueDate = v; break; }
     }
   }
-  for (const [k, v] of Object.entries(parsed)) {
-    const key = k.toLowerCase();
-    const val = typeof v === "string" ? v.trim() : "";
-    if (!val) continue;
-    if (!status && (key.includes("status") || key.startsWith("color_"))) status = val;
-    else if (!owner && (key.includes("person") || key.includes("owner") || key.includes("people"))) owner = val;
-    else if (!dueDate && key.startsWith("date_")) dueDate = val;
+  if (!schema) {
+    if (!status && typeof parsed.status === "string" && parsed.status.trim()) status = parsed.status.trim();
+    if (!owner && typeof parsed.person === "string" && parsed.person.trim()) owner = parsed.person.trim();
   }
   return { status: status || "Unspecified", owner, dueDate };
 }
@@ -293,7 +296,7 @@ function extractMondayFields(
 export async function buildMonitorSnapshot(
   db: D1Database,
   actorUserId: string,
-  opts: { hours?: number; todayPh?: boolean; nowMs?: number } = {},
+  opts: { hours?: number; todayPh?: boolean; nowMs?: number; siteHealth?: SiteHealthSummary | null } = {},
 ): Promise<MonitorSnapshot> {
   const nowMs = opts.nowMs ?? Date.now();
   const windowHours = Math.min(Math.max(opts.hours ?? 24, 1), 168);
@@ -668,7 +671,7 @@ export async function buildMonitorSnapshot(
   for (const t of tasks) {
     const dk = isoToDateKey(t.dueDate);
     if (!dk) continue;
-    const isDone = /^\s*(done|published|live|complete|completed)\b/i.test(t.status);
+    const isDone = /^\s*(done|published|live|complete|completed|scrapped|archived|cancel|postponed|paused|retired)\b/i.test(t.status);
     calendarItems.push({
       id: `task:${t.id}`,
       dateKey: dk,
@@ -791,6 +794,7 @@ export async function buildMonitorSnapshot(
     calendarItems,
     activityByDay,
     ownerWorkload,
+    siteHealth: opts.siteHealth ?? null,
     stats: {
       cmsPages: Number(cmsPayload.landingPagesCount || 0),
       cmsPublished: Number(cmsPayload.publishedLandingPages || 0),

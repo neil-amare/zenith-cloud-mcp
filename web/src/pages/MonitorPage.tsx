@@ -4,7 +4,9 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  BarChart3,
   CalendarDays,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -12,6 +14,8 @@ import {
   CircleCheck,
   Clock,
   Crown,
+  Gauge,
+  Globe,
   HeartPulse,
   Inbox,
   ListChecks,
@@ -20,7 +24,9 @@ import {
   RefreshCw,
   Rss,
   Search,
+  ShieldAlert,
   Sparkles,
+  Users,
   X,
 } from "lucide-react";
 
@@ -40,6 +46,14 @@ import {
   type MonitorTaskView,
 } from "../../../src/auth/monitorData";
 import type { MonitorData } from "../../../src/auth/portalData";
+import type {
+  MigrationPairView,
+  MigrationStage,
+  ProbeVerdict,
+  SiteHealthSummary,
+  WatchdogIncidentView,
+  WatchdogTargetHealthView,
+} from "../../../src/watchdog/types";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { BrandTile } from "@/components/BrandIcons";
 import { Badge, StatusDot } from "@/components/ui/badge";
@@ -52,10 +66,13 @@ import { consumeQueryParams } from "@/lib/portal";
 import { cn } from "@/lib/utils";
 
 type CategoryFilter = "all" | MonitorCategory;
-type MonitorTab = "asks" | "calendar" | "tasks" | "events" | "campaigns" | "health";
+type MonitorTab = "asks" | "site-health" | "calendar" | "tasks" | "events" | "campaigns" | "health";
 type TaskFilter = "all" | "overdue" | "progress" | "ready";
+type WhoFilter = "mine" | "team";
 
-const VALID_TABS: readonly MonitorTab[] = ["asks", "calendar", "tasks", "events", "campaigns", "health"];
+const VALID_TABS: readonly MonitorTab[] = ["asks", "site-health", "calendar", "tasks", "events", "campaigns", "health"];
+const WHO_KEY = "zenith_monitor_who";
+const TRENDS_KEY = "zenith_monitor_trends_open";
 const VALID_CATS = new Set<string>(MONITOR_CATEGORIES.map((c) => c.id));
 const LAST_SEEN_KEY = "zenith_monitor_last_seen_ms";
 const WINDOW_OPTIONS = [
@@ -225,7 +242,72 @@ function useNow(intervalMs: number): number {
   return now;
 }
 
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** True when an owner string or mention points at the signed-in teammate. */
+function makeMeMatcher(user: { name: string; email: string }) {
+  const email = user.email.trim().toLowerCase();
+  const local = email.split("@")[0] || "";
+  const full = user.name.trim().toLowerCase().replace(/\s+/g, " ");
+  const first = (full.split(" ")[0] || local.split(/[._-]/)[0] || "").trim();
+  const needles = [full, email, local].filter((n) => n.length >= 3);
+  const firstRe = first.length >= 3 ? new RegExp(`(^|[^a-z])${escapeRe(first)}([^a-z]|$)`, "i") : null;
+  const mentionRe = first.length >= 3 ? new RegExp(`@${escapeRe(first)}(?![a-z])`, "i") : null;
+  return {
+    owner: (raw: string | null | undefined) => {
+      const v = (raw || "").toLowerCase();
+      if (!v) return false;
+      return needles.some((n) => v.includes(n)) || Boolean(firstRe?.test(v));
+    },
+    mentioned: (text: string | null | undefined) => Boolean(text && mentionRe?.test(text)),
+  };
+}
+
+/** Plain-language version of a raw sync error. The raw text stays available under Details. */
+function friendlySyncError(raw: string | null, status: MonitorSourceHealth["status"]): string {
+  const r = raw || "";
+  if (status === "blocked" || /\b(401|403)\b|unauthori|forbidden|expired|invalid[_ ]?(grant|token)|sign[ -]?in|log[ -]?in|re-?auth|credential|password|session/i.test(r)) {
+    return "Needs someone to sign in again. Tell Neil.";
+  }
+  if (/\b429\b|rate.?limit|too many/i.test(r)) return "The service asked us to slow down. It retries on its own.";
+  if (/time(d)? ?out|\b5\d\d\b|network|fetch failed|econn|unavailable/i.test(r)) return "The service did not answer. It retries on its own.";
+  if (status === "partial") return "Some items did not finish syncing. The next pass usually fixes it.";
+  return "Sync hit a problem. It retries on its own. If it stays red, tell Neil.";
+}
+
+async function postMonitorAction(url: string, body: Record<string, string>): Promise<void> {
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+  if (res.status === 503) throw new Error("Site checks are not set up yet. Tell Neil.");
+  if (res.status === 401) throw new Error("Your session ended. Refresh the page and sign in again.");
+  if (!res.ok || json?.ok === false) throw new Error(json?.error || `Request failed (HTTP ${res.status})`);
+}
+
 /* ---------- primitives ---------- */
+
+function FriendlyError({ raw, status }: { raw: string | null; status: MonitorSourceHealth["status"] }) {
+  const warn = status === "partial";
+  return (
+    <div className={cn("min-w-0 rounded-md px-2.5 py-2 text-[12px] leading-4", warn ? "bg-amber-50 text-amber-900" : "bg-red-50 text-red-800")}>
+      <p className="font-medium break-words">{friendlySyncError(raw, status)}</p>
+      {raw && (
+        <details className="mt-1 min-w-0">
+          <summary className={cn("w-fit cursor-pointer rounded-sm text-[11px] underline underline-offset-2 [&::-webkit-details-marker]:hidden", warn ? "text-amber-800/80 decoration-amber-300" : "text-red-700/80 decoration-red-300", RING)}>
+            Details
+          </summary>
+          <p className={cn("mt-1 font-mono text-[10.5px] leading-4 break-words [overflow-wrap:anywhere]", warn ? "text-amber-800" : "text-red-700")}>{raw}</p>
+        </details>
+      )}
+    </div>
+  );
+}
 
 function PanelHeader({ title, description, icon, right }: { title: string; description?: React.ReactNode; icon?: React.ReactNode; right?: React.ReactNode }) {
   return (
@@ -724,13 +806,26 @@ function AttentionBar({ alerts, onOpenHealth }: { alerts: MonitorAlertView[]; on
           {alerts.map((al, i) => {
             const isCmsDraft = /draft campaign/i.test(al.title);
             const isCms = isCmsDraft || /cms|zenith/i.test(al.source);
+            const title = al.title.replace(/^Draft campaign in active window/i, "Scheduled, not published");
             return (
               <li key={`${al.source}-${i}`} className="flex min-w-0 flex-col gap-2 bg-white px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex min-w-0 items-start gap-2.5">
-                  <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", al.level === "error" ? "bg-red-500" : "bg-gold")} aria-hidden="true" />
-                  <p className="min-w-0 text-[13px] leading-5 break-words text-zinc-700">
-                    <span className="font-medium text-zinc-950">{al.title}.</span> {al.detail}
-                  </p>
+                  <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", al.level === "error" ? "bg-red-500" : "bg-amber-500")} aria-hidden="true" />
+                  {al.level === "error" ? (
+                    <div className="min-w-0 text-[13px] leading-5 break-words text-zinc-700">
+                      <p>
+                        <span className="font-medium text-zinc-950">{title}.</span> {friendlySyncError(al.detail, "error")}
+                      </p>
+                      <details className="mt-0.5 min-w-0">
+                        <summary className={cn("w-fit cursor-pointer rounded-sm text-[11.5px] text-zinc-500 underline decoration-zinc-300 underline-offset-2 [&::-webkit-details-marker]:hidden", RING)}>Details</summary>
+                        <p className="mt-1 font-mono text-[11px] leading-4 break-words text-zinc-500 [overflow-wrap:anywhere]">{al.detail}</p>
+                      </details>
+                    </div>
+                  ) : (
+                    <p className="min-w-0 text-[13px] leading-5 break-words text-zinc-700">
+                      <span className="font-medium text-zinc-950">{title}.</span> {al.detail}
+                    </p>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5 pl-4 sm:pl-0">
                   {isCms ? (
@@ -746,7 +841,7 @@ function AttentionBar({ alerts, onOpenHealth }: { alerts: MonitorAlertView[]; on
                     </Button>
                   )}
                   <Button type="button" size="xs" variant="ghost" onClick={onOpenHealth} className="focus-visible:ring-2 focus-visible:ring-zinc-900">
-                    Sync health
+                    Data status
                   </Button>
                 </div>
               </li>
@@ -1234,7 +1329,7 @@ function FeedView({ events, total, hours, hasFilter }: { events: MonitorEventVie
 
   return (
     <div className={PANEL}>
-      <PanelHeader title="Unified activity stream" description={`Showing ${events.length} of ${total.toLocaleString()} events in the last ${windowLabel(hours)}.`} icon={<Rss />} />
+      <PanelHeader title="What happened" description={`Showing ${events.length} of ${total.toLocaleString()} updates from the last ${windowLabel(hours)}, newest first.`} icon={<Rss />} />
       {events.length > 0 ? (
         <div className="px-4 pt-3 pb-1">
           {groups.map((g) => (
@@ -1306,7 +1401,7 @@ function CampaignCard({ c, nowMs }: { c: MonitorCampaignView; nowMs: number }) {
       <div className="flex min-w-0 items-center justify-between gap-2">
         <Badge variant={active ? "success" : "warning"}>
           <StatusDot tone={active ? "success" : "warning"} />
-          {active ? "Running" : "Draft in window"}
+          {active ? "Running" : "Scheduled, not published"}
         </Badge>
         {countdown && (
           <Badge variant={endingSoon ? "warning" : "outline"} className="tabular-nums">
@@ -1347,18 +1442,18 @@ function SplitCard({ s }: { s: MonitorSplitView }) {
       </div>
       <div className="flex min-w-0 items-center gap-1.5 text-xs">
         <Crown className={cn("size-3.5 shrink-0", s.leader ? "text-gold" : "text-zinc-300")} />
-        <span className="text-zinc-500">Leader</span>
+        <span className="text-zinc-500">Winning</span>
         <span className="truncate font-medium text-zinc-900">{s.leader || "Too early"}</span>
         {s.leaderChanged && (
           <Badge variant="warning" className="ml-auto shrink-0">
             <StatusDot tone="warning" />
-            Leader changed
+            Winner changed
           </Badge>
         )}
       </div>
       <dl className="grid min-w-0 grid-cols-3 divide-x divide-zinc-100 rounded-md border border-zinc-100 bg-zinc-50/60 text-center">
         <div className="min-w-0 px-1.5 py-1.5">
-          <dt className="truncate text-[10.5px] text-zinc-500">CVR</dt>
+          <dt className="truncate text-[10.5px] text-zinc-500">Conversion</dt>
           <dd className="truncate font-mono text-[13px] font-medium text-zinc-900 tabular-nums">{cvr !== null ? `${cvr.toFixed(2)}%` : "n/a"}</dd>
         </div>
         <div className="min-w-0 px-1.5 py-1.5">
@@ -1422,8 +1517,785 @@ function HealthCard({ s }: { s: MonitorSourceHealth }) {
           <div className={cn("h-full rounded-full", bad ? "bg-red-400" : s.status === "partial" ? "bg-gold" : "bg-emerald-500")} style={{ width: `${pct}%` }} />
         </div>
       )}
-      {s.lastError && <p className="line-clamp-3 rounded-md bg-red-50 px-2.5 py-1.5 text-[11.5px] leading-4 break-words text-red-700 [overflow-wrap:anywhere]">{s.lastError}</p>}
+      {(s.lastError || s.status === "blocked" || s.status === "error") && <FriendlyError raw={s.lastError} status={s.status} />}
     </li>
+  );
+}
+
+/* ---------- site health (zenith-watchdog) ---------- */
+
+type BadgeTone = "success" | "warning" | "destructive" | "secondary" | "outline" | "default";
+type DotTone = "success" | "warning" | "destructive" | "muted";
+type PageFilter = "all" | "problems";
+
+const VERDICT_META: Record<ProbeVerdict, { label: string; badge: BadgeTone; dot: DotTone; rank: number }> = {
+  fail: { label: "Fail", badge: "destructive", dot: "destructive", rank: 0 },
+  warn: { label: "Warn", badge: "warning", dot: "warning", rank: 1 },
+  blocked: { label: "Blocked", badge: "outline", dot: "muted", rank: 2 },
+  unknown: { label: "Not checked", badge: "outline", dot: "muted", rank: 3 },
+  pass: { label: "Pass", badge: "success", dot: "success", rank: 4 },
+};
+
+const STAGE_META: Record<MigrationStage, { label: string; badge: BadgeTone }> = {
+  discovered: { label: "Found", badge: "outline" },
+  mapped: { label: "Mapped", badge: "secondary" },
+  parity_failed: { label: "Parity failed", badge: "destructive" },
+  ready: { label: "Ready", badge: "success" },
+  verified: { label: "Verified", badge: "success" },
+  cut_over: { label: "Cut over", badge: "default" },
+};
+
+const PAGE_LIMIT = 40;
+
+function urlPath(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.host}${u.pathname === "/" ? "" : u.pathname}`;
+  } catch {
+    return url;
+  }
+}
+
+function sourceLabel(source: string): string {
+  if (/^(cms|zenith)/i.test(source)) return "CMS";
+  if (/^(wp|wordpress)/i.test(source)) return "WP";
+  return source.toUpperCase().slice(0, 6);
+}
+
+function fmtMs(ms: number | null | undefined): string {
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? `${Math.round(ms).toLocaleString()} ms` : "n/a";
+}
+
+function SpeedBadge({ pct }: { pct: number | null }) {
+  if (pct === null || !Number.isFinite(pct)) return <span className="text-xs text-zinc-400">n/a</span>;
+  const r = Math.round(pct);
+  if (r > 0) return <TruncBadge variant="success">{r}% faster</TruncBadge>;
+  if (r < 0) return <TruncBadge variant="destructive">{Math.abs(r)}% slower</TruncBadge>;
+  return <TruncBadge variant="outline">Same speed</TruncBadge>;
+}
+
+function ParityMark({ ok, label }: { ok: boolean; label: string }) {
+  return (
+    <span className={cn("inline-flex min-w-0 items-center gap-1 text-xs font-medium", ok ? "text-emerald-700" : "text-red-700")}>
+      {ok ? <Check className="size-3.5 shrink-0" /> : <X className="size-3.5 shrink-0" />}
+      <span className="truncate">{ok ? "Match" : "Mismatch"}</span>
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
+function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
+  const m = VERDICT_META[verdict] || VERDICT_META.unknown;
+  return (
+    <Badge variant={m.badge === "default" ? "secondary" : m.badge}>
+      <StatusDot tone={m.dot} />
+      {m.label}
+    </Badge>
+  );
+}
+
+function SummaryTile({
+  label,
+  value,
+  sub,
+  dot,
+  active,
+  onClick,
+}: {
+  label: string;
+  value: number;
+  sub: string;
+  dot: DotTone;
+  active?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={cn(
+        "flex min-w-0 cursor-pointer flex-col gap-1 rounded-lg border bg-white px-3 py-2.5 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50/60",
+        RING,
+        active ? "border-zinc-900 shadow-[0_0_0_1px_#18181b]" : "border-zinc-200",
+      )}
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
+        <StatusDot tone={dot} />
+        <span className="truncate">{label}</span>
+      </span>
+      <span className="font-mono text-xl leading-7 font-semibold text-zinc-950 tabular-nums">{value.toLocaleString()}</span>
+      <span className="truncate text-[11px] text-zinc-500">{sub}</span>
+    </button>
+  );
+}
+
+function SpeedCompare({ cms, wp }: { cms: number | null; wp: number | null }) {
+  const max = Math.max(cms || 0, wp || 0, 1);
+  const times = cms && wp && cms > 0 ? wp / cms : null;
+  const rows = [
+    { k: "Zenith CMS", v: cms, bar: "bg-zinc-900" },
+    { k: "WordPress", v: wp, bar: "bg-zinc-300" },
+  ];
+  return (
+    <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-zinc-200 bg-white px-3 py-3">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
+          <Gauge className="size-3.5 shrink-0" />
+          <span className="truncate">How fast pages start loading</span>
+        </span>
+        {times !== null && times >= 1.05 && <TruncBadge variant="success">{times.toFixed(1)}x faster on CMS</TruncBadge>}
+      </div>
+      <dl className="grid min-w-0 gap-2">
+        {rows.map((r) => (
+          <div key={r.k} className="grid min-w-0 grid-cols-[84px_minmax(0,1fr)_64px] items-center gap-2 text-xs">
+            <dt className="truncate text-zinc-600">{r.k}</dt>
+            <span className="block h-1.5 min-w-0 overflow-hidden rounded-full bg-zinc-100">
+              <span className={cn("block h-full rounded-full", r.bar)} style={{ width: r.v ? `${Math.max(4, (r.v / max) * 100)}%` : "0%" }} />
+            </span>
+            <dd className="truncate text-right font-mono text-zinc-900 tabular-nums">{fmtMs(r.v)}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="truncate text-[11px] text-zinc-500">Median time to first byte. Lower is better.</p>
+    </div>
+  );
+}
+
+function CacheTile({ pct }: { pct: number | null }) {
+  const v = pct !== null && Number.isFinite(pct) ? Math.round(pct) : null;
+  return (
+    <div className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-zinc-200 bg-white px-3 py-3">
+      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500">
+        <BarChart3 className="size-3.5 shrink-0" />
+        <span className="truncate">Served from cache</span>
+      </span>
+      <span className="font-mono text-xl leading-7 font-semibold text-zinc-950 tabular-nums">{v === null ? "n/a" : `${v}%`}</span>
+      <span role="img" aria-label={v === null ? "No cache data yet" : `${v}% cache hit rate`} className="block h-1.5 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
+        <span className="block h-full rounded-full bg-emerald-500" style={{ width: `${v ?? 0}%` }} />
+      </span>
+      <p className="truncate text-[11px] text-zinc-500">Higher means faster pages for visitors.</p>
+    </div>
+  );
+}
+
+function IncidentRow({ inc, acking, onAck }: { inc: WatchdogIncidentView; acking: boolean; onAck: (id: string) => void }) {
+  const critical = inc.severity === "critical";
+  const acked = inc.status === "acknowledged";
+  return (
+    <li className="grid min-w-0 grid-cols-[3px_minmax(0,1fr)] gap-3 px-4 py-3">
+      <span aria-hidden="true" className={cn("rounded-full", critical ? "bg-red-500" : "bg-amber-400")} />
+      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <Badge variant={critical ? "destructive" : "warning"}>
+              <StatusDot tone={critical ? "destructive" : "warning"} />
+              {critical ? "Critical" : "Warning"}
+            </Badge>
+            {acked && <TruncBadge variant="outline">Seen by {inc.ackBy || "a teammate"}</TruncBadge>}
+          </div>
+          <p className="text-[13px] leading-5 font-medium break-words text-zinc-950 [overflow-wrap:anywhere]">{inc.detail || inc.title}</p>
+          <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-zinc-500">
+            <a
+              href={inc.url}
+              target="_blank"
+              rel="noreferrer"
+              className={cn("inline-flex max-w-full min-w-0 items-center gap-0.5 rounded-sm font-mono text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+            >
+              <span className="truncate">{urlPath(inc.url)}</span>
+              <ArrowUpRight className="size-3 shrink-0" />
+            </a>
+            <span aria-hidden="true" className="text-zinc-300">·</span>
+            <span className="truncate">Since {inc.openedPh}</span>
+          </p>
+        </div>
+        {!acked && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => onAck(inc.incidentId)}
+            aria-disabled={acking || undefined}
+            className="shrink-0 self-start focus-visible:ring-2 focus-visible:ring-zinc-900"
+          >
+            {acking ? <RefreshCw className="animate-spin" /> : <Check />}
+            Acknowledge
+          </Button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function MigrationTracker({ migrations }: { migrations: SiteHealthSummary["migrations"] }) {
+  const pairs = migrations.pairs;
+  const total = Math.max(migrations.totalPairs, pairs.length);
+  const readyPct = total > 0 ? (migrations.readyOrVerified / total) * 100 : 0;
+  const cutPct = total > 0 ? (migrations.cutOver / total) * 100 : 0;
+  return (
+    <div className={PANEL}>
+      <PanelHeader
+        title="WordPress to Zenith CMS migration"
+        description={
+          total > 0
+            ? `${migrations.readyOrVerified} of ${total} pages ready or verified, ${migrations.cutOver} cut over. Each pair checks speed, tracking, and checkout links.`
+            : "Page pairs show up here once a WordPress page is mapped to its CMS copy."
+        }
+        icon={<Gauge />}
+      />
+      {total > 0 && (
+        <div className="min-w-0 space-y-1.5 border-b border-zinc-100 px-4 py-3">
+          <div role="img" aria-label={`${migrations.cutOver} cut over, ${migrations.readyOrVerified} ready or verified, of ${total}`} className="flex h-2 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
+            <span className="h-full bg-zinc-900" style={{ width: `${cutPct}%` }} />
+            <span className="h-full bg-emerald-500" style={{ width: `${Math.max(0, readyPct - cutPct)}%` }} />
+          </div>
+          <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-900" />Cut over</span>
+            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-500" />Ready or verified</span>
+            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-200" />Still in progress</span>
+          </div>
+        </div>
+      )}
+      {pairs.length > 0 ? (
+        <>
+          <ul className="divide-y divide-zinc-100 lg:hidden">
+            {pairs.map((m) => (
+              <MigrationCard key={`c-${m.pairId}`} m={m} />
+            ))}
+          </ul>
+          <table className="hidden w-full table-fixed border-collapse text-[13px] lg:table">
+            <thead>
+              <tr className="border-b border-zinc-100 bg-zinc-50/60 text-left text-[11px] font-medium tracking-wide text-zinc-500 uppercase">
+                <th scope="col" className="px-4 py-2 font-medium">Page</th>
+                <th scope="col" className="w-[92px] px-3 py-2 text-right font-medium">WordPress</th>
+                <th scope="col" className="w-[92px] px-3 py-2 text-right font-medium">Zenith CMS</th>
+                <th scope="col" className="w-[124px] px-3 py-2 font-medium">Speed</th>
+                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Tracking</th>
+                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Checkout</th>
+                <th scope="col" className="w-[124px] px-4 py-2 font-medium">Stage</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100">
+              {pairs.map((m) => {
+                const stage = STAGE_META[m.stage] || STAGE_META.discovered;
+                return (
+                  <tr key={m.pairId} className={cn("transition-colors hover:bg-zinc-50/70", m.stage === "parity_failed" && "bg-red-50/30")}>
+                    <td className="min-w-0 px-4 py-2.5">
+                      <p className="truncate font-mono text-[12.5px] font-medium text-zinc-950" title={m.slug}>{m.slug}</p>
+                      <p className="flex min-w-0 items-center gap-2 text-xs text-zinc-500">
+                        <PairLink href={m.wpUrl} label="WP" />
+                        <PairLink href={m.cmsUrl} label="CMS" />
+                        {m.notes && <span className="min-w-0 truncate" title={m.notes}>{m.notes}</span>}
+                      </p>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono text-xs text-zinc-600 tabular-nums">{fmtMs(m.wpTtfbMs)}</td>
+                    <td className="px-3 py-2.5 text-right font-mono text-xs font-medium text-zinc-900 tabular-nums">{fmtMs(m.cmsTtfbMs)}</td>
+                    <td className="px-3 py-2.5"><SpeedBadge pct={m.speedupPct} /></td>
+                    <td className="px-3 py-2.5"><ParityMark ok={m.trackingParity} label="Tracking" /></td>
+                    <td className="px-3 py-2.5"><ParityMark ok={m.checkoutParity} label="Checkout" /></td>
+                    <td className="px-4 py-2.5"><TruncBadge variant={stage.badge === "default" ? "secondary" : stage.badge} className={stage.badge === "default" ? "border-transparent bg-zinc-900 text-white" : undefined}>{stage.label}</TruncBadge></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </>
+      ) : (
+        <EmptyState icon={<Globe />} title="No page pairs yet" body="Once a WordPress page and its Zenith CMS copy are paired, their speed and parity checks show here." />
+      )}
+    </div>
+  );
+}
+
+function PairLink({ href, label }: { href: string; label: string }) {
+  if (!href) return null;
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className={cn("inline-flex shrink-0 items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+    >
+      {label}
+      <ArrowUpRight className="size-3" />
+    </a>
+  );
+}
+
+function MigrationCard({ m }: { m: MigrationPairView }) {
+  const stage = STAGE_META[m.stage] || STAGE_META.discovered;
+  return (
+    <li className="min-w-0 space-y-2.5 px-4 py-3">
+      <div className="flex min-w-0 items-start justify-between gap-2">
+        <p className="min-w-0 truncate font-mono text-[12.5px] font-medium text-zinc-950" title={m.slug}>{m.slug}</p>
+        <TruncBadge variant={stage.badge === "default" ? "secondary" : stage.badge} className={cn("max-w-[45%] shrink-0", stage.badge === "default" && "border-transparent bg-zinc-900 text-white")}>
+          {stage.label}
+        </TruncBadge>
+      </div>
+      <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <dt className="shrink-0 text-zinc-500">WordPress</dt>
+          <dd className="truncate font-mono text-zinc-700 tabular-nums">{fmtMs(m.wpTtfbMs)}</dd>
+        </div>
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <dt className="shrink-0 text-zinc-500">CMS</dt>
+          <dd className="truncate font-mono font-medium text-zinc-950 tabular-nums">{fmtMs(m.cmsTtfbMs)}</dd>
+        </div>
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <dt className="shrink-0 text-zinc-500">Tracking</dt>
+          <dd className="min-w-0"><ParityMark ok={m.trackingParity} label="Tracking" /></dd>
+        </div>
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <dt className="shrink-0 text-zinc-500">Checkout</dt>
+          <dd className="min-w-0"><ParityMark ok={m.checkoutParity} label="Checkout" /></dd>
+        </div>
+      </dl>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <SpeedBadge pct={m.speedupPct} />
+        <PairLink href={m.wpUrl} label="WP" />
+        <PairLink href={m.cmsUrl} label="CMS" />
+      </div>
+      {m.notes && <p className="text-[11.5px] leading-4 break-words text-zinc-500">{m.notes}</p>}
+    </li>
+  );
+}
+
+function CheckoutCell({ t }: { t: WatchdogTargetHealthView }) {
+  if (t.checkoutLinksCount <= 0) return <span className="text-zinc-400">None</span>;
+  const ok = Math.max(0, t.checkoutLinksCount - t.brokenCheckoutCount);
+  return (
+    <span className={cn("font-mono tabular-nums", t.brokenCheckoutCount > 0 ? "font-medium text-red-600" : "text-zinc-700")}>
+      {ok}/{t.checkoutLinksCount}
+      <span className="ml-1 font-sans text-[11px] text-zinc-500">ok</span>
+    </span>
+  );
+}
+
+function TrackingCell({ t }: { t: WatchdogTargetHealthView }) {
+  if (t.verdict === "unknown" || t.verdict === "blocked") return <span className="text-xs text-zinc-400">n/a</span>;
+  return t.trackingOk ? (
+    <Badge variant="success" className="px-1.5 py-0 text-[11px]">
+      <Check />
+      OK
+    </Badge>
+  ) : (
+    <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">
+      <X />
+      Missing
+    </Badge>
+  );
+}
+
+function CacheCell({ status }: { status: string }) {
+  const v = (status || "").trim().toUpperCase();
+  if (!v) return <span className="text-xs text-zinc-400">n/a</span>;
+  return (
+    <TruncBadge variant={v === "HIT" ? "success" : "secondary"} className="px-1.5 py-0 font-mono text-[10.5px]">
+      {v}
+    </TruncBadge>
+  );
+}
+
+function RecheckButton({ t, busy, onRecheck }: { t: WatchdogTargetHealthView; busy: boolean; onRecheck: (id: string) => void }) {
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="outline"
+      onClick={() => onRecheck(t.targetId)}
+      aria-disabled={busy || undefined}
+      aria-label={`Recheck ${t.title || t.slug}`}
+      className="shrink-0 focus-visible:ring-2 focus-visible:ring-zinc-900"
+    >
+      <RefreshCw className={cn(busy && "animate-spin")} />
+      Recheck
+    </Button>
+  );
+}
+
+function problemsOf(t: WatchdogTargetHealthView) {
+  return (t.checks || []).filter((c) => c.verdict !== "pass");
+}
+
+function MonitoredPages({
+  targets,
+  recheckingId,
+  onRecheck,
+  filter,
+  setFilter,
+}: {
+  targets: WatchdogTargetHealthView[];
+  recheckingId: string | null;
+  onRecheck: (id: string) => void;
+  filter: PageFilter;
+  setFilter: (f: PageFilter) => void;
+}) {
+  const [query, setQuery] = React.useState("");
+  const [showAll, setShowAll] = React.useState(false);
+  const q = query.trim().toLowerCase();
+  const problemCount = targets.filter((t) => t.verdict !== "pass").length;
+  const rows = React.useMemo(
+    () =>
+      targets
+        .filter((t) => (filter === "problems" ? t.verdict !== "pass" : true))
+        .filter((t) => !q || [t.title, t.slug, t.url, t.campaignSlug, t.source].some((p) => (p || "").toLowerCase().includes(q)))
+        .sort((a, b) => (VERDICT_META[a.verdict]?.rank ?? 3) - (VERDICT_META[b.verdict]?.rank ?? 3) || a.slug.localeCompare(b.slug)),
+    [targets, filter, q],
+  );
+  const visible = showAll ? rows : rows.slice(0, PAGE_LIMIT);
+
+  return (
+    <div className={PANEL}>
+      <PanelHeader
+        title="Live pages we watch"
+        description={`${targets.length} CMS and WordPress pages, checked for errors, speed, checkout links, and tracking.`}
+        icon={<Globe />}
+        right={
+          <Segmented
+            label="Page filter"
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: "all", label: <>All <span className="text-zinc-400 tabular-nums">{targets.length}</span></> },
+              { value: "problems", label: <>Problems <span className={cn("tabular-nums", problemCount > 0 ? "text-red-500" : "text-zinc-400")}>{problemCount}</span></> },
+            ]}
+          />
+        }
+      />
+      <div className="border-b border-zinc-100 px-4 py-2.5">
+        <div className="relative min-w-0 sm:max-w-[320px]">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-400" />
+          <Input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search pages or URLs"
+            aria-label="Search monitored pages"
+            className="h-8 bg-white pr-8 pl-8 [&::-webkit-search-cancel-button]:hidden"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              aria-label="Clear page search"
+              className={cn("absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900", RING)}
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+      {rows.length > 0 ? (
+        <>
+          <ul className="divide-y divide-zinc-100 lg:hidden">
+            {visible.map((t) => {
+              const problems = problemsOf(t);
+              return (
+                <li key={`c-${t.targetId}`} className="min-w-0 space-y-2 px-4 py-3">
+                  <div className="flex min-w-0 items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 font-mono text-[10px] leading-4 text-zinc-600">{sourceLabel(t.source)}</span>
+                        <span className="truncate text-[13px] font-medium text-zinc-950" title={t.title || t.slug}>{t.title || t.slug}</span>
+                      </p>
+                      <a href={t.url} target="_blank" rel="noreferrer" className={cn("block max-w-full truncate rounded-sm font-mono text-[11.5px] text-zinc-500 hover:text-zinc-950", RING)}>
+                        {urlPath(t.url)}
+                      </a>
+                    </div>
+                    <VerdictBadge verdict={t.verdict} />
+                  </div>
+                  <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 text-xs min-[420px]:grid-cols-3">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-zinc-500">HTTP</dt>
+                      <dd className={cn("font-mono tabular-nums", t.httpStatus >= 400 ? "font-medium text-red-600" : "text-zinc-700")}>{t.httpStatus || "n/a"}</dd>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-zinc-500">Speed</dt>
+                      <dd className={cn("truncate font-mono tabular-nums", t.ttfbMs > 800 ? "text-amber-700" : "text-zinc-700")}>{fmtMs(t.ttfbMs)}</dd>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-zinc-500">Cache</dt>
+                      <dd className="min-w-0"><CacheCell status={t.cacheStatus} /></dd>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-zinc-500">Checkout</dt>
+                      <dd className="min-w-0 text-xs"><CheckoutCell t={t} /></dd>
+                    </div>
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <dt className="shrink-0 text-zinc-500">Tracking</dt>
+                      <dd className="min-w-0"><TrackingCell t={t} /></dd>
+                    </div>
+                  </dl>
+                  {problems.length > 0 && (
+                    <ul className="min-w-0 space-y-1">
+                      {problems.slice(0, 3).map((c) => (
+                        <li key={c.code} className={cn("flex min-w-0 items-start gap-1.5 text-[11.5px] leading-4", c.verdict === "fail" ? "text-red-700" : "text-amber-800")}>
+                          <span aria-hidden="true" className={cn("mt-1 size-1.5 shrink-0 rounded-full", c.verdict === "fail" ? "bg-red-500" : "bg-amber-500")} />
+                          <span className="min-w-0 break-words">{c.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="truncate text-[11px] text-zinc-500">{t.checkedLabel ? `Checked ${t.checkedLabel}` : "Not checked yet"}</span>
+                    <RecheckButton t={t} busy={recheckingId === t.targetId} onRecheck={onRecheck} />
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          <table className="hidden w-full table-fixed border-collapse text-[13px] lg:table">
+            <thead>
+              <tr className="border-b border-zinc-100 bg-zinc-50/60 text-left text-[11px] font-medium tracking-wide text-zinc-500 uppercase">
+                <th scope="col" className="px-4 py-2 font-medium">Page</th>
+                <th scope="col" className="w-[104px] px-3 py-2 font-medium">Status</th>
+                <th scope="col" className="w-[60px] px-3 py-2 text-right font-medium">HTTP</th>
+                <th scope="col" className="w-[84px] px-3 py-2 text-right font-medium">Speed</th>
+                <th scope="col" className="w-[92px] px-3 py-2 font-medium">Cache</th>
+                <th scope="col" className="w-[92px] px-3 py-2 font-medium">Checkout</th>
+                <th scope="col" className="w-[96px] px-3 py-2 font-medium">Tracking</th>
+                <th scope="col" className="w-[108px] px-4 py-2 text-right font-medium"><span className="sr-only">Recheck</span></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100">
+              {visible.map((t) => {
+                const problems = problemsOf(t);
+                return (
+                  <tr key={t.targetId} className={cn("align-top transition-colors hover:bg-zinc-50/70", t.verdict === "fail" && "bg-red-50/30")}>
+                    <td className="min-w-0 px-4 py-2.5">
+                      <p className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 font-mono text-[10px] leading-4 text-zinc-600">{sourceLabel(t.source)}</span>
+                        <span className="truncate font-medium text-zinc-950" title={t.title || t.slug}>{t.title || t.slug}</span>
+                      </p>
+                      <p className="flex min-w-0 items-center gap-1.5 text-xs text-zinc-500">
+                        <a href={t.url} target="_blank" rel="noreferrer" className={cn("min-w-0 truncate rounded-sm font-mono text-[11.5px] hover:text-zinc-950", RING)}>
+                          {urlPath(t.url)}
+                        </a>
+                        {t.checkedLabel && <span className="shrink-0 text-zinc-400">· {t.checkedLabel}</span>}
+                      </p>
+                      {problems.length > 0 && (
+                        <p className={cn("mt-0.5 truncate text-[11.5px]", problems[0]!.verdict === "fail" ? "text-red-700" : "text-amber-800")} title={problems.map((c) => c.message).join("\n")}>
+                          {problems[0]!.message}
+                          {problems.length > 1 && <span className="text-zinc-500"> +{problems.length - 1} more</span>}
+                        </p>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5"><VerdictBadge verdict={t.verdict} /></td>
+                    <td className={cn("px-3 py-2.5 text-right font-mono text-xs tabular-nums", t.httpStatus >= 400 ? "font-medium text-red-600" : "text-zinc-600")}>{t.httpStatus || "n/a"}</td>
+                    <td className={cn("px-3 py-2.5 text-right font-mono text-xs tabular-nums", t.ttfbMs > 800 ? "text-amber-700" : "text-zinc-700")}>{fmtMs(t.ttfbMs)}</td>
+                    <td className="px-3 py-2.5"><CacheCell status={t.cacheStatus} /></td>
+                    <td className="px-3 py-2.5 text-xs"><CheckoutCell t={t} /></td>
+                    <td className="px-3 py-2.5"><TrackingCell t={t} /></td>
+                    <td className="px-4 py-2 text-right"><RecheckButton t={t} busy={recheckingId === t.targetId} onRecheck={onRecheck} /></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {rows.length > PAGE_LIMIT && (
+            <div className="border-t border-zinc-100 px-4 py-2.5 text-center">
+              <Button type="button" size="xs" variant="ghost" onClick={() => setShowAll((v) => !v)} className="focus-visible:ring-2 focus-visible:ring-zinc-900">
+                {showAll ? "Show fewer" : `Show all ${rows.length} pages`}
+              </Button>
+            </div>
+          )}
+        </>
+      ) : (
+        <EmptyState
+          icon={<Globe />}
+          title={filter === "problems" && !q ? "Every page passes" : "No pages match"}
+          body={filter === "problems" && !q ? "No warnings or failures on the last check." : "Try another name or clear the filter."}
+        />
+      )}
+    </div>
+  );
+}
+
+function SiteHealthView({
+  health,
+  verifying,
+  onVerifyAll,
+  recheckingId,
+  onRecheck,
+  ackingId,
+  onAck,
+}: {
+  health: SiteHealthSummary | null;
+  verifying: boolean;
+  onVerifyAll: () => void;
+  recheckingId: string | null;
+  onRecheck: (id: string) => void;
+  ackingId: string | null;
+  onAck: (id: string) => void;
+}) {
+  const [pageFilter, setPageFilter] = React.useState<PageFilter>("all");
+  const pagesRef = React.useRef<HTMLDivElement | null>(null);
+
+  const verifyButton = (
+    <Button type="button" size="sm" onClick={onVerifyAll} aria-disabled={verifying || undefined} className="focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
+      <RefreshCw className={cn("size-3.5", verifying && "animate-spin")} />
+      {verifying ? "Checking pages" : "Verify live pages now"}
+    </Button>
+  );
+
+  if (!health) {
+    return (
+      <div className={PANEL}>
+        <PanelHeader title="Live site health" description="Checks every live campaign page for errors, speed, checkout links, and tracking." icon={<Globe />} right={verifyButton} />
+        <EmptyState icon={<Globe />} title="Site checks are not reporting yet" body="The page watchdog has not sent results. Try Verify live pages now, or tell Neil if this stays empty." />
+      </div>
+    );
+  }
+
+  const c = health.counts;
+  const openIncidents = health.incidents.filter((i) => i.status !== "resolved");
+  const jumpToPages = (f: PageFilter) => {
+    setPageFilter(f);
+    window.requestAnimationFrame(() => pagesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  };
+
+  return (
+    <div className="min-w-0 space-y-3">
+      <div className={PANEL}>
+        <PanelHeader
+          title="Live site health"
+          description={
+            <>
+              Checked {c.checkedTargets} of {c.totalTargets} live pages. Last check <PhTooltip label={health.generatedAtPh.replace(/\s*PHT.*$/i, "")} ph={health.generatedAtPh} />.
+            </>
+          }
+          icon={<Globe />}
+          right={verifyButton}
+        />
+        {health.stale && (
+          <p className="flex min-w-0 items-center gap-2 border-b border-amber-200/70 bg-amber-50/60 px-4 py-2 text-xs text-amber-900">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span className="min-w-0">These results are older than usual. Press Verify live pages now for a fresh check.</span>
+          </p>
+        )}
+        <div className="grid min-w-0 gap-3 p-3">
+          <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-4">
+            <SummaryTile label="Passing" value={c.passing} sub="All checks green" dot="success" onClick={() => jumpToPages("all")} />
+            <SummaryTile label="Warning" value={c.warning} sub="Worth a look" dot="warning" onClick={() => jumpToPages("problems")} />
+            <SummaryTile label="Failing" value={c.failing} sub="Fix these first" dot="destructive" onClick={() => jumpToPages("problems")} />
+            <SummaryTile label="Blocked" value={c.blocked} sub={c.unchecked > 0 ? `${c.unchecked} not checked yet` : "Could not load"} dot="muted" onClick={() => jumpToPages("problems")} />
+          </div>
+          <div className="grid min-w-0 gap-2 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+            <SpeedCompare cms={health.performance.cmsMedianTtfbMs} wp={health.performance.wpMedianTtfbMs} />
+            <CacheTile pct={health.performance.cacheHitRatePct} />
+          </div>
+        </div>
+      </div>
+
+      {openIncidents.length > 0 && (
+        <div className={cn(PANEL, c.criticalIncidents > 0 ? "border-red-200" : "border-amber-200")}>
+          <PanelHeader
+            title="Open production problems"
+            description="Found by the page watchdog. Acknowledge one to tell the team you are on it."
+            icon={<ShieldAlert />}
+            right={
+              <Badge variant={c.criticalIncidents > 0 ? "destructive" : "warning"} className="tabular-nums">
+                {openIncidents.length} open
+              </Badge>
+            }
+          />
+          <ul className="divide-y divide-zinc-100">
+            {openIncidents.map((inc) => (
+              <IncidentRow key={inc.incidentId} inc={inc} acking={ackingId === inc.incidentId} onAck={onAck} />
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <MigrationTracker migrations={health.migrations} />
+
+      <div ref={pagesRef} className="min-w-0 scroll-mt-20">
+        <MonitoredPages targets={health.targets} recheckingId={recheckingId} onRecheck={onRecheck} filter={pageFilter} setFilter={setPageFilter} />
+      </div>
+    </div>
+  );
+}
+
+/* ---------- team trends ---------- */
+
+function TeamTrends({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = React.useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      const stored = window.localStorage.getItem(TRENDS_KEY);
+      if (stored === "1" || stored === "0") return stored === "1";
+    } catch {
+      /* storage can be unavailable in private windows */
+    }
+    return Boolean(window.matchMedia?.("(min-width: 1024px)").matches);
+  });
+  const toggle = (next: boolean) => {
+    setOpen(next);
+    try {
+      window.localStorage.setItem(TRENDS_KEY, next ? "1" : "0");
+    } catch {
+      /* storage can be unavailable in private windows */
+    }
+  };
+  return (
+    <Collapsible open={open} onOpenChange={toggle} className="mt-3 min-w-0">
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            "flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-left shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-zinc-50/70",
+            RING,
+          )}
+        >
+          <span className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-zinc-50 text-zinc-600">
+              <Users className="size-3.5" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[13px] font-semibold tracking-[-0.01em] text-zinc-950">Team trends</span>
+              <span className="block truncate text-xs text-zinc-500">7-day activity, categories, and who is working on what.</span>
+            </span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-zinc-600">
+            <span className="hidden sm:inline">{open ? "Hide" : "Show"}</span>
+            <ChevronDown className={cn("size-4 transition-transform duration-200", open && "rotate-180")} />
+          </span>
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">{children}</div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/* ---------- today strip ---------- */
+
+function TodayChip({
+  count,
+  label,
+  tone,
+  onClick,
+}: {
+  count: number | null;
+  label: string;
+  tone: DotTone;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "inline-flex h-8 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-full border bg-white px-3 text-xs text-zinc-700 shadow-xs transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950",
+        RING,
+        tone === "destructive" ? "border-red-200" : "border-zinc-200",
+      )}
+    >
+      <StatusDot tone={tone} />
+      {count !== null && <span className="font-semibold text-zinc-950 tabular-nums">{count.toLocaleString()}</span>}
+      <span className="truncate">{label}</span>
+    </button>
   );
 }
 
@@ -1436,17 +2308,31 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const initCatRaw = initParams.get("cat") || "all";
   const initCat: CategoryFilter = initCatRaw !== "all" && VALID_CATS.has(initCatRaw) ? (initCatRaw as MonitorCategory) : "all";
   const initQ = initParams.get("q") || "";
+  const initWho: WhoFilter = (() => {
+    const fromUrl = initParams.get("who");
+    if (fromUrl === "mine" || fromUrl === "team") return fromUrl;
+    if (typeof window === "undefined") return "team";
+    try {
+      return window.localStorage.getItem(WHO_KEY) === "mine" ? "mine" : "team";
+    } catch {
+      return "team";
+    }
+  })();
 
   const [snap, setSnap] = React.useState<MonitorSnapshot>(data.snapshot);
   const [activeTab, setActiveTab] = React.useState<MonitorTab>(initTab);
   const [selectedHours, setSelectedHours] = React.useState<number>(data.snapshot.windowHours);
   const [category, setCategory] = React.useState<CategoryFilter>(initCat);
   const [query, setQuery] = React.useState(initQ);
+  const [who, setWho] = React.useState<WhoFilter>(initWho);
   const [refreshing, setRefreshing] = React.useState(false);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = React.useState(true);
   const [answeredOpen, setAnsweredOpen] = React.useState(false);
   const [showAllAnswered, setShowAllAnswered] = React.useState(false);
+  const [verifying, setVerifying] = React.useState(false);
+  const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
+  const [ackingId, setAckingId] = React.useState<string | null>(null);
   const [lastCheckedMs, setLastCheckedMs] = React.useState<number>(() => Date.parse(data.snapshot.generatedAt));
   const [lastSeenMs, setLastSeenMs] = React.useState<number>(() => {
     if (typeof window === "undefined") return Date.now();
@@ -1454,6 +2340,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     return Number.isFinite(stored) && stored > 0 ? stored : Date.now();
   });
   const nowMs = useNow(30_000);
+  const me = React.useMemo(() => makeMeMatcher(data.user), [data.user]);
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -1487,8 +2374,18 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     else u.searchParams.set("q", query.trim());
     if (selectedHours === 24) u.searchParams.delete("hours");
     else u.searchParams.set("hours", String(selectedHours));
+    if (who === "team") u.searchParams.delete("who");
+    else u.searchParams.set("who", who);
     window.history.replaceState(null, "", u.pathname + u.search + u.hash);
-  }, [activeTab, category, query, selectedHours]);
+  }, [activeTab, category, query, selectedHours, who]);
+
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem(WHO_KEY, who);
+    } catch {
+      /* storage can be unavailable in private windows */
+    }
+  }, [who]);
 
   const fetchFresh = React.useCallback(async (hrs: number, silent = false) => {
     const seq = ++reqSeqRef.current;
@@ -1508,7 +2405,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
         if (!silent) toast.success("Already up to date");
         return;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(res.status === 401 ? "Your session ended. Refresh the page." : `HTTP ${res.status}`);
       const next = (await res.json()) as MonitorSnapshot;
       if (seq !== reqSeqRef.current) return;
       const tag = res.headers.get("ETag");
@@ -1516,10 +2413,10 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       setSnap(next);
       setLastCheckedMs(Date.now());
       setRefreshError(null);
-      if (!silent) toast.success("Updated from live sync store");
+      if (!silent) toast.success("Updated with the latest data");
     } catch (e) {
       if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
-      const msg = e instanceof Error ? e.message : "Could not refresh snapshot";
+      const msg = e instanceof Error ? e.message : "Could not refresh";
       setRefreshError(msg);
       if (!silent) toast.error(msg);
     } finally {
@@ -1544,16 +2441,79 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     };
   }, [autoRefresh, fetchFresh, selectedHours]);
 
+  const reloadAfterAction = React.useCallback(async () => {
+    etagRef.current = null;
+    await fetchFresh(selectedHours, true);
+  }, [fetchFresh, selectedHours]);
+
+  const verifyAll = React.useCallback(async () => {
+    if (verifying) return;
+    setVerifying(true);
+    const id = toast.loading("Checking live pages...");
+    try {
+      await postMonitorAction("/monitor/site-health/verify", {});
+      await reloadAfterAction();
+      toast.success("Live pages checked", { id });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not check pages", { id });
+    } finally {
+      setVerifying(false);
+    }
+  }, [verifying, reloadAfterAction]);
+
+  const recheck = React.useCallback(
+    async (targetId: string) => {
+      if (recheckingId) return;
+      setRecheckingId(targetId);
+      try {
+        await postMonitorAction("/monitor/site-health/verify", { target: targetId });
+        await reloadAfterAction();
+        toast.success("Page rechecked");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "Could not recheck the page");
+      } finally {
+        setRecheckingId(null);
+      }
+    },
+    [recheckingId, reloadAfterAction],
+  );
+
+  const acknowledge = React.useCallback(
+    async (incidentId: string) => {
+      if (ackingId) return;
+      setAckingId(incidentId);
+      try {
+        await postMonitorAction("/monitor/incidents/ack", { incidentId });
+        await reloadAfterAction();
+        toast.success("Marked as seen. The team knows you are on it.");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "Could not acknowledge");
+      } finally {
+        setAckingId(null);
+      }
+    },
+    [ackingId, reloadAfterAction],
+  );
+
+  const mine = who === "mine";
+  const askIsMine = (a: MonitorAskView) => a.isPrivate || me.owner(a.owner) || me.mentioned(a.text);
+  const calIsMine = (c: MonitorCalendarItem) => c.kind === "campaign_start" || c.kind === "campaign_end" || me.owner(c.owner);
+  const scopedOpenAsks = mine ? snap.openAsks.filter(askIsMine) : snap.openAsks;
+  const scopedAnswered = mine ? snap.answeredAsks.filter(askIsMine) : snap.answeredAsks;
+  const scopedTasks = mine ? snap.tasks.filter((t) => me.owner(t.owner)) : snap.tasks;
+  const scopedCalendar = mine ? (snap.calendarItems || []).filter(calIsMine) : snap.calendarItems || [];
+
   const q = query.trim().toLowerCase();
   const hasFilter = Boolean(q) || category !== "all";
+  const narrowed = hasFilter || mine;
   const catOk = (c: MonitorCategory) => category === "all" || c === category;
   const textOk = (...parts: Array<string | null | undefined>) => !q || parts.some((p) => (p || "").toLowerCase().includes(q));
 
-  const openAsks = snap.openAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
-  const answeredAsks = snap.answeredAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
-  const tasks = snap.tasks.filter((t) => catOk(t.category) && textOk(t.name, t.boardName, t.groupTitle, t.owner, t.status));
+  const openAsks = scopedOpenAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
+  const answeredAsks = scopedAnswered.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
+  const tasks = scopedTasks.filter((t) => catOk(t.category) && textOk(t.name, t.boardName, t.groupTitle, t.owner, t.status));
   const events = snap.events.filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
-  const calendarItems = (snap.calendarItems || []).filter((c) => catOk(c.category) && textOk(c.title, c.subtitle, c.owner, c.status));
+  const calendarItems = scopedCalendar.filter((c) => catOk(c.category) && textOk(c.title, c.subtitle, c.owner, c.status));
   const campaigns = snap.campaigns.filter((c) => catOk("campaigns") && textOk(c.slug, c.landingPage, c.status, c.endsAt));
   const splits = snap.splits.filter((s) => catOk("checkout") && textOk(s.name, s.leader, s.status));
   const actionAlerts = snap.alerts.filter((a) => a.level !== "info");
@@ -1580,11 +2540,17 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     optional: snap.sources.filter((s) => s.status === "missing" && s.perTeammate).length,
   };
   const visibleAnswered = showAllAnswered ? answeredAsks : answeredAsks.slice(0, 15);
-  const newAskCount = snap.openAsks.filter((a) => parsePhMs(a.updatedPh) > lastSeenMs).length;
+  const newAskCount = scopedOpenAsks.filter((a) => parsePhMs(a.updatedPh) > lastSeenMs).length;
   const readyTotal = (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
   const progressTotal = (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
   const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
   const liveTone = refreshError ? "bg-red-500" : autoRefresh ? "bg-emerald-500" : "bg-zinc-400";
+
+  const site = snap.siteHealth;
+  const criticalAsks = scopedOpenAsks.filter((a) => a.severity === "critical").length;
+  const overdueCount = scopedCalendar.filter((c) => c.overdue).length;
+  const siteProblems = site ? site.counts.failing + site.counts.warning : 0;
+  const siteTone: DotTone = !site ? "muted" : site.counts.failing > 0 || site.counts.criticalIncidents > 0 ? "destructive" : site.counts.warning > 0 ? "warning" : "success";
 
   const openTab = (tab: MonitorTab) => {
     setActiveTab(tab);
@@ -1592,12 +2558,18 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   };
 
   const tabDefs: Array<{ id: MonitorTab; label: string; count: number | string; alert?: boolean }> = [
-    { id: "asks", label: "Open asks", count: openAsks.length, alert: openAsks.length > 0 },
+    { id: "asks", label: "Open asks", count: openAsks.length },
+    {
+      id: "site-health",
+      label: "Site health",
+      count: site ? (siteProblems > 0 ? siteProblems : site.counts.passing) : "off",
+      alert: Boolean(site && (site.counts.failing > 0 || site.counts.criticalIncidents > 0)),
+    },
     { id: "calendar", label: "Calendar", count: calendarItems.length },
     { id: "tasks", label: "Tasks", count: tasks.length },
-    { id: "events", label: "Feed", count: events.length },
     { id: "campaigns", label: "Campaigns", count: campaigns.length + splits.length },
-    { id: "health", label: "Health", count: `${snap.counts.healthySources}/${snap.counts.totalSources}`, alert: statusMix.down > 0 },
+    { id: "events", label: "What happened", count: events.length },
+    { id: "health", label: "Data status", count: `${snap.counts.healthySources}/${snap.counts.totalSources}`, alert: statusMix.down > 0 },
   ];
 
   return (
@@ -1625,7 +2597,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                       </Badge>
                     </button>
                   </TooltipTrigger>
-                  <TooltipContent>Open sync health</TooltipContent>
+                  <TooltipContent>Open data status</TooltipContent>
                 </Tooltip>
               </div>
               <h1 className="mt-2.5 text-[28px] leading-9 font-semibold tracking-[-0.035em] text-zinc-950">Live Team Monitor</h1>
@@ -1635,7 +2607,16 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 {refreshError && <span className="ml-1.5 text-red-600">Last refresh failed ({refreshError}).</span>}
               </p>
             </div>
-            <div className="flex min-w-0 flex-wrap items-center gap-2 md:shrink-0 md:flex-nowrap">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 md:shrink-0 md:justify-end">
+              <Segmented
+                label="Whose work to show"
+                value={who}
+                onChange={setWho}
+                options={[
+                  { value: "mine", label: "Mine" },
+                  { value: "team", label: "Team" },
+                ]}
+              />
               <Segmented
                 label="Time window"
                 value={selectedHours}
@@ -1658,21 +2639,49 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <span className={cn("relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors", autoRefresh ? "bg-zinc-900" : "bg-zinc-200")}>
                   <span className={cn("absolute size-3 rounded-full bg-white shadow-sm transition-transform", autoRefresh ? "translate-x-3.5" : "translate-x-0.5")} />
                 </span>
-                Auto 60s
+                Auto refresh
               </button>
-              <Button type="button" size="sm" onClick={() => void fetchFresh(selectedHours, false)} disabled={refreshing} className="focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
+              <Button type="button" size="sm" onClick={() => void fetchFresh(selectedHours, false)} aria-disabled={refreshing || undefined} className="focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
                 <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
                 Refresh
               </Button>
             </div>
           </div>
 
+          {/* Today jump strip */}
+          <nav aria-label="Today at a glance" className="mt-5 flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-xs font-medium text-zinc-500">{mine ? "Today, mine" : "Today"}</span>
+            <TodayChip
+              count={snap.counts.activeCampaigns}
+              label={snap.counts.activeCampaigns === 1 ? "live campaign" : "live campaigns"}
+              tone={snap.counts.activeCampaigns > 0 ? "success" : "muted"}
+              onClick={() => openTab("campaigns")}
+            />
+            <TodayChip count={overdueCount} label="overdue" tone={overdueCount > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
+            <TodayChip
+              count={criticalAsks}
+              label={criticalAsks === 1 ? "critical ask" : "critical asks"}
+              tone={criticalAsks > 0 ? "destructive" : "muted"}
+              onClick={() => openTab("asks")}
+            />
+            {site ? (
+              <TodayChip
+                count={site.counts.checkedTargets}
+                label={site.counts.failing > 0 ? `live pages checked, ${site.counts.failing} failing` : "live pages checked"}
+                tone={siteTone}
+                onClick={() => openTab("site-health")}
+              />
+            ) : (
+              <TodayChip count={null} label="Site checks not reporting" tone="muted" onClick={() => openTab("site-health")} />
+            )}
+          </nav>
+
           {/* KPI bento */}
-          <div className="mt-6 grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="mt-4 grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
             <KpiCard
               icon={<Inbox />}
-              label="Open asks"
-              value={hasFilter ? `${openAsks.length} / ${snap.counts.openAsks}` : snap.counts.openAsks.toLocaleString()}
+              label={mine ? "My open asks" : "Open asks"}
+              value={narrowed ? `${openAsks.length} / ${snap.counts.openAsks}` : snap.counts.openAsks.toLocaleString()}
               pill={newAskCount > 0 ? <Badge variant="success" className="px-1.5 py-0 text-[11px]">{newAskCount} new</Badge> : undefined}
               sub={`${snap.counts.answeredAsks} recently answered`}
             >
@@ -1687,11 +2696,11 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <KpiCard
               icon={<ListChecks />}
               label={<><span className="sm:hidden">Monday tasks</span><span className="hidden sm:inline">Active Monday tasks</span></>}
-              value={snap.counts.activeTasks.toLocaleString()}
+              value={mine ? `${scopedTasks.length} mine` : snap.counts.activeTasks.toLocaleString()}
               pill={
-                snap.counts.overdueItems > 0 ? (
+                overdueCount > 0 ? (
                   <button type="button" onClick={() => openTab("calendar")} className={cn("cursor-pointer rounded-md", RING)}>
-                    <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">{snap.counts.overdueItems} overdue</Badge>
+                    <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">{overdueCount} overdue</Badge>
                   </button>
                 ) : undefined
               }
@@ -1701,7 +2710,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             </KpiCard>
             <KpiCard
               icon={<Rss />}
-              label={`Events, last ${windowLabel(snap.windowHours)}`}
+              label={`Updates, last ${windowLabel(snap.windowHours)}`}
               value={hasFilter ? `${events.length} / ${snap.counts.eventsInWindow}` : snap.counts.eventsInWindow.toLocaleString()}
               sub={`Across ${snap.counts.totalSources} synced tools`}
             >
@@ -1711,17 +2720,17 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               icon={<Megaphone />}
               label="Live campaigns"
               value={snap.counts.activeCampaigns.toLocaleString()}
-              pill={snap.counts.activeCampaigns > 0 ? <span aria-hidden="true" className="size-2 rounded-full bg-gold ring-4 ring-amber-50" /> : undefined}
+              pill={snap.counts.activeCampaigns > 0 ? <span aria-hidden="true" className="size-2 rounded-full bg-emerald-500 ring-4 ring-emerald-50" /> : undefined}
               sub={`${snap.stats.cmsPublished} of ${snap.stats.cmsPages} CMS pages published`}
             >
               <div role="img" aria-label={`${snap.stats.cmsPublished} of ${snap.stats.cmsPages} CMS pages published`} className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
-                <div className="h-full rounded-full bg-gold" style={{ width: `${snap.stats.cmsPages > 0 ? (snap.stats.cmsPublished / snap.stats.cmsPages) * 100 : 0}%` }} />
+                <div className="h-full rounded-full bg-zinc-900" style={{ width: `${snap.stats.cmsPages > 0 ? (snap.stats.cmsPublished / snap.stats.cmsPages) * 100 : 0}%` }} />
               </div>
             </KpiCard>
           </div>
 
-          {/* Analytics duo */}
-          <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+          {/* Team trends, tucked away so Today and Work stay in front */}
+          <TeamTrends>
             <ActivityChart days={snap.activityByDay || []} todayKey={snap.manilaDate} />
             <BreakdownPanel
               owners={snap.ownerWorkload || []}
@@ -1729,11 +2738,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               activeCategory={category}
               onPickCategory={setCategory}
               onPickOwner={(owner) => {
+                setWho("team");
                 setQuery(owner);
                 openTab("tasks");
               }}
             />
-          </div>
+          </TeamTrends>
 
           {actionAlerts.length > 0 && (
             <div className="mt-3 min-w-0">
@@ -1759,14 +2769,15 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     )}
                   >
                     {id === "all" ? "All" : CATEGORY_LABEL[id]}
-                    {id !== "all" && <span className={cn("tabular-nums", selected ? "text-zinc-400" : "text-zinc-400")}>{snap.categoryCounts[id]}</span>}
+                    {id !== "all" && <span className="text-zinc-400 tabular-nums">{snap.categoryCounts[id]}</span>}
                   </button>
                 );
               })}
             </div>
-            {hasFilter && (
+            {(hasFilter || mine) && (
               <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-zinc-500">
-                <span>Filtered by</span>
+                <span>Showing</span>
+                {mine && <Badge variant="outline">Mine: asks, tasks, calendar</Badge>}
                 {category !== "all" && <Badge variant="outline">{CATEGORY_LABEL[category]}</Badge>}
                 {q && <Badge variant="outline" className="max-w-[60%]"><span className="truncate">"{query.trim()}"</span></Badge>}
                 <button
@@ -1774,25 +2785,30 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   onClick={() => {
                     setCategory("all");
                     setQuery("");
+                    setWho("team");
                   }}
                   className={cn("cursor-pointer rounded-sm font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
                 >
-                  Clear
+                  Show everything
                 </button>
               </div>
             )}
 
             <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as MonitorTab)} className="mt-3 min-w-0">
-              <div className="flex min-w-0 flex-col-reverse gap-2 lg:flex-row lg:items-center lg:justify-between">
-                <TabsList className="grid h-auto w-full min-w-0 grid-cols-3 gap-1 p-1 md:flex md:w-fit md:flex-wrap lg:shrink-0">
-                  {tabDefs.map((t) => (
-                    <TabsTrigger key={t.id} value={t.id} className={cn("group h-8 min-w-0 gap-1 px-1.5 md:flex-none md:gap-1.5 md:px-3", RING)}>
+              <div className="flex min-w-0 flex-col-reverse gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between">
+                <TabsList className="grid h-auto w-full min-w-0 grid-cols-2 gap-1 p-1 sm:grid-cols-4 md:flex md:w-fit md:max-w-full md:flex-wrap">
+                  {tabDefs.map((t, i) => (
+                    <TabsTrigger
+                      key={t.id}
+                      value={t.id}
+                      className={cn("group h-8 min-w-0 gap-1 px-1.5 md:flex-none md:gap-1.5 md:px-3", i === tabDefs.length - 1 && "col-span-2 sm:col-span-1", RING)}
+                    >
                       <span className="truncate">{t.label}</span>
                       <span
                         className={cn(
                           "inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium tabular-nums transition-colors",
                           "bg-zinc-200/70 text-zinc-600 group-data-[state=active]:bg-zinc-900 group-data-[state=active]:text-white",
-                          t.alert && t.id === "health" && "bg-red-100 text-red-700",
+                          t.alert && "bg-red-100 text-red-700",
                         )}
                       >
                         {t.count}
@@ -1800,7 +2816,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     </TabsTrigger>
                   ))}
                 </TabsList>
-                <div className="flex min-w-0 items-center gap-2 lg:max-w-[300px] lg:min-w-[200px] lg:flex-1">
+                <div className="flex min-w-0 items-center gap-2 md:w-[280px] md:max-w-full md:flex-none">
                   <div className="relative min-w-0 flex-1">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-400" />
                     <Input
@@ -1841,27 +2857,28 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               <TabsContent value="asks" className="mt-3 min-w-0 space-y-3">
                 <div className={PANEL}>
                   <PanelHeader
-                    title="Needs attention"
-                    description="Open questions and action items caught across team channels."
+                    title={mine ? "Waiting on you" : "Needs attention"}
+                    description="Open questions and action items caught across team channels. They clear on their own once someone replies."
                     icon={<Inbox />}
-                    right={<Badge variant="outline" className="tabular-nums">{hasFilter ? `${openAsks.length} of ${snap.counts.openAsks}` : `${snap.counts.openAsks} open`}</Badge>}
+                    right={<Badge variant="outline" className="tabular-nums">{narrowed ? `${openAsks.length} of ${snap.counts.openAsks}` : `${snap.counts.openAsks} open`}</Badge>}
                   />
                   {openAsks.length > 0 ? (
                     <ul className="divide-y divide-zinc-100">
                       {openAsks.map((a) => (
-                        <AskCard
-                          key={a.id}
-                          ask={a}
-                          isNew={parsePhMs(a.updatedPh) > lastSeenMs}
-                          todayKey={snap.manilaDate}
-                        />
+                        <AskCard key={a.id} ask={a} isNew={parsePhMs(a.updatedPh) > lastSeenMs} todayKey={snap.manilaDate} />
                       ))}
                     </ul>
                   ) : (
                     <EmptyState
                       icon={<Sparkles />}
                       title="All clear here"
-                      body={hasFilter ? "No open asks match your current search or category filter." : "No open asks waiting right now."}
+                      body={
+                        hasFilter
+                          ? "No open asks match your current search or category filter."
+                          : mine
+                            ? "Nothing is waiting on you right now. Switch to Team to see everyone's asks."
+                            : "No open asks waiting right now."
+                      }
                     />
                   )}
                 </div>
@@ -1876,7 +2893,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                           </span>
                           <span className="min-w-0">
                             <span className="block text-sm font-semibold tracking-[-0.01em] text-zinc-950">Recently answered</span>
-                            <span className="block truncate text-xs text-zinc-500">Automatically cleared by the sync worker once a real reply landed.</span>
+                            <span className="block truncate text-xs text-zinc-500">Cleared on their own once a real reply landed.</span>
                           </span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5">
@@ -1903,12 +2920,24 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 )}
               </TabsContent>
 
+              <TabsContent value="site-health" className="mt-3 min-w-0">
+                <SiteHealthView
+                  health={site}
+                  verifying={verifying}
+                  onVerifyAll={() => void verifyAll()}
+                  recheckingId={recheckingId}
+                  onRecheck={(id) => void recheck(id)}
+                  ackingId={ackingId}
+                  onAck={(id) => void acknowledge(id)}
+                />
+              </TabsContent>
+
               <TabsContent value="calendar" className="mt-3 min-w-0">
                 <TeamCalendarView items={calendarItems} todayKey={snap.manilaDate} />
               </TabsContent>
 
               <TabsContent value="tasks" className="mt-3 min-w-0">
-                <TasksView tasks={tasks} total={snap.counts.activeTasks} todayKey={snap.manilaDate} hasFilter={hasFilter} />
+                <TasksView tasks={tasks} total={mine ? scopedTasks.length : snap.counts.activeTasks} todayKey={snap.manilaDate} hasFilter={narrowed} />
               </TabsContent>
 
               <TabsContent value="events" className="mt-3 min-w-0">
@@ -1943,7 +2972,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <div className={PANEL}>
                   <PanelHeader
                     title="Checkout split tests"
-                    description={`Klaviyo: ${snap.stats.klaviyoCampaigns} email campaigns, ${snap.stats.klaviyoLiveFlows} live flows.`}
+                    description={`${snap.splits.length} test${snap.splits.length === 1 ? "" : "s"} from Amare Checkout. Winning means the most orders per visitor so far.`}
                     icon={<Crown />}
                   />
                   {splits.length > 0 ? (
@@ -1961,8 +2990,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               <TabsContent value="health" className="mt-3 min-w-0">
                 <div className={PANEL}>
                   <PanelHeader
-                    title="Always-on sync health"
-                    description="Shared sources sync for the whole team. Personal sources sync only for your account."
+                    title="Data status"
+                    description="Where this page gets its data. Shared tools sync for the whole team. Personal ones sync only for you."
                     icon={<HeartPulse />}
                     right={
                       <Button asChild size="xs" variant="outline" className="focus-visible:ring-2 focus-visible:ring-zinc-900">
@@ -1973,12 +3002,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   <div className="min-w-0 space-y-2 border-b border-zinc-100 px-4 py-3">
                     <div className="flex h-2 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
                       {statusMix.down > 0 && <span className="h-full bg-red-500" style={{ width: `${(statusMix.down / snap.sources.length) * 100}%` }} />}
-                      {statusMix.partial > 0 && <span className="h-full bg-gold" style={{ width: `${(statusMix.partial / snap.sources.length) * 100}%` }} />}
+                      {statusMix.partial > 0 && <span className="h-full bg-amber-400" style={{ width: `${(statusMix.partial / snap.sources.length) * 100}%` }} />}
                       {statusMix.live > 0 && <span className="h-full bg-emerald-500" style={{ width: `${(statusMix.live / snap.sources.length) * 100}%` }} />}
                     </div>
                     <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-500">
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-500" />{statusMix.live} live</span>
-                      <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-gold" />{statusMix.partial} partial</span>
+                      <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-amber-400" />{statusMix.partial} partial</span>
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-red-500" />{statusMix.down} need action</span>
                       <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-200" />{statusMix.optional} optional</span>
                     </div>

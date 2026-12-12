@@ -82,7 +82,7 @@ export function LoginPage({ data }: { data: LoginData }) {
       title={`Sign in to ${data.brand} Cloud MCP`}
       sub={
         <>
-          Use your <span className="font-mono text-[13px] text-zinc-950">@{data.firstDomain}</span> account to authorize ChatGPT, Claude, or your coding agent.
+          Use your <span className="font-mono text-[13px] text-zinc-950">@{data.firstDomain}</span> email. First time? Ask an admin for an invite link.
         </>
       }
       topRight={
@@ -134,7 +134,7 @@ export function SignupPage({ data }: { data: SignupData }) {
             Your admin invited <span className="font-medium text-zinc-950">{data.email}</span>. Choose a password to finish setup.
           </>
         ) : (
-          <>Company accounts use verified @{data.firstDomain} invites so teammates stay isolated.</>
+          <>Company accounts use verified @{data.firstDomain} invites so your private inbox and DMs stay yours.</>
         )
       }
       topRight={
@@ -247,16 +247,42 @@ export function ResetExpiredPage({ data }: { data: ResetExpiredData }) {
 
 type AccessMode = "full" | "readonly" | "custom";
 
+const SCOPE_LABELS: Record<string, string> = {
+  "mcp:full": "Everything below",
+  "mcp:read": "Read all team tools",
+  "mcp:write": "Post and update in all team tools",
+  "pumble:read": "Read Pumble channels",
+  "pumble:write": "Post in Pumble as you",
+  "monday:read": "Read Monday boards",
+  "monday:write": "Update Monday items as you",
+  "wordpress:read": "Read WordPress pages",
+  "wordpress:write": "Edit WordPress pages as you",
+  "checkout:read": "Read Checkout pages and offers",
+  "checkout:write": "Edit Checkout offers as you",
+  "amare:read": "Read Amare Work chats",
+  "amare:write": "Send Amare Work messages as you",
+  "cms:read": "Read Zenith CMS pages",
+  "cms:write": "Edit Zenith CMS pages as you",
+  "composio:full": "Use your other connected apps",
+  "browser:full": "Use the cloud browser",
+  "sync:run": "Start a data sync",
+  offline_access: "Stay connected without signing in again",
+};
+
+function scopeLabel(scope: string): string {
+  return SCOPE_LABELS[scope] || scope.replace(/[:_]/g, " ");
+}
+
 function ChoiceCard({ value, title, hint, children }: { value: AccessMode; title: string; hint?: React.ReactNode; children: React.ReactNode }) {
   const id = `access-${value}`;
   return (
     <label
       htmlFor={id}
-      className="flex cursor-pointer items-start gap-3 px-3.5 py-3 transition-colors hover:bg-zinc-50 has-[[data-state=checked]]:bg-zinc-50/80 [&+&]:border-t [&+&]:border-zinc-100"
+      className="flex min-w-0 cursor-pointer items-start gap-3 rounded-lg border border-zinc-200 bg-white px-3.5 py-3 transition-colors hover:border-zinc-300 has-[[data-state=checked]]:border-zinc-900 has-[[data-state=checked]]:shadow-[0_0_0_1px_#18181b] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-zinc-900 has-[:focus-visible]:ring-offset-1"
     >
       <RadioGroupItem value={value} id={id} className="mt-0.5" />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex items-center gap-2 text-sm leading-5 font-medium text-zinc-950">
+        <span className="flex min-w-0 flex-wrap items-center gap-2 text-sm leading-5 font-medium text-zinc-950">
           {title}
           {hint}
         </span>
@@ -269,7 +295,7 @@ function ChoiceCard({ value, title, hint, children }: { value: AccessMode; title
 export function ConsentPage({ data }: { data: ConsentData }) {
   const [mode, setMode] = React.useState<AccessMode>("full");
   const [scopes, setScopes] = React.useState<Set<string>>(() => new Set(data.chosenScopes));
-  const [customOpen, setCustomOpen] = React.useState(false);
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
 
   const toggleScope = (s: string, on: boolean) => {
     setScopes((prev) => {
@@ -296,10 +322,10 @@ export function ConsentPage({ data }: { data: ConsentData }) {
           <ZenithMark size={44} className="rounded-[10px] shadow-xs" />
         </div>
       }
-      title={`Authorize ${data.clientName}`}
-      sub={`${data.clientName} wants to connect to ${data.brand} Cloud MCP.`}
+      title={`Let ${data.clientName} use ${data.brand} Cloud?`}
+      sub={`Pick how much ${data.clientName} can do. You can change this later.`}
     >
-      <div className="flex items-center gap-3 rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2.5">
+      <div className="flex min-w-0 items-center gap-3 rounded-lg border border-zinc-200 bg-zinc-50/70 px-3 py-2.5">
         <Avatar initials={data.user.initials} size={32} />
         <div className="min-w-0 flex-1">
           <p className="text-xs leading-4 text-zinc-500">Signed in as</p>
@@ -311,51 +337,58 @@ export function ConsentPage({ data }: { data: ConsentData }) {
         </Badge>
       </div>
 
-      <PostForm action="/authorize/decision" className="mt-5 grid gap-4">
+      <PostForm action="/authorize/decision" className="mt-5 grid min-w-0 gap-4">
         <Hidden name="handle" value={data.handle} />
         <Hidden name="accessMode" value={mode} />
         {[...scopes].map((s) => (
           <Hidden key={s} name="scope" value={s} />
         ))}
 
-        <Label className="text-[13px]">Choose access</Label>
-        <RadioGroup value={mode} onValueChange={(v) => setMode(v as AccessMode)} aria-label="Access mode" className="gap-4">
-          <div className="overflow-hidden rounded-lg border bg-white">
-            <ChoiceCard value="full" title="Full access" hint={<Badge variant="outline" className="font-normal">Recommended</Badge>}>
-              Read all 9 synced Zenith sources and take actions using only the personal logins you connect on Connections.
-            </ChoiceCard>
-            <ChoiceCard value="readonly" title="Read only">
-              Let {data.clientName} read briefs, search Pumble, Monday, CMS, WordPress, Checkout, and Klaviyo, with all write tools blocked.
-            </ChoiceCard>
-          </div>
+        <Label className="text-[13px]">What can {data.clientName} do?</Label>
+        <RadioGroup value={mode} onValueChange={(v) => setMode(v as AccessMode)} aria-label="Access level" className="min-w-0 gap-2.5">
+          <ChoiceCard value="full" title="Read and help" hint={<Badge variant="outline" className="font-normal">Recommended</Badge>}>
+            Reads team tools and, when you ask, posts or updates items as you.
+          </ChoiceCard>
+          <ChoiceCard value="readonly" title="Look only">
+            Reads information, never posts or changes anything.
+          </ChoiceCard>
 
-          <Collapsible open={customOpen || mode === "custom"} onOpenChange={setCustomOpen}>
-            <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950">
-              Customize individual scopes
-              <ChevronDown className={cn("size-3.5 transition-transform duration-200", (customOpen || mode === "custom") && "rotate-180")} />
+          <Collapsible open={advancedOpen || mode === "custom"} onOpenChange={setAdvancedOpen} className="min-w-0">
+            <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
+              Advanced (for developers)
+              <ChevronDown className={cn("size-3.5 transition-transform duration-200", (advancedOpen || mode === "custom") && "rotate-180")} />
             </CollapsibleTrigger>
             <CollapsibleContent>
-              <div className="mt-2.5 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
+              <div className="mt-2 min-w-0 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
                 <label htmlFor="access-custom" className="flex cursor-pointer items-center gap-2.5 text-[13px] font-medium text-zinc-950">
                   <RadioGroupItem value="custom" id="access-custom" />
-                  Use custom scopes below
+                  Pick exact permissions
                 </label>
-                <p className="mt-1.5 text-xs leading-[18px] text-zinc-500">Pick exact scopes. Leaving all unchecked defaults safely to read only.</p>
-                <div className="mt-3 grid grid-cols-1 gap-1.5 min-[420px]:grid-cols-2">
+                <p className="mt-1.5 text-xs leading-[18px] text-zinc-500">Leaving everything unchecked falls back to Look only.</p>
+                <div className="mt-3 grid min-w-0 grid-cols-1 gap-1.5 min-[420px]:grid-cols-2">
                   {data.allScopes.map((s) => {
                     const id = `scope-${s.replace(/[^a-z0-9]+/gi, "-")}`;
                     return (
                       <label
                         key={s}
                         htmlFor={id}
-                        className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-200 bg-white px-2 py-1.5 font-mono text-xs text-zinc-800 transition-colors hover:border-zinc-300 has-[[data-state=checked]]:border-zinc-300"
+                        className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md border border-zinc-200 bg-white px-2 py-1.5 transition-colors hover:border-zinc-300 has-[[data-state=checked]]:border-zinc-300"
                       >
-                        <Checkbox id={id} checked={scopes.has(s)} onCheckedChange={(c) => toggleScope(s, c === true)} />
-                        <span className="truncate">{s}</span>
+                        <Checkbox id={id} checked={scopes.has(s)} onCheckedChange={(c) => toggleScope(s, c === true)} className="mt-0.5" />
+                        <span className="flex min-w-0 flex-col">
+                          <span className="text-xs leading-4 text-zinc-900">{scopeLabel(s)}</span>
+                          <span className="truncate font-mono text-[10.5px] leading-4 text-zinc-400">{s}</span>
+                        </span>
                       </label>
                     );
                   })}
                 </div>
+                <p className="mt-3 flex min-w-0 items-center gap-1.5 text-[11.5px] text-zinc-500">
+                  <Lock className="size-3 shrink-0" />
+                  <span className="min-w-0 truncate">
+                    Sends you back to <span className="font-mono text-zinc-700">{data.redirectHost}</span>
+                  </span>
+                </p>
               </div>
             </CollapsibleContent>
           </Collapsible>
@@ -363,17 +396,14 @@ export function ConsentPage({ data }: { data: ConsentData }) {
 
         <div className="flex gap-2 pt-1">
           <SubmitButton name="decision" value="deny" variant="outline" size="lg" className="flex-1">
-            Deny
+            Don't allow
           </SubmitButton>
           <SubmitButton name="decision" value="approve" size="lg" className="flex-[2]">
-            Approve connection
+            Allow
           </SubmitButton>
         </div>
-        <p className="flex items-center justify-center gap-1.5 text-center text-[12.5px] text-zinc-400">
-          <Lock className="size-3.5 shrink-0" />
-          <span>
-            Redirects to <span className="font-mono text-zinc-600">{data.redirectHost}</span> after you decide
-          </span>
+        <p className="text-center text-[12.5px] leading-5 text-pretty text-zinc-500">
+          You'll go right back to {data.clientName}. You can remove access anytime on Connections.
         </p>
       </PostForm>
     </AuthLayout>

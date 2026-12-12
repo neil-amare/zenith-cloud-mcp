@@ -2,12 +2,15 @@ import type { VaultSummary } from "../shared/vault.js";
 import type { UserRecord } from "../shared/users.js";
 import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
 import {
+  BENCH,
   PORTAL_DATA_ELEMENT_ID,
   SERVICE_CATALOG,
   type BenchmarksData,
+  type ConnectedAppView,
   type ConnectionsData,
   type ConsentData,
   type IconId,
+  type LiveCountsView,
   type LiveSourceView,
   type LoginData,
   type MonitorData,
@@ -18,6 +21,7 @@ import {
   type ServiceView,
   type SetupData,
   type SignupData,
+  type TeamAdoptionView,
 } from "./portalData.js";
 import type { MonitorSnapshot } from "./monitorData.js";
 
@@ -215,7 +219,9 @@ export function renderSetupWizardPage(opts: {
   user: UserRecord | null;
   vault: VaultSummary[];
   googleOAuthReady: boolean;
+  liveCounts?: Partial<LiveCountsView>;
 }): Response {
+  const lc = opts.liveCounts || {};
   const data: SetupData = {
     page: "setup",
     brand: opts.brand,
@@ -223,8 +229,19 @@ export function renderSetupWizardPage(opts: {
     mcpUrl: opts.mcpUrl,
     user: opts.user ? portalUser(opts.user) : null,
     googleOAuthReady: opts.googleOAuthReady,
+    liveCounts: {
+      healthySources: lc.healthySources ?? 9,
+      totalSources: lc.totalSources ?? 9,
+      checkoutPages: lc.checkoutPages ?? Number(BENCH.checkoutPages),
+      checkoutOffers: lc.checkoutOffers ?? Number(BENCH.checkoutOffers),
+      cmsPages: lc.cmsPages ?? Number(BENCH.cmsPages),
+      cmsActive: lc.cmsActive ?? Number(BENCH.cmsActive),
+      klaviyoCampaigns: lc.klaviyoCampaigns ?? Number(BENCH.klaviyoCampaigns),
+      mondayItems: lc.mondayItems ?? Number(BENCH.mondayItems),
+      wpPages: lc.wpPages ?? Number(BENCH.wpPages),
+    },
   };
-  return pageShell(`Setup | ${opts.brand} Cloud MCP`, data);
+  return pageShell(`${opts.brand} Cloud MCP`, data);
 }
 
 type SyncStateLite = {
@@ -352,7 +369,10 @@ export function renderConnectionsPage(opts: {
   editingScope: "personal" | "workspace";
   vault: VaultSummary[];
   tokens: Array<{ id: string; label: string; token_prefix: string; created_at: string; last_used_at: string | null; revoked_at: string | null }>;
+  connectedApps?: ConnectedAppView[];
   teamUsers?: UserRecord[];
+  teamActivityByEmail?: Record<string, { lastActiveIso: string | null; weeklyCalls: number }>;
+  teamAdoption?: TeamAdoptionView | null;
   syncStates?: SyncStateLite[];
   googleOAuthReady: boolean;
   pumbleImportCode?: string;
@@ -456,18 +476,27 @@ export function renderConnectionsPage(opts: {
           ? { label: formatRelativeAge(t.last_used_at) || t.last_used_at.slice(0, 10), ph: formatPhTime(t.last_used_at) || t.last_used_at }
           : null,
       })),
+    connectedApps: opts.connectedApps || [],
     team:
       isAdmin && opts.teamUsers
-        ? opts.teamUsers.map((u) => ({
-            id: u.id,
-            name: u.name,
-            email: u.email,
-            initials: initials(u.name || u.email),
-            role: u.role,
-            status: u.status,
-            isSelf: u.id === opts.user.id,
-          }))
+        ? opts.teamUsers.map((u) => {
+            const act = opts.teamActivityByEmail?.[u.email.toLowerCase()];
+            const lastIso = act?.lastActiveIso || u.lastLoginAt || null;
+            return {
+              id: u.id,
+              name: u.name,
+              email: u.email,
+              initials: initials(u.name || u.email),
+              role: u.role,
+              status: u.status,
+              isSelf: u.id === opts.user.id,
+              lastActiveLabel: lastIso ? formatRelativeAge(lastIso) || lastIso.slice(0, 10) : null,
+              lastActivePh: lastIso ? formatPhTime(lastIso) : null,
+              weeklyCalls: act?.weeklyCalls ?? 0,
+            };
+          })
         : null,
+    teamAdoption: isAdmin ? (opts.teamAdoption ?? null) : null,
     reveal: opts.revealItem ? { kind: opts.revealItem.kind, label: opts.revealItem.label, value: opts.revealItem.value } : null,
     flash: opts.flash || null,
     error: opts.error || null,

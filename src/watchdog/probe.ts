@@ -1,0 +1,237 @@
+import type { ProbeCheckItem, ProbeVerdict } from "./types.js";
+
+export interface LiveProbeOutput {
+  verdict: ProbeVerdict;
+  httpStatus: number;
+  ttfbMs: number;
+  cacheStatus: string;
+  finalUrl: string;
+  checkoutLinks: string[];
+  tracking: {
+    gtm: boolean;
+    metaPixel: boolean;
+    plausible: boolean;
+    zenithTrack: boolean;
+    campaignState: string | null;
+  };
+  checks: ProbeCheckItem[];
+  errorText: string | null;
+}
+
+const PROBE_UA = "ZenithWatchdog/1.0 (+https://zenith-auth.zeian.cc)";
+
+export function extractCheckoutLinks(html: string, baseUrl: string, checkoutHosts: Set<string>): string[] {
+  const found = new Set<string>();
+  const attrRe = /(?:href|data-checkout-url|data-url|action)=["']([^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(html)) !== null) {
+    const raw = m[1].trim();
+    if (!raw || raw.startsWith("#") || raw.startsWith("javascript:") || raw.startsWith("mailto:")) continue;
+    try {
+      const parsed = new URL(raw, baseUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (checkoutHosts.has(host) || host.endsWith(".amaregroup.ph") || /^ck\./i.test(host)) {
+        parsed.hash = "";
+        for (const p of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
+          parsed.searchParams.delete(p);
+        }
+        found.add(parsed.toString());
+      }
+    } catch {}
+    if (found.size >= 40) break;
+  }
+  return [...found];
+}
+
+export function inspectHtmlSignals(html: string, source: string, url: string, checkoutHosts: Set<string>) {
+  const checkoutLinks = extractCheckoutLinks(html, url, checkoutHosts);
+  const gtm = /googletagmanager\.com\/gtm\.js|GTM-[A-Z0-9]{4,}/i.test(html);
+  const metaPixel = /connect\.facebook\.net\/.*fbevents\.js|fbq\s*\(/i.test(html);
+  const plausible = /plausible\.io\/js\/|data-domain=/i.test(html);
+  const zenithTrack = /zenith-track\.js|data-zs-config|zs-campaign-state/i.test(html);
+  const stateMatch = html.match(/name=["']zs-campaign-state["'][^>]*content=["']([^"']+)["']/i)
+    || html.match(/data-zs-campaign=["']([^"']+)["']/i);
+  const campaignState = stateMatch ? stateMatch[1].trim() : null;
+  const soft404 = /<title>[^<]*(404|not found|page not found)[^<]*<\/title>/i.test(html);
+  return {
+    checkoutLinks,
+    tracking: { gtm, metaPixel, plausible, zenithTrack, campaignState },
+    soft404,
+    isLandingPage: source === "cms" || source === "wordpress",
+  };
+}
+
+export async function runHttpProbe(args: {
+  url: string;
+  source: string;
+  kind: string;
+  campaignSlug?: string | null;
+  checkoutHosts: Set<string>;
+  knownCheckoutPaths: Set<string>;
+}): Promise<LiveProbeOutput> {
+  const started = Date.now();
+  const checks: ProbeCheckItem[] = [];
+  let httpStatus = 0;
+  let cacheStatus = "";
+  let finalUrl = args.url;
+  try {
+    const res = await fetch(args.url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": PROBE_UA,
+        Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const ttfbMs = Math.max(1, Date.now() - started);
+    httpStatus = res.status;
+    cacheStatus = (res.headers.get("cf-cache-status") || "").toUpperCase();
+    finalUrl = res.url || args.url;
+
+    if (httpStatus === 403) {
+      checks.push({ code: "probe_blocked", verdict: "blocked", severity: "warning", message: "Edge firewall blocked Watchdog probe (HTTP 403)." });
+      return {
+        verdict: "blocked",
+        httpStatus,
+        ttfbMs,
+        cacheStatus,
+        finalUrl,
+        checkoutLinks: [],
+        tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        checks,
+        errorText: "HTTP 403 probe blocked",
+      };
+    }
+
+    if (httpStatus >= 500 || httpStatus === 404 || httpStatus === 410) {
+      checks.push({ code: "http_error", verdict: "fail", severity: "critical", message: `Live page returned HTTP ${httpStatus}.` });
+      return {
+        verdict: "fail",
+        httpStatus,
+        ttfbMs,
+        cacheStatus,
+        finalUrl,
+        checkoutLinks: [],
+        tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        checks,
+        errorText: `HTTP ${httpStatus}`,
+      };
+    }
+
+    if (httpStatus >= 400) {
+      checks.push({ code: "http_warn", verdict: "warn", severity: "warning", message: `Unexpected HTTP ${httpStatus} response.` });
+    } else {
+      checks.push({ code: "http_ok", verdict: "pass", severity: "warning", message: `HTTP ${httpStatus} in ${ttfbMs} ms.` });
+    }
+
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const rawBody = await res.text();
+    const body = rawBody.slice(0, 512_000);
+
+    if (args.kind === "health_endpoint") {
+      let okJson = httpStatus === 200;
+      try {
+        const parsed = JSON.parse(body) as { ok?: boolean; status?: string };
+        if (parsed.ok === false || parsed.status === "error") okJson = false;
+      } catch {}
+      checks.push({
+        code: "health_json",
+        verdict: okJson ? "pass" : "fail",
+        severity: "critical",
+        message: okJson ? "Site health endpoint reported healthy." : "Site health endpoint reported unhealthy.",
+      });
+      return {
+        verdict: okJson ? "pass" : "fail",
+        httpStatus,
+        ttfbMs,
+        cacheStatus,
+        finalUrl,
+        checkoutLinks: [],
+        tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        checks,
+        errorText: okJson ? null : "Health endpoint failed",
+      };
+    }
+
+    if (ct.includes("text/html")) {
+      const signals = inspectHtmlSignals(body, args.source, finalUrl, args.checkoutHosts);
+      if (signals.soft404) {
+        checks.push({ code: "soft_404", verdict: "fail", severity: "critical", message: "Page returned HTTP 200 but title says 404 Not Found." });
+      }
+      if (ttfbMs > 1800) {
+        checks.push({ code: "slow_ttfb", verdict: "warn", severity: "warning", message: `Slow response time (${ttfbMs} ms).` });
+      }
+      if (args.kind === "landing_page") {
+        const anyTracking = signals.tracking.gtm || signals.tracking.metaPixel || signals.tracking.plausible || signals.tracking.zenithTrack;
+        checks.push({
+          code: "tracking_tags",
+          verdict: anyTracking ? "pass" : "warn",
+          severity: "warning",
+          message: anyTracking
+            ? `Tracking active (${[signals.tracking.gtm ? "GTM" : "", signals.tracking.metaPixel ? "Meta" : "", signals.tracking.plausible ? "Plausible" : "", signals.tracking.zenithTrack ? "Zenith" : ""].filter(Boolean).join(", ")}).`
+            : "No GTM, Meta Pixel, Plausible, or Zenith tracking tag detected in HTML.",
+        });
+        if (args.campaignSlug && signals.checkoutLinks.length === 0) {
+          checks.push({ code: "missing_checkout_cta", verdict: "warn", severity: "warning", message: `Active campaign page (${args.campaignSlug}) had no checkout links in initial HTML.` });
+        }
+      }
+      if (args.knownCheckoutPaths.size > 0 && signals.checkoutLinks.length > 0) {
+        const unmatched: string[] = [];
+        for (const link of signals.checkoutLinks) {
+          try {
+            const p = new URL(link).pathname.replace(/\/+$/, "").toLowerCase();
+            if (p && p !== "/" && !args.knownCheckoutPaths.has(p)) {
+              const slugPart = p.split("/").pop() || "";
+              if (slugPart && !args.knownCheckoutPaths.has(slugPart)) unmatched.push(link);
+            }
+          } catch {}
+        }
+        if (unmatched.length > 0 && unmatched.length === signals.checkoutLinks.length) {
+          checks.push({ code: "checkout_link_mismatch", verdict: "warn", severity: "warning", message: `${unmatched.length} checkout link(s) did not match synced Checkout pages.` });
+        } else if (signals.checkoutLinks.length > 0) {
+          checks.push({ code: "checkout_links_ok", verdict: "pass", severity: "warning", message: `${signals.checkoutLinks.length} checkout link(s) verified against synced inventory.` });
+        }
+      }
+      const hasFail = checks.some((c) => c.verdict === "fail");
+      const hasWarn = checks.some((c) => c.verdict === "warn");
+      return {
+        verdict: hasFail ? "fail" : hasWarn ? "warn" : "pass",
+        httpStatus,
+        ttfbMs,
+        cacheStatus,
+        finalUrl,
+        checkoutLinks: signals.checkoutLinks,
+        tracking: signals.tracking,
+        checks,
+        errorText: hasFail ? checks.find((c) => c.verdict === "fail")?.message || "Check failed" : null,
+      };
+    }
+
+    return {
+      verdict: httpStatus >= 400 ? "warn" : "pass",
+      httpStatus,
+      ttfbMs,
+      cacheStatus,
+      finalUrl,
+      checkoutLinks: [],
+      tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+      checks,
+      errorText: null,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    checks.push({ code: "fetch_error", verdict: "fail", severity: "critical", message: `Probe failed: ${msg.slice(0, 180)}` });
+    return {
+      verdict: "fail",
+      httpStatus: 0,
+      ttfbMs: Math.max(1, Date.now() - started),
+      cacheStatus: "",
+      finalUrl,
+      checkoutLinks: [],
+      tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+      checks,
+      errorText: msg.slice(0, 220),
+    };
+  }
+}

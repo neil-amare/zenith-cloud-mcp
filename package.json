@@ -11,7 +11,8 @@
     "dev:mcp": "wrangler dev -c wrangler.mcp.jsonc --port 8788",
     "deploy:auth": "npm run build:web && wrangler deploy -c wrangler.auth.jsonc",
     "deploy:mcp": "wrangler deploy -c wrangler.mcp.jsonc",
-    "deploy": "npm run deploy:auth && npm run deploy:mcp",
+    "deploy:watchdog": "wrangler deploy -c wrangler.watchdog.jsonc",
+    "deploy": "npm run deploy:watchdog && npm run deploy:auth && npm run deploy:mcp",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

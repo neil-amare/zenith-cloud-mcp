@@ -2,8 +2,10 @@ import * as React from "react";
 import { toast } from "sonner";
 import {
   ArrowUpRight,
+  Bot,
   ChevronDown,
   CircleAlert,
+  CircleCheck,
   Clock,
   Ellipsis,
   GripVertical,
@@ -14,6 +16,7 @@ import {
   Search,
   Shield,
   ShieldOff,
+  SquareTerminal,
   Trash2,
   UserCheck,
   UserX,
@@ -21,7 +24,7 @@ import {
   Zap,
 } from "lucide-react";
 
-import type { ConnectionsData, ServiceView, TeamMemberView, TokenView } from "../../../src/auth/portalData";
+import type { ConnectedAppView, ConnectionsData, ServiceView, TeamAdoptionView, TeamMemberView, TokenView } from "../../../src/auth/portalData";
 import { AppHeader, Avatar, SiteFooter } from "@/components/AppHeader";
 import { BrandTile } from "@/components/BrandIcons";
 import { CopyField, CopyIcon, useCopy } from "@/components/CopyField";
@@ -79,9 +82,9 @@ function StatusBadge({ state }: { state: ServiceView["state"] }) {
     );
   if (state === "shared")
     return (
-      <Badge variant="warning">
-        <StatusDot tone="warning" />
-        Shared read active
+      <Badge variant="success">
+        <StatusDot tone="success" />
+        Working (team access)
       </Badge>
     );
   return (
@@ -178,7 +181,9 @@ function BookmarkletGuide({ service, appUrl, snippet }: { service: string; appUr
   const ss = String(secs % 60).padStart(2, "0");
   const expired = secs <= 0;
   return (
-    <ol className="grid overflow-hidden rounded-lg border bg-white sm:grid-cols-3">
+    <div className="grid min-w-0 gap-2">
+    <p className="text-[12.5px] leading-5 text-zinc-500">Desktop Chrome/Edge only. Bookmark buttons don't work on phones.</p>
+    <ol className="grid min-w-0 overflow-hidden rounded-lg border bg-white sm:grid-cols-3">
       <li className="flex flex-col items-start gap-2 p-3.5">
         <StepTitle n={1}>Show bookmarks bar</StepTitle>
         <p className="text-[12.5px] leading-5 text-zinc-500">
@@ -219,6 +224,7 @@ function BookmarkletGuide({ service, appUrl, snippet }: { service: string; appUr
         </span>
       </li>
     </ol>
+    </div>
   );
 }
 
@@ -506,10 +512,10 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
       return (
         <div className="grid gap-4">
           {svc.state === "shared" && (
-            <Alert>
-              <CircleAlert />
+            <Alert variant="success">
+              <CircleCheck />
               <AlertDescription>
-                Klaviyo is already connected through the shared team vault. Your AI can read campaigns, flows, lists, and segments right now without adding a key.
+                Klaviyo already works through team logins. Your AI can read campaigns, flows, lists, and segments right now without adding a key.
               </AlertDescription>
             </Alert>
           )}
@@ -560,7 +566,7 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
 /* ------------------------------------------------------------------ */
 
 function vaultName(data: ConnectionsData) {
-  return data.editingScope === "workspace" ? "the shared workspace vault" : "your personal vault";
+  return data.editingScope === "workspace" ? "team logins" : "your account";
 }
 
 function DisconnectDialog({ data, svc, open, onOpenChange }: { data: ConnectionsData; svc: ServiceView; open: boolean; onOpenChange: (o: boolean) => void }) {
@@ -648,7 +654,19 @@ function PrimaryCta({ data, svc, onOpenManage }: { data: ConnectionsData; svc: S
   return null;
 }
 
-function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) {
+const UNLOCKS: Partial<Record<ServiceView["id"], string>> = {
+  google_workspace: "Lets your AI search your own Gmail and Drive. Only you can see them.",
+  amare_work_web: "Lets your AI read and reply in your own Amare Work chats.",
+  pumble: "Adds your own Pumble DMs on top of the shared team channels.",
+  monday: "Lets your AI update Monday items as you.",
+  zenith_cms: "Lets your AI publish Zenith CMS edits as you.",
+  wordpress: "Lets your AI publish WordPress edits as you.",
+  checkout: "Lets your AI edit Checkout offers and prices as you.",
+  klaviyo_amare: "Lets your AI edit Klaviyo templates and flows as you.",
+  github_amare: "Lets coding agents open pull requests and read repos.",
+};
+
+function ServiceRow({ data, svc, unlock }: { data: ConnectionsData; svc: ServiceView; unlock?: string }) {
   const [manageOpen, setManageOpen] = React.useState(() => svc.id === "amare_work_web" && data.smsPending);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const isConnected = svc.state === "connected";
@@ -657,16 +675,23 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
 
   return (
     <li id={`svc-${svc.id}`} className="scroll-mt-20">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3.5 sm:min-h-[68px] sm:flex-nowrap">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3.5 sm:min-h-[68px] sm:flex-nowrap">
         <BrandTile id={svc.id} size={32} fallbackLabel={svc.name} />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
             <h3 className="text-sm leading-5 font-medium whitespace-nowrap text-zinc-950">{svc.name}</h3>
             <StatusBadge state={svc.state} />
           </div>
-          <ServiceSubline svc={svc} />
+          {unlock ? (
+            <p className="text-[13px] leading-5 break-words text-zinc-500">
+              <span className="font-medium text-zinc-700">What this unlocks: </span>
+              {unlock}
+            </p>
+          ) : (
+            <ServiceSubline svc={svc} />
+          )}
         </div>
-        <div className="flex w-full shrink-0 items-center gap-1.5 pl-11 sm:w-auto sm:pl-0">
+        <div className="flex w-full min-w-0 shrink-0 flex-wrap items-center gap-1.5 pl-11 sm:w-auto sm:flex-nowrap sm:pl-0">
           <PrimaryCta data={data} svc={svc} onOpenManage={() => setManageOpen(true)} />
           {hasData && (
             <PostForm action="/connections/test" id={testFormId} className="hidden sm:block">
@@ -678,7 +703,7 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
             </PostForm>
           )}
           <Button type="button" size="sm" variant="outline" onClick={() => setManageOpen(true)} aria-haspopup="dialog">
-            {isConnected ? "Manage" : "Connect"}
+            {isConnected ? "Manage" : svc.state === "shared" ? "Use my login" : "Connect"}
           </Button>
           {hasData && (
             <DropdownMenu>
@@ -729,7 +754,7 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
                 <StatusBadge state={svc.state} />
               </div>
               <DialogDescription>{svc.blurb}</DialogDescription>
-              {data.editingScope === "workspace" && <p className="text-xs text-amber-700">Editing the shared workspace vault. Changes apply to every teammate.</p>}
+              {data.editingScope === "workspace" && <p className="text-xs text-amber-700">Editing team logins. Changes apply to every teammate.</p>}
             </div>
           </DialogHeader>
           <div className="px-5 py-5 sm:px-6">
@@ -739,7 +764,7 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-100 bg-zinc-50/60 px-5 py-4 sm:px-6">
               <div>
                 <p className="text-sm font-medium text-zinc-950">Disconnect {svc.name}</p>
-                <p className="text-[13px] text-zinc-500">Removes the saved credentials from this vault.</p>
+                <p className="text-[13px] text-zinc-500">Removes the saved login from {vaultName(data)}.</p>
               </div>
               <Button type="button" size="sm" variant="outline" className="border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700" onClick={() => setConfirmOpen(true)}>
                 Disconnect
@@ -753,23 +778,59 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
   );
 }
 
-function ServiceGroup({ title, hint, services, data }: { title: string; hint: string; services: ServiceView[]; data: ConnectionsData }) {
+function GroupHeading({ title, count, hint }: { title: string; count: number; hint: string }) {
+  return (
+    <div className="mb-2.5 flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
+      <h2 className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
+        {title}
+        <span className="font-normal text-zinc-400 tabular-nums">{count}</span>
+      </h2>
+      <span className="min-w-0 text-[13px] text-zinc-500">{hint}</span>
+    </div>
+  );
+}
+
+function ServiceList({ services, data, showUnlocks }: { services: ServiceView[]; data: ConnectionsData; showUnlocks?: boolean }) {
+  return (
+    <ul className="min-w-0 divide-y divide-zinc-100 overflow-hidden rounded-xl border bg-white shadow-xs">
+      {services.map((s) => (
+        <ServiceRow key={s.id} data={data} svc={s} unlock={showUnlocks ? UNLOCKS[s.id] : undefined} />
+      ))}
+    </ul>
+  );
+}
+
+function ServiceGroup({ title, hint, services, data, showUnlocks }: { title: string; hint: string; services: ServiceView[]; data: ConnectionsData; showUnlocks?: boolean }) {
   if (services.length === 0) return null;
   return (
-    <section className="mt-8">
-      <div className="mb-2.5 flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
-        <h2 className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
-          {title}
-          <span className="font-normal text-zinc-400 tabular-nums">{services.length}</span>
-        </h2>
-        <span className="text-[13px] text-zinc-500">{hint}</span>
-      </div>
-      <ul className="divide-y divide-zinc-100 overflow-hidden rounded-xl border bg-white shadow-xs">
-        {services.map((s) => (
-          <ServiceRow key={s.id} data={data} svc={s} />
-        ))}
-      </ul>
+    <section className="mt-8 min-w-0">
+      <GroupHeading title={title} count={services.length} hint={hint} />
+      <ServiceList services={services} data={data} showUnlocks={showUnlocks} />
     </section>
+  );
+}
+
+function DeveloperGroup({ services, data }: { services: ServiceView[]; data: ConnectionsData }) {
+  const [open, setOpen] = React.useState(false);
+  if (services.length === 0) return null;
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="mt-8 min-w-0">
+      <CollapsibleTrigger className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-zinc-300 bg-white/60 px-4 py-3 text-left outline-none hover:border-zinc-400 hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-offset-1">
+        <span className="min-w-0">
+          <span className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
+            Developer tools
+            <span className="font-normal text-zinc-400 tabular-nums">{services.length}</span>
+          </span>
+          <span className="block text-[13px] text-zinc-500">Optional. Only needed if you work with code repos.</span>
+        </span>
+        <ChevronDown className={cn("size-4 shrink-0 text-zinc-500 transition-transform duration-200", open && "rotate-180")} />
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="pt-2.5">
+          <ServiceList services={services} data={data} showUnlocks />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -792,11 +853,11 @@ function Toolbar({
 }) {
   const opts: Array<{ id: Filter; label: string }> = [
     { id: "all", label: "All" },
-    { id: "connected", label: "Connected" },
-    { id: "available", label: "Available" },
+    { id: "connected", label: "Working" },
+    { id: "available", label: "Optional" },
   ];
   return (
-    <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+    <div className="mt-6 flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
       <div className="relative w-full sm:max-w-[280px]">
         <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-400" />
         <Input
@@ -826,7 +887,7 @@ function Toolbar({
             aria-pressed={filter === o.id}
             onClick={() => setFilter(o.id)}
             className={cn(
-              "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-zinc-600 transition-[color,box-shadow] outline-none hover:text-zinc-950",
+              "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-zinc-600 transition-[color,box-shadow] outline-none hover:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900",
               filter === o.id && "bg-white text-zinc-950 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.06)]",
             )}
           >
@@ -852,7 +913,7 @@ const REVEAL_HINTS: Record<NonNullable<ConnectionsData["reveal"]>["kind"], strin
 function RevealCard({ reveal }: { reveal: NonNullable<ConnectionsData["reveal"]> }) {
   const Icon = reveal.kind === "token" ? KeyRound : Link2;
   return (
-    <div role="status" className="mt-5 grid gap-3 rounded-xl border border-amber-200/80 bg-white p-4 shadow-[0_0_0_4px_rgba(232,195,74,0.12)]">
+    <div role="status" className="mt-5 grid min-w-0 gap-3 rounded-xl border border-zinc-300 bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_-12px_rgba(0,0,0,0.10)]">
       <div className="flex items-start gap-3">
         <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-gold">
           <Icon className="size-4" />
@@ -905,9 +966,9 @@ function TokenRow({ token }: { token: TokenView }) {
   return (
     <tr>
       <td className="px-3 py-2.5 sm:px-4">
-        <span className="flex items-center gap-2.5 font-medium whitespace-nowrap text-zinc-950">
+        <span className="flex min-w-0 items-center gap-2.5 font-medium text-zinc-950">
           <BrandTile id="terminal" size={22} />
-          {token.label}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{token.label}</span>
         </span>
       </td>
       <td className="hidden px-3 py-2.5 sm:px-4 min-[480px]:table-cell">
@@ -925,18 +986,18 @@ function TokenRow({ token }: { token: TokenView }) {
   );
 }
 
-function TokensSection({ data }: { data: ConnectionsData }) {
+function TokensBlock({ data }: { data: ConnectionsData }) {
   return (
-    <section className="mt-8">
-      <div className="mb-2.5 flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
-        <h2 className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
+    <div className="grid min-w-0 gap-2">
+      <div className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
+        <p className="inline-flex items-baseline gap-2 text-[13px] font-medium text-zinc-950">
           Personal API tokens
           {data.tokens.length > 0 && <span className="font-normal text-zinc-400 tabular-nums">{data.tokens.length}</span>}
-        </h2>
-        <span className="text-[13px] text-zinc-500">For coding agents. ChatGPT and Claude web sign in with OAuth.</span>
+        </p>
+        <span className="text-[12.5px] text-zinc-500">ChatGPT and Claude on the web sign in without a token.</span>
       </div>
-      <div className="overflow-hidden rounded-xl border bg-white shadow-xs">
-        <PostForm action="/tokens/create" className="flex flex-wrap items-center gap-2 border-b border-zinc-100 px-4 py-3">
+      <div className="min-w-0 overflow-hidden rounded-lg border bg-white">
+        <PostForm action="/tokens/create" className="flex min-w-0 flex-wrap items-center gap-2 border-b border-zinc-100 px-3 py-2.5 sm:px-4">
           <KeyRound className="hidden size-4 text-zinc-400 sm:block" />
           <Input name="label" type="text" placeholder="Device label, e.g. macbook-codex" required aria-label="Token label" className="h-8 min-w-0 flex-1 basis-48" />
           <SubmitButton size="sm">Create token</SubmitButton>
@@ -946,10 +1007,10 @@ function TokensSection({ data }: { data: ConnectionsData }) {
             <table className="w-full border-collapse text-[13.5px]">
               <thead>
                 <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500">
-                  <th className="px-3 py-2 sm:px-4 font-medium">Label</th>
-                  <th className="hidden px-3 py-2 sm:px-4 font-medium min-[480px]:table-cell">Prefix</th>
-                  <th className="hidden px-3 py-2 sm:px-4 font-medium sm:table-cell">Created</th>
-                  <th className="px-3 py-2 sm:px-4 font-medium">Last used</th>
+                  <th className="px-3 py-2 font-medium sm:px-4">Label</th>
+                  <th className="hidden px-3 py-2 font-medium min-[480px]:table-cell sm:px-4">Prefix</th>
+                  <th className="hidden px-3 py-2 font-medium sm:table-cell sm:px-4">Created</th>
+                  <th className="px-3 py-2 font-medium sm:px-4">Last used</th>
                   <th className="px-3 py-2 sm:px-4">
                     <span className="sr-only">Action</span>
                   </th>
@@ -966,6 +1027,121 @@ function TokensSection({ data }: { data: ConnectionsData }) {
           <p className="px-4 py-3.5 text-[13px] text-zinc-500">No personal tokens yet. Create one above for Codex, Claude Code, or Cursor.</p>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Raw endpoint URL and API tokens, folded away so marketers never see them. Content stays mounted so #connMcpUrl always exists. */
+function CodingAgentsCard({ data, showTokens }: { data: ConnectionsData; showTokens: boolean }) {
+  const [open, setOpen] = React.useState(() => data.reveal?.kind === "token");
+  const panelId = React.useId();
+  return (
+    <section className="mt-8 min-w-0 overflow-hidden rounded-xl border bg-white shadow-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left outline-none hover:bg-zinc-50/70 focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-inset"
+      >
+        <span className="flex min-w-0 items-center gap-3">
+          <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-zinc-50 text-zinc-600">
+            <SquareTerminal className="size-4" />
+          </span>
+          <span className="min-w-0">
+            <span className="block text-sm leading-5 font-semibold text-zinc-950">For coding agents</span>
+            <span className="block text-[13px] leading-5 text-zinc-500">Server address and tokens for Codex, Claude Code, or Cursor. Most teammates can skip this.</span>
+          </span>
+        </span>
+        <ChevronDown className={cn("size-4 shrink-0 text-zinc-500 transition-transform duration-200", open && "rotate-180")} />
+      </button>
+      <div id={panelId} hidden={!open} className="grid min-w-0 gap-5 border-t border-zinc-100 px-4 py-4">
+        <div className="grid min-w-0 gap-2">
+          <p className="text-[13px] font-medium text-zinc-950">Server address</p>
+          <EndpointChip mcpUrl={data.mcpUrl} />
+        </div>
+        {showTokens && <TokensBlock data={data} />}
+      </div>
+    </section>
+  );
+}
+
+const ACCESS_LABEL: Record<ConnectedAppView["accessMode"], string> = {
+  full: "Read & help",
+  readonly: "Look only",
+  custom: "Custom access",
+};
+
+function RemoveAppDialog({ app, open, onOpenChange }: { app: ConnectedAppView; open: boolean; onOpenChange: (o: boolean) => void }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[420px]">
+        <DialogHeader>
+          <div className="mb-2 inline-flex size-10 items-center justify-center rounded-full bg-red-50 text-red-600">
+            <Trash2 className="size-[18px]" />
+          </div>
+          <DialogTitle>Remove {app.name}?</DialogTitle>
+          <DialogDescription>{app.name} loses access to your team tools right away. You can connect it again any time.</DialogDescription>
+        </DialogHeader>
+        <PostForm action="/connections/apps/revoke">
+          <Hidden name="grantId" value={app.grantId} />
+          <DialogFooter className="mt-2">
+            <DialogClose asChild>
+              <Button type="button" variant="outline">
+                Cancel
+              </Button>
+            </DialogClose>
+            <SubmitButton variant="destructive">Remove</SubmitButton>
+          </DialogFooter>
+        </PostForm>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ConnectedAppRow({ app }: { app: ConnectedAppView }) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <li className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+      <BrandTile id={app.icon} size={32} fallbackLabel={app.name} />
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <p className="truncate text-sm leading-5 font-medium text-zinc-950">{app.name}</p>
+          <Badge variant={app.accessMode === "readonly" ? "secondary" : "success"}>
+            {app.accessMode !== "readonly" && <StatusDot tone="success" />}
+            {ACCESS_LABEL[app.accessMode]}
+          </Badge>
+        </div>
+        <p className="truncate text-[13px] leading-5 text-zinc-500">Connected {app.createdDate}</p>
+      </div>
+      <Button type="button" size="sm" variant="ghost-destructive" onClick={() => setOpen(true)} className="ml-auto shrink-0 focus-visible:ring-2 focus-visible:ring-red-500/40">
+        Remove
+      </Button>
+      <RemoveAppDialog app={app} open={open} onOpenChange={setOpen} />
+    </li>
+  );
+}
+
+function ConnectedAppsSection({ apps }: { apps: ConnectedAppView[] }) {
+  return (
+    <section className="mt-8 min-w-0">
+      <GroupHeading title="Connected AI apps" count={apps.length} hint="Apps you allowed to use your account. Remove any you don't use." />
+      {apps.length > 0 ? (
+        <ul className="min-w-0 divide-y divide-zinc-100 overflow-hidden rounded-xl border bg-white shadow-xs">
+          {apps.map((a) => (
+            <ConnectedAppRow key={a.grantId} app={a} />
+          ))}
+        </ul>
+      ) : (
+        <div className="flex min-w-0 items-center gap-3 rounded-xl border border-dashed border-zinc-300 bg-white/60 px-4 py-3.5">
+          <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-zinc-50 text-zinc-500">
+            <Bot className="size-4" />
+          </span>
+          <p className="min-w-0 text-[13px] leading-5 text-zinc-500">
+            No AI apps connected yet. Follow the <a href="/setup" className="font-medium text-zinc-950 underline decoration-zinc-300 underline-offset-4 outline-none hover:decoration-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900">setup guide</a> to add ChatGPT or Claude.
+          </p>
+        </div>
+      )}
     </section>
   );
 }
@@ -1063,41 +1239,87 @@ function MemberActions({ member }: { member: TeamMemberView }) {
   );
 }
 
-function TeamSection({ team }: { team: TeamMemberView[] }) {
+function AdoptionSummary({ adoption }: { adoption: TeamAdoptionView }) {
+  const pct = adoption.totalActiveMembers > 0 ? Math.round((adoption.activeThisWeek / adoption.totalActiveMembers) * 100) : 0;
+  return (
+    <div className="mt-6 grid min-w-0 gap-3 sm:grid-cols-2">
+      <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
+        <p className="text-xs font-medium text-zinc-500">Active this week</p>
+        <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">
+          {adoption.activeThisWeek}
+          <span className="ml-1 text-base font-medium text-zinc-400">of {adoption.totalActiveMembers}</span>
+        </p>
+        <div role="img" aria-label={`${pct}% of teammates active this week`} className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+          <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+      <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
+        <p className="text-xs font-medium text-zinc-500">AI queries this week</p>
+        <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">{adoption.weeklyToolCalls.toLocaleString()}</p>
+        <p className="mt-3 truncate text-[12.5px] text-zinc-500">Across the whole team, all connected AI apps.</p>
+      </div>
+    </div>
+  );
+}
+
+function TeamSection({ team, adoption }: { team: TeamMemberView[]; adoption: TeamAdoptionView | null }) {
   const [role, setRole] = React.useState<"member" | "admin">("member");
   return (
-    <section className="mt-8">
-      <div className="mb-2.5 flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
-        <h2 className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
-          Members
-          <span className="font-normal text-zinc-400 tabular-nums">{team.length}</span>
-        </h2>
-        <span className="text-[13px] text-zinc-500">Disabling a teammate revokes their sessions, API tokens, and OAuth grants.</span>
-      </div>
-      <div className="overflow-hidden rounded-xl border bg-white shadow-xs">
-        <PostForm action="/admin/users/invite-link" className="flex flex-wrap items-center gap-2 border-b border-zinc-100 px-4 py-3">
-          <Mail className="hidden size-4 text-zinc-400 sm:block" />
-          <Input type="email" name="email" placeholder="teammate@amaregroup.ph" required aria-label="Teammate email" className="h-8 min-w-0 flex-1 basis-52" />
-          <Hidden name="role" value={role} />
-          <Select value={role} onValueChange={(v) => setRole(v as "member" | "admin")}>
-            <SelectTrigger size="sm" aria-label="Role" className="w-[112px]">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="member">Member</SelectItem>
-              <SelectItem value="admin">Admin</SelectItem>
-            </SelectContent>
-          </Select>
-          <SubmitButton size="sm">Generate invite link</SubmitButton>
-        </PostForm>
-        <div className="relative overflow-x-auto">
-          <table className="w-full min-w-[480px] border-collapse text-[13.5px]">
+    <>
+      {adoption && <AdoptionSummary adoption={adoption} />}
+      <section className="mt-8 min-w-0">
+        <div className="mb-2.5 flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
+          <h2 className="inline-flex items-baseline gap-2 text-sm leading-5 font-semibold text-zinc-950">
+            Members
+            <span className="font-normal text-zinc-400 tabular-nums">{team.length}</span>
+          </h2>
+          <span className="min-w-0 text-[13px] text-zinc-500">Disabling a teammate signs them out and removes their tokens and AI apps.</span>
+        </div>
+        <div className="min-w-0 overflow-hidden rounded-xl border bg-white shadow-xs">
+          <PostForm action="/admin/users/invite-link" className="flex min-w-0 flex-wrap items-center gap-2 border-b border-zinc-100 px-4 py-3">
+            <Mail className="hidden size-4 text-zinc-400 sm:block" />
+            <Input type="email" name="email" placeholder="teammate@amaregroup.ph" required aria-label="Teammate email" className="h-8 min-w-0 flex-1 basis-52" />
+            <Hidden name="role" value={role} />
+            <Select value={role} onValueChange={(v) => setRole(v as "member" | "admin")}>
+              <SelectTrigger size="sm" aria-label="Role" className="w-[112px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                <SelectItem value="member">Member</SelectItem>
+                <SelectItem value="admin">Admin</SelectItem>
+              </SelectContent>
+            </Select>
+            <SubmitButton size="sm">Generate invite link</SubmitButton>
+          </PostForm>
+          <ul className="divide-y divide-zinc-100 md:hidden">
+            {team.map((u) => (
+              <li key={`m-${u.id}`} className="flex min-w-0 items-start gap-2.5 px-4 py-3">
+                <Avatar initials={u.initials} size={32} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[13.5px] leading-[18px] font-medium text-zinc-950">{u.name || u.email.split("@")[0]}</span>
+                    <RoleBadge role={u.role} />
+                    <MemberStatusBadge status={u.status} />
+                  </div>
+                  <div className="truncate font-mono text-xs text-zinc-500">{u.email}</div>
+                  <div className="mt-1 flex min-w-0 flex-wrap gap-x-3 text-xs text-zinc-500">
+                    <span className="truncate">Last active {u.lastActiveLabel || "never"}</span>
+                    <span className="tabular-nums">{(u.weeklyCalls ?? 0).toLocaleString()} queries this week</span>
+                  </div>
+                </div>
+                <div className="shrink-0">{u.isSelf ? <span className="pr-1 text-[13px] text-zinc-400">You</span> : <MemberActions member={u} />}</div>
+              </li>
+            ))}
+          </ul>
+          <table className="hidden w-full table-fixed border-collapse text-[13.5px] md:table">
             <thead>
               <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500">
                 <th className="px-4 py-2 font-medium">Member</th>
-                <th className="px-4 py-2 font-medium">Role</th>
-                <th className="px-4 py-2 font-medium">Status</th>
-                <th className="px-4 py-2">
+                <th className="w-[96px] px-3 py-2 font-medium">Role</th>
+                <th className="w-[104px] px-3 py-2 font-medium">Status</th>
+                <th className="w-[128px] px-3 py-2 font-medium">Last active</th>
+                <th className="w-[96px] px-3 py-2 text-right font-medium">This week</th>
+                <th className="w-[64px] px-3 py-2">
                   <span className="sr-only">Actions</span>
                 </th>
               </tr>
@@ -1106,46 +1328,62 @@ function TeamSection({ team }: { team: TeamMemberView[] }) {
               {team.map((u) => (
                 <tr key={u.id}>
                   <td className="px-4 py-2.5">
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <Avatar initials={u.initials} size={32} />
                       <div className="min-w-0">
-                        <div className="leading-[18px] font-medium text-zinc-950">{u.name || u.email.split("@")[0]}</div>
+                        <div className="truncate leading-[18px] font-medium text-zinc-950">{u.name || u.email.split("@")[0]}</div>
                         <div className="truncate font-mono text-xs text-zinc-500">{u.email}</div>
                       </div>
                     </div>
                   </td>
-                  <td className="px-4 py-2.5">
-                    {u.role === "admin" ? (
-                      <Badge variant="outline">
-                        <Shield className="text-gold" />
-                        Admin
-                      </Badge>
+                  <td className="px-3 py-2.5">
+                    <RoleBadge role={u.role} />
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <MemberStatusBadge status={u.status} />
+                  </td>
+                  <td className="px-3 py-2.5 text-[13px] text-zinc-600">
+                    {u.lastActiveLabel && u.lastActivePh ? (
+                      <PhTime label={u.lastActiveLabel} ph={u.lastActivePh} className="block truncate" />
                     ) : (
-                      <Badge variant="secondary">Member</Badge>
+                      <span className="block truncate text-zinc-400">{u.lastActiveLabel || "Never"}</span>
                     )}
                   </td>
-                  <td className="px-4 py-2.5">
-                    {u.status === "active" ? (
-                      <Badge variant="success">
-                        <StatusDot tone="success" />
-                        Active
-                      </Badge>
-                    ) : (
-                      <Badge variant="destructive">
-                        <StatusDot tone="destructive" />
-                        Disabled
-                      </Badge>
-                    )}
-                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono text-[13px] text-zinc-700 tabular-nums">{(u.weeklyCalls ?? 0).toLocaleString()}</td>
                   <td className="px-3 py-2.5 text-right">{u.isSelf ? <span className="pr-1 text-[13px] text-zinc-400">You</span> : <MemberActions member={u} />}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-      </div>
-      <p className="mt-2.5 text-[13px] text-zinc-500">Invite links are single use, locked to an @amaregroup.ph email, and expire after 7 days. Send them on Pumble.</p>
-    </section>
+        <p className="mt-2.5 text-[13px] text-zinc-500">Invite links work once, only for the @amaregroup.ph email you typed, and expire after 7 days. Send them on Pumble.</p>
+      </section>
+    </>
+  );
+}
+
+function RoleBadge({ role }: { role: TeamMemberView["role"] }) {
+  return role === "admin" ? (
+    <Badge variant="outline">
+      <Shield className="text-zinc-700" />
+      Admin
+    </Badge>
+  ) : (
+    <Badge variant="secondary">Member</Badge>
+  );
+}
+
+function MemberStatusBadge({ status }: { status: TeamMemberView["status"] }) {
+  return status === "active" ? (
+    <Badge variant="success">
+      <StatusDot tone="success" />
+      Active
+    </Badge>
+  ) : (
+    <Badge variant="destructive">
+      <StatusDot tone="destructive" />
+      Disabled
+    </Badge>
   );
 }
 
@@ -1180,11 +1418,11 @@ function ScopeTabs({ data }: { data: ConnectionsData }) {
   if (data.user.role !== "admin") return <div className="mt-5 border-b border-zinc-200" />;
   const tabs = [
     { id: "personal", href: "/connections?scope=personal", label: "My connections" },
-    { id: "workspace", href: "/connections?scope=workspace", label: "Shared workspace" },
+    { id: "workspace", href: "/connections?scope=workspace", label: "Team logins" },
     { id: "team", href: "/connections?scope=team", label: "Team", count: data.team?.length },
   ] as const;
   return (
-    <nav aria-label="Vault scope" className="mt-5 flex gap-6 overflow-x-auto border-b border-zinc-200">
+    <nav aria-label="Connection scope" className="mt-5 flex min-w-0 gap-6 overflow-x-auto border-b border-zinc-200">
       {tabs.map((t) => {
         const active = data.activeTab === t.id;
         return (
@@ -1193,7 +1431,7 @@ function ScopeTabs({ data }: { data: ConnectionsData }) {
             href={t.href}
             aria-current={active ? "page" : undefined}
             className={cn(
-              "-mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent py-2.5 text-[13.5px] whitespace-nowrap text-zinc-500 transition-colors outline-none hover:text-zinc-950 focus-visible:text-zinc-950",
+              "-mb-px inline-flex items-center gap-1.5 rounded-t-sm border-b-2 border-transparent py-2.5 text-[13.5px] whitespace-nowrap text-zinc-500 transition-colors outline-none hover:text-zinc-950 focus-visible:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-inset",
               active && "border-zinc-950 font-medium text-zinc-950",
             )}
           >
@@ -1216,35 +1454,32 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
     consumeQueryParams(["flash", "error", "reveal"]);
   }, [data.flash, data.error]);
 
-  const connected = data.services.filter((s) => s.state === "connected");
-  const readyShared = data.services.filter((s) => s.state === "shared");
-  const needsPersonal = data.services.filter((s) => s.state === "missing" && s.id !== "github_amare");
+  const working = data.services.filter((s) => s.state === "connected" || s.state === "shared");
+  const optional = data.services.filter((s) => s.state === "missing" && s.id !== "github_amare");
   const developerTools = data.services.filter((s) => s.state === "missing" && s.id === "github_amare");
   const q = query.trim().toLowerCase();
   const matches = (s: ServiceView) => !q || s.name.toLowerCase().includes(q) || s.id.replace(/_/g, " ").includes(q);
-  const shownNeeds = filter === "connected" ? [] : needsPersonal.filter(matches);
-  const shownShared = filter === "connected" ? [] : readyShared.filter(matches);
+  const shownWorking = filter === "available" ? [] : working.filter(matches);
+  const shownOptional = filter === "connected" ? [] : optional.filter(matches);
   const shownDev = filter === "connected" ? [] : developerTools.filter(matches);
-  const shownConnected = filter === "available" ? [] : connected.filter(matches);
-  const availableCount = readyShared.length + needsPersonal.length + developerTools.length;
   const isTeam = data.activeTab === "team";
+  const isPersonal = data.activeTab === "personal";
 
   const sub =
     data.activeTab === "workspace"
-      ? `Shared company vault. Credentials saved here power background sync and shared reads for every teammate on ${data.brand}.`
+      ? `Team logins power background sync and shared reads for every teammate on ${data.brand}. Changes here apply to everyone.`
       : isTeam
-        ? "Invite teammates, issue 1-time reset links, and manage access."
-        : `${connected.length + readyShared.length} ready to use, ${needsPersonal.length} optional personal sign-ins. All logins stay encrypted.`;
+        ? "Invite teammates, send 1-time reset links, and see who is using AI this week."
+        : working.length > 0
+          ? `${working.length} tools already work for you. Connecting your own login is optional.`
+          : "Connect a tool to get started. All logins stay encrypted.";
 
   return (
     <>
       <AppHeader brand={data.brand} active="connections" user={data.user} mcpUrl={data.mcpUrl} />
-      <main id="main" className="shell">
-        <section className="pt-10">
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">{isTeam ? "Team" : "Connections"}</h1>
-            <EndpointChip mcpUrl={data.mcpUrl} />
-          </div>
+      <main id="main" className="shell min-w-0">
+        <section className="min-w-0 pt-10">
+          <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">{isTeam ? "Team" : "Connections"}</h1>
           <p className="mt-1 max-w-[70ch] text-sm leading-[22px] text-zinc-500">{sub}</p>
           <ScopeTabs data={data} />
           {data.error && (
@@ -1258,7 +1493,7 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
 
         {isTeam ? (
           data.team ? (
-            <TeamSection team={data.team} />
+            <TeamSection team={data.team} adoption={data.teamAdoption} />
           ) : null
         ) : (
           <>
@@ -1267,16 +1502,26 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
               setQuery={setQuery}
               filter={filter}
               setFilter={setFilter}
-              counts={{ all: data.services.length, connected: connected.length, available: availableCount }}
+              counts={{ all: data.services.length, connected: working.length, available: optional.length + developerTools.length }}
             />
-            <ServiceGroup title="Connect your account" hint="Simple sign-ins for your own inbox, DMs, or work account." services={shownNeeds} data={data} />
-            <ServiceGroup title="Ready via shared team access" hint="Already working for reads. Connect your own login only if you publish edits." services={shownShared} data={data} />
-            <ServiceGroup title="Connected" hint="Test live to verify a session. Manage to update or disconnect." services={shownConnected} data={data} />
-            <ServiceGroup title="Developer tools" hint="Optional. Only needed if you work with code repos." services={shownDev} data={data} />
-            {shownNeeds.length === 0 && shownShared.length === 0 && shownConnected.length === 0 && shownDev.length === 0 && (
+            <ServiceGroup
+              title="Already working for you"
+              hint={data.activeTab === "workspace" ? "Saved team logins every teammate uses." : "Nothing to set up. Your AI can use these right now."}
+              services={shownWorking}
+              data={data}
+            />
+            <ServiceGroup
+              title="Optional: connect your own"
+              hint="Only if you want your own inbox, DMs, or to publish as you."
+              services={shownOptional}
+              data={data}
+              showUnlocks
+            />
+            <DeveloperGroup services={shownDev} data={data} />
+            {shownWorking.length === 0 && shownOptional.length === 0 && shownDev.length === 0 && (
               <div className="mt-8 flex flex-col items-center gap-2 rounded-xl border border-dashed border-zinc-300 px-6 py-10 text-center">
                 <p className="text-sm font-medium text-zinc-950">{q ? `No services match "${query.trim()}"` : "Nothing here yet"}</p>
-                <p className="text-[13px] text-zinc-500">{filter === "connected" ? "Connect a service from the Available list." : "Try another name or filter."}</p>
+                <p className="text-[13px] text-zinc-500">Try another name or filter.</p>
                 <Button
                   type="button"
                   size="sm"
@@ -1291,9 +1536,11 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
                 </Button>
               </div>
             )}
-            {data.activeTab === "personal" && <TokensSection data={data} />}
+            {isPersonal && <ConnectedAppsSection apps={data.connectedApps || []} />}
           </>
         )}
+
+        <CodingAgentsCard data={data} showTokens={isPersonal} />
 
         <SiteFooter brand={data.brand} />
       </main>

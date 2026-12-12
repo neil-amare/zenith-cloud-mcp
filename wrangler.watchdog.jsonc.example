@@ -1,0 +1,46 @@
+{
+  "name": "zenith-watchdog",
+  "account_id": "REPLACE_WITH_CLOUDFLARE_ACCOUNT_ID",
+  "main": "src/watchdog/index.ts",
+  "compatibility_date": "2026-10-27",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "vars": {
+    "BRAND_NAME": "Zenith",
+    "CMS_ORIGIN": "https://promo.tryzenith.ph",
+    "WP_ORIGIN": "https://lp.tryzenith.ph",
+    "CHECKOUT_HOSTS": "ck.tryzenith.ph,app.amaregroup.ph,checkout.tryzenith.ph"
+  },
+  "d1_databases": [
+    {
+      "binding": "HEALTH_DB",
+      "database_name": "zenith-watchdog",
+      "database_id": "REPLACE_WITH_WATCHDOG_D1_ID",
+      "migrations_dir": "migrations-watchdog"
+    },
+    {
+      "binding": "SYNC_DB",
+      "database_name": "zenith-cloud-mcp",
+      "database_id": "REPLACE_WITH_SYNC_D1_ID"
+    }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "WATCH_HTTP", "queue": "zenith-watch-http" }
+    ],
+    "consumers": [
+      {
+        "queue": "zenith-watch-http",
+        "max_batch_size": 5,
+        "max_batch_timeout": 3,
+        "max_retries": 2,
+        "max_concurrency": 6,
+        "dead_letter_queue": "zenith-watch-dlq"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": ["*/2 * * * *"]
+  }
+}

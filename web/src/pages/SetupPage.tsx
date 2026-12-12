@@ -1,17 +1,20 @@
 import * as React from "react";
-import { ArrowRight, Clock, Lock, MessageSquare, Terminal } from "lucide-react";
+import { Activity, ArrowRight, CalendarDays, Check, Info, Lock, MessageSquare, PenLine, ShieldCheck, Terminal, X } from "lucide-react";
 
-import { MEASURED_AT_PH, VERIFY_PASSING } from "../../../src/auth/benchmarks";
-import { BENCH, type IconId, type SetupData } from "../../../src/auth/portalData";
+import type { IconId, SetupData } from "../../../src/auth/portalData";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { BrandTile } from "@/components/BrandIcons";
 import { CopyField, CopyIcon, useCopy } from "@/components/CopyField";
 import { SectionHead } from "@/components/SectionHead";
+import { StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
+const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
+const CARD = "rounded-xl border bg-white shadow-xs";
 const FIRST_PROMPT = "Give me today's Zenith brief in Philippine time.";
+const num = new Intl.NumberFormat("en-US");
 
 function agentPrompt(brand: string, mcpUrl: string, issuer: string): string {
   return [
@@ -35,45 +38,60 @@ function installCommands(issuer: string) {
   };
 }
 
-const METRICS = [
-  { value: BENCH.briefWarmMs, label: "Warm brief read" },
-  { value: BENCH.tokensPerBrief, label: "Tokens per catch-up" },
-  { value: "9", label: "Live sources" },
-  { value: "0", label: "AI tokens spent on sync" },
-];
-
 function Hero({ data }: { data: SetupData }) {
-  const { copied, copy } = useCopy(data.mcpUrl, "MCP URL");
+  const lc = data.liveCounts;
+  const stats = [
+    { value: "Seconds, not 90 sec", note: "Cloud prepares the data ahead of time" },
+    { value: `All ${num.format(lc.checkoutPages)} checkout pages, not 20`, note: "Every page, every offer, every split test" },
+    { value: "18x lighter on your chat", note: "More questions before a chat gets slow" },
+    { value: "Nothing to install", note: "Paste one link and sign in" },
+  ];
   return (
     <section className="pt-12 sm:pt-[72px]">
-      <h1 className="max-w-[15em] text-[32px] leading-[1.1] font-semibold tracking-[-0.035em] text-balance text-zinc-950 sm:text-[40px]">
-        Your AI already knows what is happening in {data.brand}.
+      <span className="inline-flex max-w-full items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[12.5px] leading-5 text-zinc-600 shadow-xs">
+        <StatusDot tone={lc.healthySources === lc.totalSources ? "success" : "muted"} />
+        <span className="min-w-0 tabular-nums">
+          {lc.healthySources} of {lc.totalSources} sources live right now
+        </span>
+      </span>
+      <h1 className="mt-5 max-w-[17em] text-[32px] leading-[1.1] font-semibold tracking-[-0.035em] text-balance text-zinc-950 sm:text-[44px] sm:leading-[1.05]">
+        Ask your AI anything about {data.brand}. Get the whole answer in seconds.
       </h1>
-      <p className="mt-4 max-w-[37em] text-base leading-[26px] text-zinc-500">
-        Pumble, Monday, Zenith CMS, WordPress, Checkout, Klaviyo, Amare Work, Gmail, and Drive stay synced in the background, ready for ChatGPT, Claude, or your coding agent.
+      <p className="mt-5 max-w-[40em] text-base leading-[26px] text-pretty text-zinc-500">
+        {data.brand} Cloud connects ChatGPT and Claude to Pumble, Monday, Zenith CMS, WordPress, Checkout, and Klaviyo. Nothing to install. Sign in once and your AI sees what the team
+        sees, always up to date.
       </p>
       <div className="mt-7 flex flex-wrap gap-2">
-        <Button asChild size="lg">
-          {data.user ? <a href="/connections">Open connections</a> : <a href="/login">Sign in to connect</a>}
+        <Button asChild size="lg" className={FOCUS}>
+          <a href="#connect">
+            Connect ChatGPT or Claude
+            <ArrowRight />
+          </a>
         </Button>
-        <Button type="button" size="lg" variant="outline" onClick={copy}>
-          <CopyIcon copied={copied} />
-          Copy MCP URL
+        <Button asChild size="lg" variant="outline" className={FOCUS}>
+          <a href="/monitor">
+            <Activity />
+            Open Live Monitor
+          </a>
         </Button>
       </div>
-      <dl className="mt-12 grid grid-cols-2 border-y border-zinc-200 sm:grid-cols-4">
-        {METRICS.map((m, i) => (
+      <p className="mt-4 flex items-start gap-2 text-[13px] leading-5 text-zinc-500">
+        <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
+        Works in ChatGPT, Claude, and coding agents. Your Gmail and DMs stay private.
+      </p>
+      <dl className="mt-12 grid grid-cols-2 border-y border-zinc-200 md:grid-cols-4">
+        {stats.map((s, i) => (
           <div
-            key={m.label}
+            key={s.value}
             className={cn(
-              "flex flex-col-reverse py-4 pr-4",
-              i % 2 === 1 && "border-l border-zinc-200 pl-5",
-              i >= 2 && "border-t border-zinc-200 sm:border-t-0",
-              i === 2 && "sm:border-l sm:pl-5",
+              "flex min-w-0 flex-col gap-1 py-4 pr-3",
+              i % 2 === 1 && "border-l border-zinc-200 pl-4 sm:pl-5",
+              i >= 2 && "border-t border-zinc-200 md:border-t-0",
+              i === 2 && "md:border-l md:pl-5",
             )}
           >
-            <dt className="text-[13px] leading-5 text-zinc-500">{m.label}</dt>
-            <dd className="text-xl leading-7 font-semibold tracking-[-0.02em] text-zinc-950 tabular-nums">{m.value}</dd>
+            <dt className="order-2 text-[12.5px] leading-[18px] text-zinc-500">{s.note}</dt>
+            <dd className="order-1 text-[15px] leading-[22px] font-semibold tracking-[-0.015em] text-balance text-zinc-950 tabular-nums">{s.value}</dd>
           </div>
         ))}
       </dl>
@@ -81,49 +99,214 @@ function Hero({ data }: { data: SetupData }) {
   );
 }
 
-function ChatPane({ data }: { data: SetupData }) {
-  const prompt = useCopy(FIRST_PROMPT, "Prompt");
-  const steps = [
-    { t: "Open connector settings", d: <>In Claude or ChatGPT, go to <span className="text-zinc-900">Settings › Connectors › Add custom connector</span>.</> },
-    { t: "Paste the URL", d: <>Paste the URL above and save. It uses standard OAuth 2.1.</> },
-    { t: "Sign in and approve", d: <>Use your @amaregroup.ph account, then click Approve.</> },
+interface RolePrompt {
+  role: string;
+  prompt: string;
+  back: string;
+}
+
+function rolePrompts(data: SetupData): RolePrompt[] {
+  const lc = data.liveCounts;
+  return [
+    {
+      role: "Campaign",
+      prompt: "What sales are live on our Zenith pages right now, and which one ends next?",
+      back: `The ${lc.cmsActive} live campaigns with end dates in PHT.`,
+    },
+    {
+      role: "Copy",
+      prompt: "Pull the hero headline and main offer from every live Zenith landing page so I can compare them.",
+      back: `Headline, offer, and button text across ${lc.cmsPages} CMS pages.`,
+    },
+    {
+      role: "Media",
+      prompt: "Are the checkout links in my ads still live, and what offer and price is each one showing?",
+      back: "Status, offer, and price for each checkout link.",
+    },
+    {
+      role: "Ops",
+      prompt: "What did people ask for in Pumble today that nobody has answered yet?",
+      back: "Open asks by channel, who asked, and how long ago.",
+    },
+    {
+      role: "Checkout",
+      prompt: "Which checkout pages have a split test running, and what does each version charge?",
+      back: `Every running test across all ${num.format(lc.checkoutPages)} checkout pages.`,
+    },
+    {
+      role: "Lead",
+      prompt: "Give me today's Zenith brief in Philippine time: what shipped, what's stuck, and what's due on Monday.",
+      back: `One screen across all 6 team tools and ${num.format(lc.mondayItems)} Monday tasks.`,
+    },
   ];
+}
+
+function PromptCard({ p }: { p: RolePrompt }) {
+  const { copied, copy } = useCopy(p.prompt, "Prompt");
   return (
-    <div className="flex flex-col gap-6 p-4 sm:p-6">
-      <div>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
-          <label htmlFor="mcpUrlInput" className="text-[13px] font-medium text-zinc-950">
-            MCP server URL
-          </label>
-          <span className="inline-flex items-center gap-2 text-[12.5px] text-zinc-500">
-            <span className="inline-flex">
-              <BrandTile id="chatgpt" size={18} />
-              <BrandTile id="claude" size={18} className="-ml-1 shadow-[0_0_0_2px_#fff]" />
-            </span>
-            ChatGPT, Claude web, Claude Desktop
-          </span>
-        </div>
-        <CopyField id="mcpUrlInput" value={data.mcpUrl} label="Copy URL" what="MCP URL" ariaLabel="Zenith Cloud MCP URL" primary />
+    <li className={cn(CARD, "flex min-w-0 flex-col gap-3 p-4")}>
+      <div className="flex items-center justify-between gap-3">
+        <span className="inline-flex h-6 items-center rounded-md border border-zinc-200 bg-zinc-50 px-2 text-[12px] font-medium text-zinc-700">{p.role}</span>
+        <Button type="button" size="xs" variant="ghost" onClick={copy} aria-label={`Copy ${p.role} prompt`} className={cn("-mr-1.5", FOCUS)}>
+          <CopyIcon copied={copied} />
+          {copied ? "Copied" : "Copy"}
+        </Button>
       </div>
-      <ol className="grid gap-5 sm:grid-cols-3 sm:gap-6">
-        {steps.map((s, i) => (
-          <li key={s.t} className="flex flex-col gap-1">
-            <span className="font-mono text-xs text-zinc-400 tabular-nums">{String(i + 1).padStart(2, "0")}</span>
-            <p className="text-sm font-medium text-zinc-950">{s.t}</p>
-            <p className="text-[13px] leading-5 text-zinc-500">{s.d}</p>
-          </li>
+      <p className="text-[14px] leading-[21px] font-medium text-pretty text-zinc-950">{p.prompt}</p>
+      <p className="mt-auto flex items-start gap-1.5 border-t border-zinc-100 pt-3 text-[12.5px] leading-[18px] text-zinc-500">
+        <ArrowRight className="mt-[3px] size-3 shrink-0 text-zinc-400" aria-hidden="true" />
+        <span>
+          <span className="sr-only">What comes back: </span>
+          {p.back}
+        </span>
+      </p>
+    </li>
+  );
+}
+
+function PromptsSection({ data }: { data: SetupData }) {
+  return (
+    <section id="prompts" className="scroll-mt-20 pt-16">
+      <SectionHead title="Try asking your AI">Real questions from the team. Copy one, paste it in your chat, and get the answer from live data.</SectionHead>
+      <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {rolePrompts(data).map((p) => (
+          <PromptCard key={p.role} p={p} />
         ))}
-      </ol>
+      </ul>
+    </section>
+  );
+}
+
+function compareRows(data: SetupData) {
+  const lc = data.liveCounts;
+  return [
+    { topic: "Setup", old: "Clone a repo, install Node, and set up each tool on your laptop", cloud: "Paste one link and sign in once" },
+    { topic: "Where it works", old: "Only coding agents on your own laptop", cloud: "ChatGPT, Claude, and coding agents, on any device" },
+    { topic: "Wait time", old: "About 90 sec while hidden browsers load", cloud: "Seconds. The data is ready before you ask" },
+    {
+      topic: "What it sees",
+      old: "First page only: 20 checkout pages, 30 CMS pages",
+      cloud: `Everything: all ${num.format(lc.checkoutPages)} checkout pages and ${num.format(lc.cmsPages)} CMS pages`,
+    },
+    { topic: "Freshness", old: "Only as fresh as your last run", cloud: "Chat every 5 min, boards and pages every 30 min, Checkout every 4 hr, 9 AM to 2 AM PHT" },
+    { topic: "Chat space", old: "A chat gets slow after about 5 catch-ups", cloud: "About 90 catch-ups before a chat gets slow, 18x lighter" },
+    { topic: "When a site changes", old: "Breaks on every laptop until each one is fixed", cloud: "Fixed once in the cloud, working for everyone" },
+    { topic: "Privacy", old: "Logins saved in files on your laptop", cloud: "Your Gmail and DMs stay private to you" },
+    { topic: "Cost", old: "Laptop memory and waiting time", cloud: "$0 extra" },
+  ];
+}
+
+function CompareSection({ data }: { data: SetupData }) {
+  const rows = compareRows(data);
+  return (
+    <section id="compare" className="scroll-mt-20 pt-16">
+      <SectionHead
+        title="Before and after"
+        aside={
+          <Button asChild size="sm" variant="outline" className={FOCUS}>
+            <a href="/benchmarks">
+              See the proof
+              <ArrowRight />
+            </a>
+          </Button>
+        }
+      >
+        What changes when the team moves from the old local tools to {data.brand} Cloud.
+      </SectionHead>
+      <div className={cn(CARD, "overflow-hidden")}>
+        <div className="hidden grid-cols-[160px_minmax(0,1fr)_minmax(0,1fr)] gap-6 border-b border-zinc-200 px-5 py-2.5 text-xs font-medium text-zinc-500 sm:grid">
+          <span />
+          <span>Old local MCP tools</span>
+          <span className="text-zinc-950">{data.brand} Cloud MCP</span>
+        </div>
+        <ul className="divide-y divide-zinc-100">
+          {rows.map((r) => (
+            <li key={r.topic} className="grid gap-x-6 gap-y-1.5 px-4 py-3.5 sm:grid-cols-[160px_minmax(0,1fr)_minmax(0,1fr)] sm:px-5">
+              <span className="text-[13px] leading-5 font-medium text-zinc-950">{r.topic}</span>
+              <span className="flex items-start gap-2 text-[13px] leading-5 text-zinc-500">
+                <X className="mt-[3px] size-3.5 shrink-0 text-zinc-300" aria-hidden="true" />
+                <span>
+                  <span className="sr-only">Old local tools: </span>
+                  {r.old}
+                </span>
+              </span>
+              <span className="flex items-start gap-2 text-[13px] leading-5 text-zinc-950">
+                <Check className="mt-[3px] size-3.5 shrink-0 text-emerald-600" aria-hidden="true" />
+                <span>
+                  <span className="sr-only">{data.brand} Cloud: </span>
+                  {r.cloud}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
+  );
+}
+
+function Steps({ app, items }: { app: string; items: Array<{ t: string; d: React.ReactNode }> }) {
+  return (
+    <ol className="grid gap-4 sm:grid-cols-2 sm:gap-6" aria-label={`${app} steps`}>
+      {items.map((s, i) => (
+        <li key={s.t} className="flex gap-3">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-zinc-200 bg-white font-mono text-[12px] text-zinc-600 tabular-nums">{i + 1}</span>
+          <div className="flex min-w-0 flex-col gap-1">
+            <p className="text-sm leading-6 font-medium text-zinc-950">{s.t}</p>
+            <p className="text-[13px] leading-5 text-zinc-500">{s.d}</p>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function Callout({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="flex items-start gap-2.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-[13px] leading-5 text-zinc-600">
+      <Info className="mt-0.5 size-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
+      <span>{children}</span>
+    </p>
+  );
+}
+
+const PATH = "text-zinc-900";
+
+function ChatPane({ app }: { app: "ChatGPT" | "Claude" }) {
+  const prompt = useCopy(FIRST_PROMPT, "Prompt");
+  const where =
+    app === "ChatGPT" ? (
+      <>
+        In ChatGPT, open <span className={PATH}>Settings › Connectors › Add custom connector</span>, then paste your link.
+      </>
+    ) : (
+      <>
+        In Claude, open <span className={PATH}>Settings › Connectors › Add custom connector</span>, then paste your link.
+      </>
+    );
+  return (
+    <div className="flex flex-col gap-5 p-4 sm:p-6">
+      <Steps
+        app={app}
+        items={[
+          { t: "Paste your link", d: where },
+          { t: "Sign in and click Allow", d: <>A {app === "ChatGPT" ? "window" : "tab"} opens. Sign in with your work email and click Allow. That's it.</> },
+        ]}
+      />
+      <Callout>Don't see Add custom connector? Your plan may need Pro/Plus or workspace admin approval. Ask Neil.</Callout>
       <div className="flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-5">
         <span className="text-[13px] text-zinc-500">Then try asking</span>
         <button
           type="button"
           onClick={prompt.copy}
           title="Copy prompt"
-          className="group inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-left text-[13px] text-zinc-900 shadow-xs transition-colors outline-none hover:border-zinc-300 hover:bg-zinc-50"
+          className={cn(
+            "group inline-flex min-h-8 max-w-full cursor-pointer items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-left text-[13px] text-zinc-900 shadow-xs transition-colors outline-none hover:border-zinc-300 hover:bg-zinc-50",
+            FOCUS,
+          )}
         >
           <MessageSquare className="size-3.5 shrink-0 text-zinc-400" />
-          <span>{FIRST_PROMPT}</span>
+          <span className="min-w-0">{FIRST_PROMPT}</span>
           <CopyIcon copied={prompt.copied} className="size-3.5 shrink-0 text-zinc-400 group-hover:text-zinc-700" />
         </button>
       </div>
@@ -147,7 +330,7 @@ function CodePane({ data }: { data: SetupData }) {
   return (
     <div className="flex flex-col gap-6 p-4 sm:p-6">
       <p className="max-w-[64ch] text-sm leading-[22px] text-zinc-500">
-        Paste this prompt into your agent. It checks for old local MCPs, configures each installed client, and verifies the connection live.
+        For Codex, Claude Code, Cursor, and T3 Code. Paste this prompt into your agent. It checks for the old local tools, sets up each app you use, and tests the connection.
       </p>
       <div className="overflow-hidden rounded-lg border bg-zinc-50">
         <div className="flex h-10 items-center gap-1 border-b border-zinc-100 bg-white pr-1.5 pl-3">
@@ -155,10 +338,10 @@ function CodePane({ data }: { data: SetupData }) {
             <Terminal className="size-3.5 text-zinc-400" />
             Setup prompt
           </span>
-          <Button asChild size="xs" variant="ghost" className="hidden sm:inline-flex">
-            <a href="/connections">Mint personal token</a>
+          <Button asChild size="xs" variant="ghost" className={cn("hidden sm:inline-flex", FOCUS)}>
+            <a href="/connections">Get a personal token</a>
           </Button>
-          <Button type="button" size="xs" variant="outline" onClick={prompt.copy}>
+          <Button type="button" size="xs" variant="outline" onClick={prompt.copy} className={FOCUS}>
             <CopyIcon copied={prompt.copied} />
             {prompt.copied ? "Copied" : "Copy prompt"}
           </Button>
@@ -170,18 +353,18 @@ function CodePane({ data }: { data: SetupData }) {
           spellCheck={false}
           aria-label="Agent setup prompt"
           value={promptText}
-          className="block min-h-[132px] w-full resize-y bg-zinc-50 px-3.5 py-3 font-mono text-[12.5px] leading-5 text-zinc-700 outline-none"
+          className="block min-h-[132px] w-full resize-y bg-zinc-50 px-3.5 py-3 font-mono text-[12.5px] leading-5 text-zinc-700 outline-none focus-visible:bg-white"
         />
       </div>
       <Tabs defaultValue="bash" className="gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-sm font-medium text-zinc-950">Or run the installer</p>
-          <TabsList className="h-8">
-            <TabsTrigger value="bash" title="macOS, Linux, Git Bash" className="px-2.5 text-[12.5px]">
-              macOS / Linux (bash)
+          <TabsList className="h-8 max-w-full">
+            <TabsTrigger value="bash" title="macOS, Linux, Git Bash" className={cn("px-2.5 text-[12.5px]", FOCUS)}>
+              Mac or Linux
             </TabsTrigger>
-            <TabsTrigger value="pwsh" title="Windows PowerShell" className="px-2.5 text-[12.5px]">
-              Windows (PowerShell)
+            <TabsTrigger value="pwsh" title="Windows PowerShell" className={cn("px-2.5 text-[12.5px]", FOCUS)}>
+              Windows
             </TabsTrigger>
           </TabsList>
         </div>
@@ -197,7 +380,7 @@ function CodePane({ data }: { data: SetupData }) {
             <CommandRow label="Install" id="cmdInstallPwsh" value={cmds.installPwsh} ariaLabel="Install and verify command" />
           </div>
         </TabsContent>
-        <p className="text-[13px] text-zinc-500">Scan is read only. Install needs a personal token from Connections.</p>
+        <p className="text-[13px] text-zinc-500">Scan only looks and changes nothing. Install needs a personal token from Connections.</p>
       </Tabs>
     </div>
   );
@@ -206,65 +389,112 @@ function CodePane({ data }: { data: SetupData }) {
 function ConnectSection({ data }: { data: SetupData }) {
   return (
     <section id="connect" className="scroll-mt-20 pt-16">
-      <SectionHead title="Connect your AI">
-        Shared company reads work the moment you connect. No repo clone, no Bitwarden, no owner permissions on Monday or Pumble.
-      </SectionHead>
-      <Tabs defaultValue="chat" className="gap-0 overflow-hidden rounded-xl border bg-white shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 py-2.5 pr-4 pl-2.5">
-          <TabsList>
-            <TabsTrigger value="chat">ChatGPT &amp; Claude</TabsTrigger>
-            <TabsTrigger value="code">
-              Coding agents
-              <span className="hidden font-normal text-zinc-400 md:inline">Codex, Claude Code, Cursor, T3 Code</span>
-            </TabsTrigger>
-          </TabsList>
-          <span className="hidden items-center gap-1.5 text-[13px] text-zinc-500 sm:inline-flex">
-            <Clock className="size-3.5" />
-            About 2 minutes
-          </span>
+      <SectionHead title="Set up in 60 seconds">Team data works the moment you sign in. No repo, no password manager, no owner access on Monday or Pumble.</SectionHead>
+      <div className={cn(CARD, "overflow-hidden")}>
+        <div className="flex flex-col gap-3 border-b border-zinc-100 p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label htmlFor="mcpUrlInput" className="text-[13px] font-medium text-zinc-950">
+              Your {data.brand} link
+            </label>
+            {!data.user && (
+              <span className="text-[12.5px] text-zinc-500">
+                Need an account? Ask Neil for an invite link.
+              </span>
+            )}
+          </div>
+          <CopyField id="mcpUrlInput" value={data.mcpUrl} label="Copy link" what="Zenith link" ariaLabel={`${data.brand} Cloud MCP link`} primary />
         </div>
-        <TabsContent value="chat">
-          <ChatPane data={data} />
-        </TabsContent>
-        <TabsContent value="code">
-          <CodePane data={data} />
-        </TabsContent>
-      </Tabs>
+        <Tabs defaultValue="chatgpt" className="gap-0">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 py-2.5 pr-4 pl-2.5">
+            <TabsList className="max-w-full">
+              <TabsTrigger value="chatgpt" className={FOCUS}>
+                <BrandTile id="chatgpt" size={16} />
+                ChatGPT
+              </TabsTrigger>
+              <TabsTrigger value="claude" className={FOCUS}>
+                <BrandTile id="claude" size={16} />
+                Claude
+              </TabsTrigger>
+              <TabsTrigger value="code" className={FOCUS}>
+                <Terminal className="size-3.5" />
+                Coding agents
+              </TabsTrigger>
+            </TabsList>
+          </div>
+          <TabsContent value="chatgpt">
+            <ChatPane app="ChatGPT" />
+          </TabsContent>
+          <TabsContent value="claude">
+            <ChatPane app="Claude" />
+          </TabsContent>
+          <TabsContent value="code">
+            <CodePane data={data} />
+          </TabsContent>
+        </Tabs>
+      </div>
     </section>
   );
 }
 
-interface SystemRow {
-  icon: IconId;
+interface ToolRow {
+  icon: IconId | null;
   name: string;
-  shared: string;
-  personal: string;
-  privateShared?: boolean;
+  detail: string;
 }
 
-function SystemsSection({ data }: { data: SetupData }) {
-  const rows: SystemRow[] = [
-    { icon: "zenith_cms", name: "Zenith CMS", shared: `All ${BENCH.cmsPages} pages and ${BENCH.cmsActive} live campaigns`, personal: "1-click Zenith Studio OAuth sign-in" },
-    { icon: "monday", name: "Monday.com", shared: `All ${BENCH.mondayItems} items on public team boards`, personal: "Hosted browser sign-in or 1-click bookmark sync" },
-    { icon: "pumble", name: "Pumble", shared: "Team channels (never personal 1:1 DMs)", personal: "1-click browser bookmark sync (no owner permissions)" },
-    { icon: "wordpress", name: "WordPress", shared: `All ${BENCH.wpPages} published landing pages`, personal: "30-second WordPress Application Password" },
-    { icon: "checkout", name: "Amare Checkout", shared: `All ${BENCH.checkoutPages} pages, ${BENCH.checkoutOffers} offers, ${BENCH.checkoutSplitTests} split tests`, personal: "Checkout Admin email and password" },
-    { icon: "klaviyo_amare", name: "Klaviyo", shared: `All ${BENCH.klaviyoCampaigns} campaigns, ${BENCH.klaviyoFlows} flows, ${BENCH.klaviyoLists} lists, ${BENCH.klaviyoSegments} segments`, personal: "Private Klaviyo API key for writes" },
-    { icon: "amare_work_web", name: "Amare Work", shared: "Private per teammate", personal: "Hosted SMS sign-in with automatic 30-day OAuth renewal", privateShared: true },
-    {
-      icon: "google_workspace",
-      name: "Gmail & Google Drive",
-      shared: "Private per teammate",
-      personal: data.googleOAuthReady ? "1-click Sign in with Google" : "Direct Google OAuth (ready once an admin adds the Client ID)",
-      privateShared: true,
-    },
+function ToolList({ title, note, rows, lockIcon }: { title: string; note: string; rows: ToolRow[]; lockIcon?: boolean }) {
+  return (
+    <div className={cn(CARD, "flex min-w-0 flex-col")}>
+      <div className="flex flex-col gap-0.5 border-b border-zinc-100 px-4 py-3.5">
+        <h3 className="flex items-center gap-2 text-[14px] leading-5 font-semibold text-zinc-950">
+          {lockIcon ? <Lock className="size-3.5 text-zinc-400" aria-hidden="true" /> : <StatusDot tone="success" className="size-2" />}
+          {title}
+        </h3>
+        <p className="text-[12.5px] leading-[18px] text-zinc-500">{note}</p>
+      </div>
+      <ul className="divide-y divide-zinc-100">
+        {rows.map((r) => (
+          <li key={r.name} className="flex items-center gap-3 px-4 py-2.5">
+            {r.icon ? (
+              <BrandTile id={r.icon} size={24} />
+            ) : (
+              <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-zinc-50">
+                <PenLine className="size-3.5 text-zinc-500" aria-hidden="true" />
+              </span>
+            )}
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[13.5px] leading-5 font-medium text-zinc-950">{r.name}</span>
+              <span className="text-[12.5px] leading-[18px] text-zinc-500">{r.detail}</span>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ConnectedSection({ data }: { data: SetupData }) {
+  const lc = data.liveCounts;
+  const team: ToolRow[] = [
+    { icon: "pumble", name: "Pumble", detail: "Team channels and threads" },
+    { icon: "monday", name: "Monday", detail: `All ${num.format(lc.mondayItems)} tasks with owners and due dates` },
+    { icon: "zenith_cms", name: "Zenith CMS", detail: `All ${num.format(lc.cmsPages)} pages, ${lc.cmsActive} live campaigns` },
+    { icon: "wordpress", name: "WordPress", detail: `All ${num.format(lc.wpPages)} published pages` },
+    { icon: "checkout", name: "Checkout", detail: `All ${num.format(lc.checkoutPages)} pages and ${num.format(lc.checkoutOffers)} offers` },
+    { icon: "klaviyo_amare", name: "Klaviyo", detail: `All ${num.format(lc.klaviyoCampaigns)} email campaigns, flows, and segments` },
+  ];
+  const personal: ToolRow[] = [
+    { icon: "google_workspace", name: "Gmail and Google Drive", detail: "Your own inbox and files. Only you can see them." },
+    { icon: "amare_work_web", name: "Amare Work", detail: "Your own messages, private to you" },
+    { icon: "pumble", name: "Pumble DMs", detail: "Your direct messages, private to you" },
+    { icon: null, name: "Publishing logins", detail: "Edit and publish under your own name in CMS, WordPress, Checkout, or Klaviyo" },
   ];
   return (
-    <section className="pt-16">
+    <section id="connected" className="scroll-mt-20 pt-16">
       <SectionHead
-        title="What works on day one"
+        title="What's already connected"
         aside={
-          <Button asChild size="sm" variant="outline">
+          <Button asChild size="sm" variant="outline" className={FOCUS}>
             <a href="/connections">
               Open connections
               <ArrowRight />
@@ -272,38 +502,55 @@ function SystemsSection({ data }: { data: SetupData }) {
           </Button>
         }
       >
-        Every teammate reads shared company systems automatically. Connect a personal login only for private DMs, inbox, or edits under your own name.
+        The team tools are ready for everyone. Add your own accounts later, only if you want them.
       </SectionHead>
-      <div className="overflow-hidden rounded-xl border bg-white shadow-xs">
-        <div className="hidden grid-cols-[200px_minmax(0,1fr)_minmax(0,1fr)] gap-4 border-b border-zinc-200 px-4 py-2 text-xs font-medium text-zinc-500 sm:grid">
-          <span>System</span>
-          <span>Shared reads</span>
-          <span>Personal login (optional)</span>
+      <div className="grid gap-3 md:grid-cols-2">
+        <ToolList title="Working for everyone the second you sign in" note="Shared team data, kept up to date for you" rows={team} />
+        <ToolList title="Optional, just for you" note="Connect these on the Connections page whenever you're ready" rows={personal} lockIcon />
+      </div>
+    </section>
+  );
+}
+
+function MonitorSection({ data }: { data: SetupData }) {
+  const lc = data.liveCounts;
+  const features = [
+    { icon: Activity, t: "Team Monitor", d: "Open asks, stuck tasks, and live campaigns from every tool on one page." },
+    { icon: CalendarDays, t: "Team Calendar", d: "Sale dates, launches, and deadlines in Philippine time." },
+    { icon: ShieldCheck, t: "Watchdog", d: "Checks live pages and checkout links on its own and flags anything broken." },
+  ];
+  return (
+    <section id="monitor" className="scroll-mt-20 pt-16">
+      <div className={cn(CARD, "grid overflow-hidden md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]")}>
+        <div className="flex flex-col gap-4 p-5 sm:p-6">
+          <div className="flex flex-col gap-1">
+            <p className="text-[12.5px] font-medium text-zinc-500">Don't even need to open a chat</p>
+            <h2 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-zinc-950">See the whole team on one live page</h2>
+          </div>
+          <p className="text-sm leading-[22px] text-zinc-500">The same live data your AI uses, laid out for a quick look every morning.</p>
+          <div className="mt-auto flex flex-wrap items-center gap-3 pt-2">
+            <Button asChild className={FOCUS}>
+              <a href="/monitor">
+                Open Live Monitor
+                <ArrowRight />
+              </a>
+            </Button>
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-500 tabular-nums">
+              <StatusDot tone={lc.healthySources === lc.totalSources ? "success" : "muted"} />
+              {lc.healthySources} of {lc.totalSources} sources live
+            </span>
+          </div>
         </div>
-        <ul className="divide-y divide-zinc-100">
-          {rows.map((r) => (
-            <li key={r.name} className="grid gap-x-4 gap-y-1.5 px-4 py-3 sm:grid-cols-[200px_minmax(0,1fr)_minmax(0,1fr)] sm:items-center">
-              <span className="flex items-center gap-2.5 text-[13.5px] font-medium whitespace-nowrap text-zinc-950">
-                <BrandTile id={r.icon} size={22} />
-                {r.name}
+        <ul className="flex flex-col divide-y divide-zinc-100 border-t border-zinc-100 bg-zinc-50/60 md:border-t-0 md:border-l">
+          {features.map(({ icon: Icon, t, d }) => (
+            <li key={t} className="flex gap-3 px-5 py-4">
+              <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-white shadow-xs">
+                <Icon className="size-4 text-zinc-700" aria-hidden="true" />
               </span>
-              <span className="flex items-start gap-2 text-[13.5px] leading-5 sm:items-center">
-                {r.privateShared ? (
-                  <>
-                    <Lock className="mt-0.5 size-3.5 shrink-0 text-zinc-400 sm:mt-0" />
-                    <span className="text-zinc-500">{r.shared}</span>
-                  </>
-                ) : (
-                  <>
-                    <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-gold sm:mt-0" />
-                    <span className="text-zinc-900">{r.shared}</span>
-                  </>
-                )}
-              </span>
-              <span className="pl-[22px] text-[13.5px] leading-5 text-zinc-500 sm:pl-0">
-                <span className="sr-only">Personal login: </span>
-                {r.personal}
-              </span>
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <p className="text-[13.5px] leading-5 font-medium text-zinc-950">{t}</p>
+                <p className="text-[13px] leading-5 text-zinc-500">{d}</p>
+              </div>
             </li>
           ))}
         </ul>
@@ -312,100 +559,32 @@ function SystemsSection({ data }: { data: SetupData }) {
   );
 }
 
-interface BenchRow {
-  title: string;
-  hint: string;
-  old: string;
-  oldPct: number;
-  cloud: string;
-  cloudPct: number;
-  gain: string;
-}
-
-const BENCH_ROWS: BenchRow[] = [
-  { title: "Agent catch-up", hint: "Lower is faster", old: BENCH.legacySeconds, oldPct: 100, cloud: `${BENCH.briefWarmMs} p50`, cloudPct: 2, gain: `${BENCH.briefSpeedup} faster` },
-  { title: "AI tokens per catch-up", hint: "Lower is cheaper", old: BENCH.legacyTokens, oldPct: 100, cloud: BENCH.tokensPerBrief, cloudPct: 6, gain: "18x fewer" },
-  { title: "Checkout pages synced", hint: "Higher is complete", old: "20", oldPct: 7.1, cloud: `${BENCH.checkoutPages} / ${BENCH.checkoutPages}`, cloudPct: 100, gain: "14.1x" },
-  { title: "CMS landing pages synced", hint: "Higher is complete", old: "30 stale", oldPct: 31.2, cloud: `${BENCH.cmsPages} / ${BENCH.cmsPages}`, cloudPct: 100, gain: "3.2x" },
+const FAQ = [
+  {
+    q: "Do I need to uninstall the old tools?",
+    a: "Not right away. They can run side by side. When you're ready, the Coding agents prompt removes the old ones for you.",
+  },
+  { q: "Is my Gmail private?", a: "Yes. Your Gmail, Drive, Amare Work, and Pumble DMs are only visible to you. Nobody else on the team can see them." },
+  { q: "How fresh is the data?", a: "Chat every 5 min, boards and pages every 30 min, Checkout every 4 hr, from 9 AM to 2 AM PHT." },
+  { q: "Does it cost anything?", a: "No. It runs on Amare's existing Cloudflare plan. $0 extra." },
+  {
+    q: "Does the free ChatGPT plan work?",
+    a: "Custom connectors usually need ChatGPT Plus or Pro, or a workspace admin to turn them on. If you can't add one, ask Neil. Claude and coding agents work too.",
+  },
 ];
 
-function Bar({ pct, tone }: { pct: number; tone: "old" | "new" }) {
+function FaqSection() {
   return (
-    <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100">
-      <span className={cn("block h-full min-w-[3px] rounded-full", tone === "old" ? "bg-zinc-300" : "bg-zinc-950")} style={{ width: `${pct}%` }} />
-    </div>
-  );
-}
-
-function BenchmarksSection({ brand }: { brand: string }) {
-  return (
-    <section id="benchmarks" className="scroll-mt-20 pt-16">
-      <SectionHead
-        title="Benchmarks"
-        aside={
-          <div className="flex flex-wrap items-center gap-4 text-[12.5px] text-zinc-500">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-[2px] bg-zinc-950" />
-              {brand} Cloud MCP
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-[2px] bg-zinc-300" />
-              Old local MCPs
-            </span>
+    <section id="faq" className="scroll-mt-20 pt-16">
+      <SectionHead title="Quick answers">The things people ask before they switch.</SectionHead>
+      <dl className={cn(CARD, "grid divide-y divide-zinc-100 overflow-hidden")}>
+        {FAQ.map((f) => (
+          <div key={f.q} className="grid gap-1 px-4 py-3.5 sm:grid-cols-[240px_minmax(0,1fr)] sm:gap-6 sm:px-5">
+            <dt className="text-[13.5px] leading-5 font-medium text-zinc-950">{f.q}</dt>
+            <dd className="text-[13.5px] leading-5 text-zinc-500">{f.a}</dd>
           </div>
-        }
-      >
-        Production timings on Cloudflare Workers against the old local browser MCP scripts. Background sync runs on Cloudflare cron at zero AI token cost.
-      </SectionHead>
-      <div className="relative overflow-x-auto rounded-xl border bg-white shadow-xs">
-        <table className="w-full border-collapse text-[13.5px]">
-          <thead>
-            <tr className="border-b border-zinc-200 text-left text-xs font-medium text-zinc-500">
-              <th className="px-4 py-2 font-medium">Metric</th>
-              <th className="hidden px-4 py-2 text-right font-medium sm:table-cell">Old local</th>
-              <th className="px-4 py-2 text-right font-medium">{brand} Cloud</th>
-              <th className="hidden w-[172px] px-4 py-2 sm:table-cell">
-                <span className="sr-only">Comparison</span>
-              </th>
-              <th className="px-4 py-2 text-right font-medium">Change</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-100">
-            {BENCH_ROWS.map((r) => (
-              <tr key={r.title}>
-                <td className="px-3 py-3 sm:px-4">
-                  <p className="leading-5 font-medium text-zinc-950">{r.title}</p>
-                  <p className="text-[12.5px] leading-[18px] text-zinc-400">{r.hint}</p>
-                </td>
-                <td className="hidden px-4 py-3 text-right font-mono text-[12.5px] whitespace-nowrap text-zinc-400 tabular-nums sm:table-cell">{r.old}</td>
-                <td className="px-3 py-3 text-right font-mono text-[12.5px] whitespace-nowrap text-zinc-950 tabular-nums sm:px-4">
-                  {r.cloud}
-                  <span className="block text-[11.5px] text-zinc-400 sm:hidden">was {r.old}</span>
-                </td>
-                <td className="hidden px-4 py-3 sm:table-cell" aria-hidden="true">
-                  <div className="flex w-[140px] flex-col gap-1">
-                    <Bar pct={r.oldPct} tone="old" />
-                    <Bar pct={r.cloudPct} tone="new" />
-                  </div>
-                </td>
-                <td className="px-3 py-3 text-right font-medium text-zinc-950 sm:px-4 sm:whitespace-nowrap">{r.gain}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[13px] text-zinc-500">
-          Measured live {MEASURED_AT_PH}. {VERIFY_PASSING.passed} of {VERIFY_PASSING.total} sync checks passing.
-        </p>
-        <Button asChild variant="outline" className="h-auto min-h-9 max-w-full py-2 text-left whitespace-normal">
-          <a href="/benchmarks">
-            View full benchmarks, charts &amp; team ROI calculator
-            <ArrowRight />
-          </a>
-        </Button>
-      </div>
+        ))}
+      </dl>
     </section>
   );
 }
@@ -414,11 +593,14 @@ export function SetupPage({ data }: { data: SetupData }) {
   return (
     <>
       <AppHeader brand={data.brand} active="setup" user={data.user} mcpUrl={data.mcpUrl} />
-      <main id="main" className="shell">
+      <main id="main" className="shell min-w-0">
         <Hero data={data} />
+        <PromptsSection data={data} />
+        <CompareSection data={data} />
         <ConnectSection data={data} />
-        <SystemsSection data={data} />
-        <BenchmarksSection brand={data.brand} />
+        <ConnectedSection data={data} />
+        <MonitorSection data={data} />
+        <FaqSection />
         <SiteFooter brand={data.brand} />
       </main>
     </>

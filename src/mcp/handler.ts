@@ -21,6 +21,7 @@ import { registerComposioTools } from "./tools/composio.js";
 import { registerIntelligenceTools } from "./tools/intelligence.js";
 import { registerMondayTools, registerPumbleTools } from "./tools/pumbleAndMonday.js";
 import { buildToolsListResultJson, createDirectRegistry, executeDirectTool, type DirectToolEntry, type ToolRegistrar } from "./tools/registrar.js";
+import { registerSiteHealthTools, type WatchdogRpc } from "./tools/siteHealth.js";
 import { registerWordPressAndCmsTools } from "./tools/wpCmsBrowser.js";
 
 export const GATEWAY_VERSION = "1.1.0";
@@ -52,6 +53,7 @@ export interface GatewayDepsEnv {
   ARTIFACTS: R2Bucket;
   BROWSER?: Fetcher;
   SYNC_COORDINATOR?: DurableObjectNamespace;
+  WATCHDOG?: WatchdogRpc;
   VAULT_KEY: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
@@ -528,7 +530,8 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
   registerCheckoutTools(reg, deps.checkout);
   registerComposioTools(reg, deps.composio, ctxActor.email, ctxActor.role === "admin");
   registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
-  registerIntelligenceTools(reg, deps, ctxActor.userId);
+  registerSiteHealthTools(reg, env.WATCHDOG, ctxActor.email || ctxActor.actor);
+  registerIntelligenceTools(reg, deps, ctxActor.userId, env.WATCHDOG);
 }
 
 function getOrBuildDirectRegistry(env: GatewayDepsEnv, ctxActor: ActorContext): CachedDirectState {

@@ -28,6 +28,10 @@
     {
       "binding": "AUTH_SERVER",
       "service": "zenith-cloud-mcp-auth"
+    },
+    {
+      "binding": "WATCHDOG",
+      "service": "zenith-watchdog"
     }
   ],
   "d1_databases": [
