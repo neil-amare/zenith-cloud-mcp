@@ -113,7 +113,7 @@ function Hero({ data }: { data: BenchmarksData }) {
     { value: "~90 sec to <0.1 sec", note: "Same question, data already waiting" },
     { value: `${BENCH.checkoutPages} pages, not 20`, note: "Old tools stopped at the first page" },
     { value: `${LIGHTER} lighter`, note: "Far more room in every chat" },
-    { value: "$0 extra", note: "Runs on the plan Amare already pays for" },
+    { value: "Always synced", note: "Runs automatically in Amare's cloud" },
   ];
   return (
     <section className="pt-12 sm:pt-[72px]">
@@ -137,7 +137,7 @@ function Hero({ data }: { data: BenchmarksData }) {
           </a>
         </Button>
         <Button asChild size="lg" variant="outline" className={FOCUS}>
-          <a href="#calculator">Estimate your team's time</a>
+          <a href="/monitor">Open Team Monitor</a>
         </Button>
       </div>
       <dl className="mt-12 grid grid-cols-2 border-y border-zinc-200 md:grid-cols-4">

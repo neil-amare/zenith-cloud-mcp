@@ -26,9 +26,18 @@ export function registerSiteHealthTools(
     {
       includeTargets: z.boolean().optional(),
       forceRebuild: z.boolean().optional(),
+      query: z.string().optional(),
+      offset: z.number().int().min(0).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
     },
-    async ({ includeTargets, forceRebuild }) => {
+    async ({ includeTargets, forceRebuild, query, offset, limit }) => {
       const sum = await requireWatchdog().getSiteHealth({ forceRebuild });
+      const q = (query || "").trim().toLowerCase();
+      const filtered = q
+        ? sum.targets.filter((t) => t.slug.toLowerCase().includes(q) || t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q))
+        : sum.targets;
+      const start = offset ?? 0;
+      const cap = limit ?? 60;
       return {
         generatedAtPH: sum.generatedAtPh,
         stale: sum.stale,
@@ -37,10 +46,18 @@ export function registerSiteHealthTools(
         openIncidents: sum.incidents,
         migrationsSummary: {
           totalPairs: sum.migrations.totalPairs,
+          pairedCount: sum.migrations.pairedCount,
+          cmsOnlyCount: sum.migrations.cmsOnlyCount,
           readyOrVerified: sum.migrations.readyOrVerified,
           cutOver: sum.migrations.cutOver,
         },
-        ...(includeTargets !== false ? { targets: sum.targets.slice(0, 40) } : {}),
+        ...(includeTargets !== false
+          ? {
+              targetsTotalMatched: filtered.length,
+              targetsOffset: start,
+              targets: filtered.slice(start, start + cap),
+            }
+          : {}),
       };
     },
     true,

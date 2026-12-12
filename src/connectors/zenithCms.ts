@@ -501,6 +501,13 @@ export class ZenithCmsConnector {
         }))
         .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
         .slice(0, 12),
+      publishedPagesList: (summaryLps.length ? summaryLps : lpCol.items)
+        .filter((p) => String(p.status || "") === "published" && Boolean(p.slug))
+        .map((p) => ({
+          id: String(p.id || p.slug || ""),
+          slug: String(p.slug || ""),
+          title: String(p.title || p.slug || ""),
+        })),
       campaignProblems: problemsJson,
       newestAt,
     };

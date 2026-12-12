@@ -4,6 +4,7 @@
 import type { ServiceId } from "../shared/vault.js";
 import { BRIEF_SPEEDUP } from "./benchmarks.js";
 import type { MonitorSnapshot } from "./monitorData.js";
+import type { SiteHealthSummary } from "../watchdog/types.js";
 
 export const BENCH = {
   briefWarmMs: "41 ms",
@@ -248,6 +249,37 @@ export interface MonitorData extends PageBase {
   error: string | null;
 }
 
-export type PortalData = LoginData | SignupData | ResetData | ResetExpiredData | ConsentData | SetupData | ConnectionsData | BenchmarksData | MonitorData;
+export interface SiteHealthPageData extends PageBase {
+  page: "site-health";
+  issuer: string;
+  mcpUrl: string;
+  user: PortalUser & { id: string };
+  siteHealth: SiteHealthSummary | null;
+  flash: string | null;
+  error: string | null;
+}
+
+export interface PageSpeedPageData extends PageBase {
+  page: "page-speed";
+  issuer: string;
+  mcpUrl: string;
+  user: PortalUser & { id: string };
+  siteHealth: SiteHealthSummary | null;
+  flash: string | null;
+  error: string | null;
+}
+
+export type PortalData =
+  | LoginData
+  | SignupData
+  | ResetData
+  | ResetExpiredData
+  | ConsentData
+  | SetupData
+  | ConnectionsData
+  | BenchmarksData
+  | MonitorData
+  | SiteHealthPageData
+  | PageSpeedPageData;
 
 export const PORTAL_DATA_ELEMENT_ID = "zenith-portal-data";

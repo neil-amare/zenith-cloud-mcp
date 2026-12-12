@@ -732,32 +732,46 @@ export function diffWordPressPages(
 const BOT_AUTHOR_RE = /(staging check|bot\b|webhook|notifier|github actions|ci\b|monitor\b|cron\b|health check)/i;
 const NOTIF_CHANNEL_RE = /(^|[-_#])(notifs?|notifications?|alerts?|logs?|ci|deploys?|staging-check)([-_]|$)/i;
 const PASSING_BOT_RE = /(scenarios? passed|all checks? passed|build succeeded|deploy succeeded|100% passed|\b\d+\/\d+\s+(scenarios?\s+)?passed\b)/i;
-const CRITICAL_SIGNAL_RE = /(❌|🔴|\b(failed|failure|outage|down|broken|incident|rollback|reverted|timed out|urgent|asap|blocker|blocked|not working|stopped working|500|502|503)\b)/i;
-const HIGH_ASK_RE = /\b(ok to merge|okay to merge|can you|could you|can we|should we|please check|please review|please confirm|pls check|pls confirm|pls review|need your|need approval|waiting on|let me know|approve|approval|deadline|due today|before launch|before flip|go ahead\?)\b/i;
-const CASUAL_FYI_RE = /^(\*\*[^*]+\*\*\s*)?(noted\b|got it\b|fyi\b|heads[- ]up\b|yeah\b|yep\b|yup\b|lol\b|haha|just saying\b|all good\b)/i;
+const CLAUSE_NEGATED_CRITICAL_RE = /\b(no outage|no issue|no issues|no problem|not down|not broken|not failing|working fine|back up|price is down to|down to \d+|down by \d+|marked down|markdown|price drop|discount down)\b/i;
+const CRITICAL_SIGNAL_RE = /(❌|🔴|\b(checkout\s+(is\s+)?down|site\s+(is\s+)?down|page\s+(is\s+)?down|server\s+(is\s+)?down|app\s+(is\s+)?down|api\s+(is\s+)?down|went down|failed|failure|outage|broken|incident|rollback|reverted|timed out|urgent|asap|blocker|blocked|not working|stopped working|http\s*50[023]|error\s*50[023]|status\s*50[023])\b)/i;
+const HIGH_ASK_RE = /(?:^|\b)(approved\?|ok to merge|okay to merge|can you|could you|can we|should we|please check|please review|please confirm|pls check|pls confirm|pls review|paki[- ]?check|pwede pa[- ]?check|pa[- ]?check|paki[- ]?review|pa[- ]?approve|paki[- ]?confirm|bago mag[- ]?live|need your|need approval|waiting on|let me know|approve\b|approval\b|deadline\b|due today|before launch|before flip|go ahead\?)/i;
+const CASUAL_FYI_RE = /^(\*\*[^*]+\*\*\s*)?(noted\b|got it\b|fyi\b|heads[- ]up\b|yeah\b|yep\b|yup\b|lol\b|haha|just saying\b|all good\b|lunch is here\b)/i;
 
 export type AskSeverity = "critical" | "high" | "normal";
 
+function hasUnnegatedCriticalClause(text: string): boolean {
+  const clauses = text.split(/(?:[.!?;]|\bbut\b|\bhowever\b|\bthough\b|\bpero\b)/i);
+  for (const raw of clauses) {
+    const clause = raw.trim();
+    if (!clause) continue;
+    if (CLAUSE_NEGATED_CRITICAL_RE.test(clause)) continue;
+    if (CRITICAL_SIGNAL_RE.test(clause)) return true;
+  }
+  return false;
+}
+
 export function classifyAskSeverity(text: string, author = "", ref = ""): AskSeverity | null {
   const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length < 18) return null;
+  if (normalized.length < 6) return null;
   const noUrls = normalized.replace(/https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim();
-  if (noUrls.length < 12) return null;
+  if (noUrls.length < 6) return null;
 
   const isBotOrNotif = BOT_AUTHOR_RE.test(author) || NOTIF_CHANNEL_RE.test(ref);
+  const hasCritical = hasUnnegatedCriticalClause(noUrls);
   if (isBotOrNotif) {
     // Never turn passing automated CI/E2E notifications into open asks; only surface real failures
-    if (PASSING_BOT_RE.test(noUrls) && !CRITICAL_SIGNAL_RE.test(noUrls)) return null;
-    if (CRITICAL_SIGNAL_RE.test(noUrls)) return "critical";
+    if (PASSING_BOT_RE.test(noUrls) && !hasCritical) return null;
+    if (hasCritical) return "critical";
     return null;
   }
 
-  if (PASSING_BOT_RE.test(noUrls) && !CRITICAL_SIGNAL_RE.test(noUrls)) return null;
-  if (CRITICAL_SIGNAL_RE.test(noUrls)) return "critical";
+  if (PASSING_BOT_RE.test(noUrls) && !hasCritical) return null;
+  if (hasCritical) return "critical";
 
   const hasDirectQuestion = /[^\s]\?(?:\s|$|["')])/.test(noUrls);
   if (HIGH_ASK_RE.test(noUrls) || hasDirectQuestion) {
     if (CASUAL_FYI_RE.test(noUrls) && !hasDirectQuestion) return null;
+    if (noUrls.length < 14 && !HIGH_ASK_RE.test(noUrls)) return null;
     return "high";
   }
   return null;
@@ -992,10 +1006,23 @@ export function isActiveManilaHours(utcDate: Date): boolean {
 }
 
 export function detectResolutionText(text: string): boolean {
-  if (/\b(no idea|not yet|not sure|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later)\b/i.test(text)) {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  // A question is never a confirmation or approval
+  if (/\?\s*$/.test(trimmed)) return false;
+  // Any denial, hesitation, or Taglish/English negation keeps the ask open
+  if (
+    /\b(no idea|not yet|not sure|not approved|not ok|not okay|not done|not ready|don't approve|do not approve|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i.test(
+      trimmed,
+    )
+  ) {
     return false;
   }
-  return /\b(done|fixed|live now|pushed|merged|cleared|resolved|confirmed|completed|all clear|removed|updated on prod|applied|yess*!?|yes\b|keep it|got it|sounds good|approved|looks good|lgtm|noted|thanks|thank you|go ahead|ok\b|okay\b)\b/i.test(text);
+  // Require a substantive decision/completion phrase (never bare "Thanks!" alone)
+  if (/^(thanks!?|thank you!?|ty!?|salamat!?|noted!?|okay!?|ok!?)$/i.test(trimmed)) return false;
+  return /\b(done|fixed|live now|pushed|merged|cleared|resolved|confirmed|completed|all clear|removed|updated on prod|applied|yess*!?|yes\b|oo\b|sige\b|tapos na|ayos na|ok na|okay na|keep it|got it|sounds good|approved|looks good|lgtm|go ahead)\b/i.test(
+    trimmed,
+  );
 }
 
 export async function autoDetectClearedAsks(
@@ -1010,7 +1037,7 @@ export async function autoDetectClearedAsks(
     .all<{ id: string; source: string; source_ref: string | null; ask_text?: string | null; owner: string | null; created_at: string }>();
   const updates: D1PreparedStatement[] = [];
   const now = new Date().toISOString();
-  const negativeReplyRe = /\b(no idea|not sure|not yet|still checking|still working|can't|cannot|haven't|didn't|idk|dunno|not me)\b/i;
+  const negativeReplyRe = /\b(no idea|not sure|not yet|not approved|not ok|not okay|not done|not ready|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|idk|dunno|not me|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i;
   const extractKeywords = (s: string) =>
     new Set(
       s
@@ -1022,39 +1049,48 @@ export async function autoDetectClearedAsks(
   for (const ask of openRows.results) {
     const askOwner = (ask.owner || "").trim().toLowerCase();
     const ownerFirst = askOwner.split(/[\s.@]/)[0] || "";
-    const askIdTail = ask.id.includes(":") ? ask.id.slice(ask.id.indexOf(":") + 1) : ask.id;
+    const askIdTail = ask.id.includes(":") ? ask.id.slice(ask.id.lastIndexOf(":") + 1) : ask.id;
     const isChannel = Boolean(ask.source_ref && ask.source_ref.startsWith("#"));
+    const isDm = Boolean(ask.source_ref && /^dm:/i.test(ask.source_ref));
     const askKeywords = extractKeywords(ask.ask_text || "");
     const match = recentMessages.find((m) => {
       if (m.source !== ask.source) return false;
       if (!m.ref || !ask.source_ref || m.ref !== ask.source_ref) return false;
       if (m.ts <= ask.created_at) return false;
       if (negativeReplyRe.test(m.text)) return false;
+      if (/\?\s*$/.test(m.text.trim())) return false;
       const replyAuthor = (m.author || "").trim().toLowerCase();
       const differentPersonReplied = Boolean(askOwner && replyAuthor && replyAuthor !== askOwner);
       const sameThread = Boolean(m.threadRootId && m.threadRootId === askIdTail);
-      if (sameThread && (differentPersonReplied || detectResolutionText(m.text))) return true;
-      // In a DM, any later reply from the other person clears the ask
-      if (!isChannel && differentPersonReplied) return true;
-      // In a multi-person channel, require either mentioning the asker or keyword overlap alongside resolution text
+      const hasResolution = detectResolutionText(m.text);
+      if (sameThread && hasResolution) return true;
       const lowerReply = m.text.toLowerCase();
       const mentionsAsker = Boolean(ownerFirst && ownerFirst.length >= 3 && lowerReply.includes(ownerFirst));
-      if (mentionsAsker && (differentPersonReplied || detectResolutionText(m.text))) return true;
-      if (detectResolutionText(m.text) && askKeywords.size > 0) {
+      let keywordOverlap = false;
+      if (askKeywords.size > 0) {
         for (const kw of askKeywords) {
-          if (lowerReply.includes(kw)) return true;
+          if (lowerReply.includes(kw)) { keywordOverlap = true; break; }
         }
       }
+      // In an explicit DM, a genuine resolution reply from the other person clears the ask
+      if (isDm && differentPersonReplied && hasResolution) return true;
+      // In a group conversation or channel (with or without #), require thread match, asker mention + resolution, or keyword overlap + resolution
+      if (!isChannel && !isDm && differentPersonReplied && hasResolution && (sameThread || mentionsAsker || keywordOverlap)) return true;
+      if (mentionsAsker && hasResolution) return true;
+      if (hasResolution && keywordOverlap) return true;
       return false;
     });
     if (match) {
-      const replyEvidence = match.id ? `reply:${match.source}:${match.id} by ${match.author || "user"}` : null;
+      const strongResolution = detectResolutionText(match.text);
+      const nextStatus = strongResolution ? "answered" : "likely_cleared";
+      const reason = `Reply from ${match.author || "teammate"}: ${match.text.replace(/\s+/g, " ").slice(0, 120)}`;
+      const realLink = extractLinks(match.text)[0] || null;
       updates.push(
         db
           .prepare(
-            "UPDATE open_asks SET status = 'answered', updated_at = ?1, cleared_at = ?2, evidence_url = COALESCE(evidence_url, ?3) WHERE id = ?4 AND status = 'open'",
+            "UPDATE open_asks SET status = ?1, updated_at = ?2, cleared_at = ?3, cleared_reason = ?4, evidence_url = COALESCE(evidence_url, ?5) WHERE id = ?6 AND status = 'open'",
           )
-          .bind(now, match.ts, replyEvidence, ask.id),
+          .bind(nextStatus, now, match.ts, reason, realLink, ask.id),
       );
     }
   }

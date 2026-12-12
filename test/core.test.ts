@@ -151,13 +151,14 @@ function createFakeDb() {
       const rows = [...openAsks.values()].filter((a) => a.status === "open");
       return { results: rows };
     }
-    if (q.startsWith("UPDATE open_asks SET status = 'answered'")) {
-      const row = openAsks.get(String(args[3]));
+    if (q.startsWith("UPDATE open_asks SET status = ?1")) {
+      const row = openAsks.get(String(args[5]));
       if (row && row.status === "open") {
-        row.status = "answered";
-        row.updated_at = args[0];
-        row.cleared_at = args[1];
-        row.evidence_url = row.evidence_url || args[2];
+        row.status = String(args[0]);
+        row.updated_at = args[1];
+        row.cleared_at = args[2];
+        row.cleared_reason = args[3];
+        row.evidence_url = row.evidence_url || args[4];
       }
       return { meta: { changes: 1 } };
     }
@@ -671,9 +672,9 @@ describe("accuracy & completeness fixes", () => {
     ]);
     expect(cleared).toBe(2);
     expect(fake.openAsks.get("pumble:ask1")?.status).toBe("answered");
-    expect(fake.openAsks.get("pumble:ask1")?.evidence_url).toBe("reply:pumble:r1 by Neriza");
+    expect(String(fake.openAsks.get("pumble:ask1")?.cleared_reason || "")).toContain("Neriza");
     expect(fake.openAsks.get("pumble:ask2")?.status).toBe("answered");
-    expect(fake.openAsks.get("pumble:ask2")?.evidence_url).toBe("reply:pumble:r2 by Kinah");
+    expect(String(fake.openAsks.get("pumble:ask2")?.cleared_reason || "")).toContain("Kinah");
     // Unrelated ask in the same channel must NOT be cleared (AW-52)
     expect(fake.openAsks.get("pumble:ask3")?.status).toBe("open");
   });
@@ -1335,6 +1336,58 @@ describe("accuracy & completeness fixes", () => {
     expect(classifyAskSeverity("**lp scope and pause:** noted, only /lp-1/. I'll give Kinah a heads-up", "Neil Daquioag", "engr-amr-lp")).toBeNull();
     expect(classifyAskSeverity("One more PR #51. CI green. Ok to merge #51 with the others?", "Neil Daquioag", "engr-amr-lp")).toBe("high");
     expect(classifyAskSeverity("❌ Checkout -> Shopify E2E failed 3/27 scenarios on prod", "Amare Staging Check", "engr-notifs-stg")).toBe("critical");
+    // Audit behavioral regression cases: English, Taglish, short alerts, and clause-level negation
+    expect(classifyAskSeverity("Checkout down", "Ana", "Marketing")).toBe("critical");
+    expect(classifyAskSeverity("Approved?", "Ana", "Marketing")).toBe("high");
+    expect(classifyAskSeverity("Paki-check po ang presyo bago mag-live", "Ana", "Marketing")).toBe("high");
+    expect(classifyAskSeverity("Pwede pa-check po ng presyo?", "Ana", "Marketing")).toBe("high");
+    expect(classifyAskSeverity("No outage today. The page is fine.", "Ana", "Marketing")).toBeNull();
+    expect(classifyAskSeverity("The price is down to 500 pesos.", "Ana", "Marketing")).toBeNull();
+    expect(classifyAskSeverity("Price is 500 pesos.", "Ana", "Marketing")).toBeNull();
+    expect(classifyAskSeverity("The page is fine, but checkout is down", "Ana", "Marketing")).toBe("critical");
+    expect(detectResolutionText("Price is not approved.")).toBe(false);
+    expect(detectResolutionText("Hindi approved ang price.")).toBe(false);
+    expect(detectResolutionText("Hindi pa po tapos.")).toBe(false);
+    expect(detectResolutionText("Thanks!")).toBe(false);
+    expect(detectResolutionText("Approved?")).toBe(false);
+    expect(detectResolutionText("Lunch is here.")).toBe(false);
+  });
+
+  it("keeps approval asks open when Ben sends questions, denials, or generic thanks", async () => {
+    const fake = createFakeDb();
+    fake.openAsks.set("amare:ask_price", {
+      id: "amare:ask_price",
+      source: "amare",
+      source_ref: "Marketing",
+      ask_text: "Can you approve the new price today?",
+      owner: "Ana",
+      status: "open",
+      created_at: "2026-12-12T08:00:00.000Z",
+      updated_at: "2026-12-12T08:00:00.000Z",
+      evidence_url: null,
+    });
+    const cleared = await autoDetectClearedAsks(fake.db, [
+      { id: "m1", source: "amare", ref: "Marketing", author: "Ben", text: "Lunch is here.", ts: "2026-12-12T08:05:00.000Z" },
+      { id: "m2", source: "amare", ref: "Marketing", author: "Ben", text: "Hindi pa po tapos.", ts: "2026-12-12T08:06:00.000Z" },
+      { id: "m3", source: "amare", ref: "Marketing", author: "Ben", text: "Price is not approved.", ts: "2026-12-12T08:07:00.000Z" },
+      { id: "m4", source: "amare", ref: "Marketing", author: "Ben", text: "Hindi approved ang price.", ts: "2026-12-12T08:08:00.000Z" },
+      { id: "m5", source: "amare", ref: "Marketing", author: "Ben", text: "Thanks!", ts: "2026-12-12T08:09:00.000Z" },
+      { id: "m6", source: "amare", ref: "Marketing", author: "Ben", text: "Approved?", ts: "2026-12-12T08:10:00.000Z" },
+    ]);
+    expect(cleared).toBe(0);
+    expect(fake.openAsks.get("amare:ask_price")?.status).toBe("open");
+  });
+
+  it("flags partial checkout link mismatches, expired campaign markers, and missing real tracking scripts", async () => {
+    const { inspectHtmlSignals } = await import("../src/watchdog/probe.js");
+    const html = `<!doctype html><html><head><meta name="zs-campaign-state" content="expired"></head><body>
+      <a href="https://ck.tryzenith.ph/checkout-cream1-300off">Buy 1</a>
+      <a href="https://ck.tryzenith.ph/checkout-unknown-broken">Buy 2</a>
+    </body></html>`;
+    const sig = inspectHtmlSignals(html, "cms", "https://promo.tryzenith.ph/lp-1/", new Set(["ck.tryzenith.ph"]));
+    expect(sig.checkoutLinks.length).toBe(2);
+    expect(sig.expiredStateMarker).toBe(true);
+    expect(sig.tracking.gtm || sig.tracking.metaPixel || sig.tracking.plausible || sig.tracking.zenithTrack).toBe(false);
   });
 });
 

@@ -192,7 +192,7 @@ function compareRows(data: SetupData) {
     { topic: "Chat space", old: "A chat gets slow after about 5 catch-ups", cloud: "About 90 catch-ups before a chat gets slow, 18x lighter" },
     { topic: "When a site changes", old: "Breaks on every laptop until each one is fixed", cloud: "Fixed once in the cloud, working for everyone" },
     { topic: "Privacy", old: "Logins saved in files on your laptop", cloud: "Your Gmail and DMs stay private to you" },
-    { topic: "Cost", old: "Laptop memory and waiting time", cloud: "$0 extra" },
+    { topic: "Maintenance", old: "Every laptop breaks and has to be updated manually", cloud: "Maintained once in Amare's cloud" },
   ];
 }
 
@@ -566,7 +566,6 @@ const FAQ = [
   },
   { q: "Is my Gmail private?", a: "Yes. Your Gmail, Drive, Amare Work, and Pumble DMs are only visible to you. Nobody else on the team can see them." },
   { q: "How fresh is the data?", a: "Chat every 5 min, boards and pages every 30 min, Checkout every 4 hr, from 9 AM to 2 AM PHT." },
-  { q: "Does it cost anything?", a: "No. It runs on Amare's existing Cloudflare plan. $0 extra." },
   {
     q: "Does the free ChatGPT plan work?",
     a: "Custom connectors usually need ChatGPT Plus or Pro, or a workspace admin to turn them on. If you can't add one, ask Neil. Claude and coding agents work too.",

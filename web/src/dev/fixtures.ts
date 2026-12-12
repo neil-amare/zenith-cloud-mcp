@@ -130,6 +130,7 @@ function monitor(empty: boolean): PortalData {
     category,
     dueDate: null,
     evidenceUrl: null,
+    clearedReason: null,
     updatedLabel,
     updatedPh,
     isPrivate: false,
@@ -137,12 +138,14 @@ function monitor(empty: boolean): PortalData {
   });
   const task = (id: string, name: string, status: string, owner: string, dueDate: string | null, category: MonitorCategory, boardName = "Zenith LP Pipeline", groupTitle = "This week"): MonitorTaskView => ({
     id,
+    boardId: "5030460806",
     boardName,
     groupTitle,
     name,
     status,
     owner,
     dueDate,
+    url: `https://tryzenith.monday.com/boards/5030460806/pulses/${id}`,
     category,
     updatedLabel: "2 hr ago",
     updatedPh: ph(12, "3:10 PM"),
@@ -250,18 +253,27 @@ function monitor(empty: boolean): PortalData {
     generatedAtPh: ph(12, "5:19 PM"),
     manilaDate: "2026-12-12",
     windowHours: 24,
+    todayPh: false,
+    scope: "shared",
+    query: "",
+    todaySummary: empty ? "All monitored team work looks clear right now." : "2 campaigns are live. 1 campaign is still a draft inside its scheduled window.",
     counts: {
       healthySources: empty ? 2 : 6,
       totalSources: 9,
       openAsks: openAsks.length,
       answeredAsks: answeredAsks.length,
       activeTasks: empty ? 0 : 214,
+      readyTasks: empty ? 0 : 88,
+      inProgressTasks: empty ? 0 : 126,
+      tasksMatched: tasks.length,
       overdueItems: calendarItems.filter((c) => c.overdue).length,
+      missingDueDateTasks: 12,
       unassignedTasks: 1,
       eventsInWindow: empty ? 0 : 203,
       eventsShown: events.length,
       activeCampaigns: campaigns.filter((c) => c.kind === "active").length,
       alerts: 2,
+      privateHiddenCount: 1,
     },
     categoryCounts: empty
       ? { campaigns: 0, landing_pages: 0, checkout: 0, email_klaviyo: 0, team_ops: 0, engineering: 0 }
@@ -286,7 +298,9 @@ function monitor(empty: boolean): PortalData {
     openAsks,
     answeredAsks,
     tasks,
+    tasksHasMore: false,
     events,
+    eventsHasMore: false,
     campaigns,
     splits: empty
       ? []
@@ -307,6 +321,7 @@ function monitor(empty: boolean): PortalData {
           { owner: "Jo Reyes", tasks: 5, ready: 1, inProgress: 4 },
           { owner: "Unassigned", tasks: 3, ready: 0, inProgress: 3 },
         ],
+    savedViews: [],
     stats: {
       cmsPages: 96,
       cmsPublished: 71,
@@ -325,7 +340,7 @@ function monitor(empty: boolean): PortalData {
           generatedAtPh: ph(12, "5:19 PM"),
           stale: false,
           counts: { totalTargets: 18, checkedTargets: 18, passing: 16, warning: 1, failing: 1, blocked: 0, unchecked: 0, openIncidents: 2, criticalIncidents: 1 },
-          performance: { cmsMedianTtfbMs: 74, wpMedianTtfbMs: 412, cacheHitRatePct: 91 },
+          performance: { cmsMedianTtfbMs: 74, wpMedianTtfbMs: 412, cacheHitRatePct: 91, cacheStaleCount: 0, redirectedCount: 1 },
           incidents: [
             { incidentId: "inc_1", targetId: "cms:lp-1-scratch", url: "https://promo.tryzenith.ph/lp-1-scratch/", checkCode: "missing_checkout_cta", severity: "warning", status: "open", title: "lp-1-scratch: missing checkout cta", detail: "Active campaign page had no checkout links in initial HTML.", openedMs: Date.now() - 1200_000, openedPh: ph(12, "4:59 PM"), lastSeenPh: ph(12, "5:18 PM"), ackBy: null },
           ],
@@ -335,6 +350,8 @@ function monitor(empty: boolean): PortalData {
           ],
           migrations: {
             totalPairs: 5,
+            pairedCount: 3,
+            cmsOnlyCount: 2,
             readyOrVerified: 4,
             cutOver: 2,
             pairs: [

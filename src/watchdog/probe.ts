@@ -48,14 +48,16 @@ export function inspectHtmlSignals(html: string, source: string, url: string, ch
   const gtm = /googletagmanager\.com\/gtm\.js|GTM-[A-Z0-9]{4,}/i.test(html);
   const metaPixel = /connect\.facebook\.net\/.*fbevents\.js|fbq\s*\(/i.test(html);
   const plausible = /plausible\.io\/js\/|data-domain=/i.test(html);
-  const zenithTrack = /zenith-track\.js|data-zs-config|zs-campaign-state/i.test(html);
+  const zenithTrack = /zenith-track\.js/i.test(html);
   const stateMatch = html.match(/name=["']zs-campaign-state["'][^>]*content=["']([^"']+)["']/i)
     || html.match(/data-zs-campaign=["']([^"']+)["']/i);
   const campaignState = stateMatch ? stateMatch[1].trim() : null;
+  const expiredStateMarker = Boolean(campaignState && /\b(expired|ended|inactive|paused|draft)\b/i.test(campaignState));
   const soft404 = /<title>[^<]*(404|not found|page not found)[^<]*<\/title>/i.test(html);
   return {
     checkoutLinks,
     tracking: { gtm, metaPixel, plausible, zenithTrack, campaignState },
+    expiredStateMarker,
     soft404,
     isLandingPage: source === "cms" || source === "wordpress",
   };
@@ -169,9 +171,17 @@ export async function runHttpProbe(args: {
           verdict: anyTracking ? "pass" : "warn",
           severity: "warning",
           message: anyTracking
-            ? `Tracking active (${[signals.tracking.gtm ? "GTM" : "", signals.tracking.metaPixel ? "Meta" : "", signals.tracking.plausible ? "Plausible" : "", signals.tracking.zenithTrack ? "Zenith" : ""].filter(Boolean).join(", ")}).`
-            : "No GTM, Meta Pixel, Plausible, or Zenith tracking tag detected in HTML.",
+            ? `Markup tags present (${[signals.tracking.gtm ? "GTM" : "", signals.tracking.metaPixel ? "Meta" : "", signals.tracking.plausible ? "Plausible" : "", signals.tracking.zenithTrack ? "zenith-track.js" : ""].filter(Boolean).join(", ")}). Browser receipt not yet verified.`
+            : "No GTM, Meta Pixel, Plausible, or zenith-track.js script detected in page HTML.",
         });
+        if (args.campaignSlug && signals.expiredStateMarker) {
+          checks.push({
+            code: "campaign_state_mismatch",
+            verdict: "fail",
+            severity: "critical",
+            message: `Active campaign page (${args.campaignSlug}) still carries expired or inactive state marker (${signals.tracking.campaignState}).`,
+          });
+        }
         if (args.campaignSlug && signals.checkoutLinks.length === 0) {
           checks.push({ code: "missing_checkout_cta", verdict: "warn", severity: "warning", message: `Active campaign page (${args.campaignSlug}) had no checkout links in initial HTML.` });
         }
@@ -187,10 +197,21 @@ export async function runHttpProbe(args: {
             }
           } catch {}
         }
-        if (unmatched.length > 0 && unmatched.length === signals.checkoutLinks.length) {
-          checks.push({ code: "checkout_link_mismatch", verdict: "warn", severity: "warning", message: `${unmatched.length} checkout link(s) did not match synced Checkout pages.` });
+        const matchedCount = signals.checkoutLinks.length - unmatched.length;
+        if (unmatched.length > 0) {
+          checks.push({
+            code: "checkout_link_mismatch",
+            verdict: "warn",
+            severity: "warning",
+            message: `${matchedCount} of ${signals.checkoutLinks.length} checkout buttons matched synced inventory (${unmatched.length} unmatched: ${unmatched[0].slice(0, 70)}).`,
+          });
         } else if (signals.checkoutLinks.length > 0) {
-          checks.push({ code: "checkout_links_ok", verdict: "pass", severity: "warning", message: `${signals.checkoutLinks.length} checkout link(s) verified against synced inventory.` });
+          checks.push({
+            code: "checkout_links_ok",
+            verdict: "pass",
+            severity: "warning",
+            message: `All ${signals.checkoutLinks.length} checkout button(s) matched synced inventory.`,
+          });
         }
       }
       const hasFail = checks.some((c) => c.verdict === "fail");

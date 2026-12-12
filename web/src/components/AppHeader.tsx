@@ -1,4 +1,4 @@
-import { Activity, BookOpen, Copy, LogIn, LogOut, Menu, Plug, Share2, Sparkles, UserPlus, Users } from "lucide-react";
+import { Activity, BookOpen, Copy, Gauge, Globe, LogIn, LogOut, Menu, Plug, Share2, Sparkles, UserPlus, Users } from "lucide-react";
 
 import type { PortalUser } from "../../../src/auth/portalData";
 import { BrandLockup, ZenithWordmark } from "@/components/BrandIcons";
@@ -17,7 +17,7 @@ import {
 import { copyText } from "@/lib/copy";
 import { cn } from "@/lib/utils";
 
-type ActivePage = "setup" | "monitor" | "benchmarks" | "connections";
+type ActivePage = "setup" | "monitor" | "site-health" | "page-speed" | "benchmarks" | "connections";
 
 const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
 
@@ -25,6 +25,8 @@ const NAV = [
   { href: "/setup", page: "setup", label: "Start", icon: BookOpen },
   { href: "/benchmarks", page: "benchmarks", label: "Why switch", icon: Sparkles },
   { href: "/monitor", page: "monitor", label: "Team Monitor", icon: Activity },
+  { href: "/site-health", page: "site-health", label: "Website Health", icon: Globe },
+  { href: "/page-speed", page: "page-speed", label: "Page Speed", icon: Gauge },
 ] as const;
 
 function NavLink({ href, active, children, className }: { href: string; active?: boolean; children: React.ReactNode; className?: string }) {
@@ -184,17 +186,20 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
 
         <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5">
           {NAV.map(({ href, page, label }) => (
-            <NavLink key={page} href={href} active={active === page} className="hidden md:inline-flex">
+            <NavLink key={page} href={href} active={active === page} className="hidden lg:inline-flex">
               {label}
             </NavLink>
           ))}
           {user ? (
             <>
-              <NavLink href="/monitor" active={active === "monitor"} className="md:hidden">
+              <NavLink href="/monitor" active={active === "monitor"} className="lg:hidden">
                 Monitor
               </NavLink>
+              <NavLink href="/site-health" active={active === "site-health"} className="hidden sm:inline-flex lg:hidden">
+                Website
+              </NavLink>
               <NavLink href="/connections" active={active === "connections"}>
-                Connections
+                Connected apps
               </NavLink>
               <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
               <form id="logoutForm" method="POST" action="/logout" hidden />

@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
 
@@ -7,10 +7,13 @@ import type { PortalData } from "../../src/auth/portalData";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { readPortalData } from "@/lib/portal";
 import { ConsentPage, LoginPage, ResetExpiredPage, ResetPasswordPage, SignupPage } from "@/pages/AuthPages";
-import { BenchmarksPage } from "@/pages/BenchmarksPage";
-import { ConnectionsPage } from "@/pages/ConnectionsPage";
-import { MonitorPage } from "@/pages/MonitorPage";
-import { SetupPage } from "@/pages/SetupPage";
+
+const BenchmarksPage = lazy(() => import("@/pages/BenchmarksPage").then((m) => ({ default: m.BenchmarksPage })));
+const ConnectionsPage = lazy(() => import("@/pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
+const MonitorPage = lazy(() => import("@/pages/MonitorPage").then((m) => ({ default: m.MonitorPage })));
+const SetupPage = lazy(() => import("@/pages/SetupPage").then((m) => ({ default: m.SetupPage })));
+const SiteHealthPage = lazy(() => import("@/pages/SiteHealthPage").then((m) => ({ default: m.SiteHealthPage })));
+const PageSpeedPage = lazy(() => import("@/pages/PageSpeedPage").then((m) => ({ default: m.PageSpeedPage })));
 
 function Page({ data }: { data: PortalData }) {
   switch (data.page) {
@@ -32,6 +35,10 @@ function Page({ data }: { data: PortalData }) {
       return <BenchmarksPage data={data} />;
     case "monitor":
       return <MonitorPage data={data} />;
+    case "site-health":
+      return <SiteHealthPage data={data} />;
+    case "page-speed":
+      return <PageSpeedPage data={data} />;
   }
 }
 
@@ -46,7 +53,9 @@ async function boot() {
   createRoot(root).render(
     <StrictMode>
       <TooltipProvider>
-        <Page data={data} />
+        <Suspense fallback={<div className="shell pt-14 text-sm text-zinc-500">Loading...</div>}>
+          <Page data={data} />
+        </Suspense>
         <Toaster
           position="bottom-right"
           toastOptions={{

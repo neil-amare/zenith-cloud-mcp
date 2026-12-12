@@ -1,7 +1,7 @@
 export type ProbeVerdict = "pass" | "warn" | "fail" | "blocked" | "unknown";
 export type IncidentSeverity = "critical" | "warning";
 export type IncidentStatus = "open" | "acknowledged" | "resolved";
-export type MigrationStage = "discovered" | "mapped" | "parity_failed" | "ready" | "cut_over" | "verified";
+export type MigrationStage = "cms_only" | "discovered" | "mapped" | "parity_failed" | "ready" | "cut_over" | "verified";
 
 export interface WatchdogQueueMsg {
   targetId: string;
@@ -61,9 +61,12 @@ export interface WatchdogTargetHealthView {
   httpStatus: number;
   ttfbMs: number;
   cacheStatus: string;
+  finalUrl?: string;
+  redirected?: boolean;
   checkoutLinksCount: number;
   brokenCheckoutCount: number;
   trackingOk: boolean;
+  trackingEvidence?: "markup_tags" | "none" | "not_applicable";
   checkedPh: string | null;
   checkedLabel: string | null;
   checks: ProbeCheckItem[];
@@ -102,11 +105,15 @@ export interface SiteHealthSummary {
     cmsMedianTtfbMs: number | null;
     wpMedianTtfbMs: number | null;
     cacheHitRatePct: number | null;
+    cacheStaleCount: number;
+    redirectedCount: number;
   };
   incidents: WatchdogIncidentView[];
   targets: WatchdogTargetHealthView[];
   migrations: {
     totalPairs: number;
+    pairedCount: number;
+    cmsOnlyCount: number;
     readyOrVerified: number;
     cutOver: number;
     pairs: MigrationPairView[];

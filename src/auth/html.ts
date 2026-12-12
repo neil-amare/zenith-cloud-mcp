@@ -14,6 +14,7 @@ import {
   type LiveSourceView,
   type LoginData,
   type MonitorData,
+  type PageSpeedPageData,
   type PortalData,
   type PortalUser,
   type ResetData,
@@ -21,9 +22,11 @@ import {
   type ServiceView,
   type SetupData,
   type SignupData,
+  type SiteHealthPageData,
   type TeamAdoptionView,
 } from "./portalData.js";
 import type { MonitorSnapshot } from "./monitorData.js";
+import type { SiteHealthSummary } from "../watchdog/types.js";
 
 // Every page is the same document: fonts, /assets/portal.css, /assets/portal.js (served by
 // Workers Static Assets from dist/web), and a JSON bootstrap the React portal renders from.
@@ -328,6 +331,50 @@ export function renderMonitorPage(opts: {
     error: opts.error || null,
   };
   return pageShell(`Live Monitor | ${opts.brand} Cloud MCP`, data);
+}
+
+export function renderSiteHealthPage(opts: {
+  brand: string;
+  issuer: string;
+  mcpUrl: string;
+  user: UserRecord;
+  siteHealth: SiteHealthSummary | null;
+  flash?: string;
+  error?: string;
+}): Response {
+  const data: SiteHealthPageData = {
+    page: "site-health",
+    brand: opts.brand,
+    issuer: opts.issuer,
+    mcpUrl: opts.mcpUrl,
+    user: { ...portalUser(opts.user), id: opts.user.id },
+    siteHealth: opts.siteHealth,
+    flash: opts.flash || null,
+    error: opts.error || null,
+  };
+  return pageShell(`Website Health | ${opts.brand} Cloud MCP`, data);
+}
+
+export function renderPageSpeedPage(opts: {
+  brand: string;
+  issuer: string;
+  mcpUrl: string;
+  user: UserRecord;
+  siteHealth: SiteHealthSummary | null;
+  flash?: string;
+  error?: string;
+}): Response {
+  const data: PageSpeedPageData = {
+    page: "page-speed",
+    brand: opts.brand,
+    issuer: opts.issuer,
+    mcpUrl: opts.mcpUrl,
+    user: { ...portalUser(opts.user), id: opts.user.id },
+    siteHealth: opts.siteHealth,
+    flash: opts.flash || null,
+    error: opts.error || null,
+  };
+  return pageShell(`Page Speed & Migration | ${opts.brand} Cloud MCP`, data);
 }
 
 type RevealItem = {

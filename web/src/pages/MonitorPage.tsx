@@ -70,7 +70,7 @@ type MonitorTab = "asks" | "site-health" | "calendar" | "tasks" | "events" | "ca
 type TaskFilter = "all" | "overdue" | "progress" | "ready";
 type WhoFilter = "mine" | "team";
 
-const VALID_TABS: readonly MonitorTab[] = ["asks", "site-health", "calendar", "tasks", "events", "campaigns", "health"];
+const VALID_TABS: readonly MonitorTab[] = ["asks", "calendar", "tasks", "events", "campaigns", "health"];
 const WHO_KEY = "zenith_monitor_who";
 const TRENDS_KEY = "zenith_monitor_trends_open";
 const VALID_CATS = new Set<string>(MONITOR_CATEGORIES.map((c) => c.id));
@@ -1537,6 +1537,7 @@ const VERDICT_META: Record<ProbeVerdict, { label: string; badge: BadgeTone; dot:
 };
 
 const STAGE_META: Record<MigrationStage, { label: string; badge: BadgeTone }> = {
+  cms_only: { label: "CMS only", badge: "outline" },
   discovered: { label: "Found", badge: "outline" },
   mapped: { label: "Mapped", badge: "secondary" },
   parity_failed: { label: "Parity failed", badge: "destructive" },
@@ -2322,6 +2323,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [snap, setSnap] = React.useState<MonitorSnapshot>(data.snapshot);
   const [activeTab, setActiveTab] = React.useState<MonitorTab>(initTab);
   const [selectedHours, setSelectedHours] = React.useState<number>(data.snapshot.windowHours);
+  const [todayOnly, setTodayOnly] = React.useState<boolean>(Boolean(data.snapshot.todayPh));
+  const [tasksLimit, setTasksLimit] = React.useState<number>(60);
+  const [eventsLimit, setEventsLimit] = React.useState<number>(80);
   const [category, setCategory] = React.useState<CategoryFilter>(initCat);
   const [query, setQuery] = React.useState(initQ);
   const [who, setWho] = React.useState<WhoFilter>(initWho);
@@ -2344,7 +2348,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
-  const etagRef = React.useRef<{ hours: number; etag: string } | null>(null);
+  const etagRef = React.useRef<{ hours: number; key: string; etag: string } | null>(null);
   const tabsRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
@@ -2387,17 +2391,35 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     }
   }, [who]);
 
-  const fetchFresh = React.useCallback(async (hrs: number, silent = false) => {
+  const fetchFresh = React.useCallback(async (
+    hrs: number,
+    silent = false,
+    overrides?: { scope?: "shared" | "personal"; today?: boolean; q?: string; tasksLimit?: number; eventsLimit?: number },
+  ) => {
     const seq = ++reqSeqRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRefreshing(true);
     try {
+      const effScope = overrides?.scope ?? (who === "mine" ? "personal" : "shared");
+      const effToday = overrides?.today ?? todayOnly;
+      const effQ = overrides?.q ?? query;
+      const effTL = overrides?.tasksLimit ?? tasksLimit;
+      const effEL = overrides?.eventsLimit ?? eventsLimit;
+      const qs = new URLSearchParams({
+        hours: String(hrs),
+        scope: effScope,
+        tasksLimit: String(effTL),
+        eventsLimit: String(effEL),
+      });
+      if (effToday) qs.set("today", "1");
+      if (effQ.trim()) qs.set("q", effQ.trim());
+      const cacheKeyStr = qs.toString();
       const headers: Record<string, string> = { Accept: "application/json" };
       const known = etagRef.current;
-      if (known && known.hours === hrs) headers["If-None-Match"] = known.etag;
-      const res = await fetch(`/api/monitor/snapshot?hours=${hrs}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
+      if (known && known.hours === hrs && known.key === cacheKeyStr) headers["If-None-Match"] = known.etag;
+      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
       if (seq !== reqSeqRef.current) return;
       if (res.status === 304) {
         setLastCheckedMs(Date.now());
@@ -2409,7 +2431,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       const next = (await res.json()) as MonitorSnapshot;
       if (seq !== reqSeqRef.current) return;
       const tag = res.headers.get("ETag");
-      etagRef.current = tag ? { hours: hrs, etag: tag } : null;
+      etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
       setSnap(next);
       setLastCheckedMs(Date.now());
       setRefreshError(null);
@@ -2422,7 +2444,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     } finally {
       if (seq === reqSeqRef.current) setRefreshing(false);
     }
-  }, []);
+  }, [eventsLimit, query, tasksLimit, todayOnly, who]);
 
   React.useEffect(() => {
     if (!autoRefresh) return;
@@ -2541,8 +2563,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   };
   const visibleAnswered = showAllAnswered ? answeredAsks : answeredAsks.slice(0, 15);
   const newAskCount = scopedOpenAsks.filter((a) => parsePhMs(a.updatedPh) > lastSeenMs).length;
-  const readyTotal = (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
-  const progressTotal = (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
+  const readyTotal = snap.counts.readyTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
+  const progressTotal = snap.counts.inProgressTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
   const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
   const liveTone = refreshError ? "bg-red-500" : autoRefresh ? "bg-emerald-500" : "bg-zinc-400";
 
@@ -2558,13 +2580,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   };
 
   const tabDefs: Array<{ id: MonitorTab; label: string; count: number | string; alert?: boolean }> = [
-    { id: "asks", label: "Open asks", count: openAsks.length },
-    {
-      id: "site-health",
-      label: "Site health",
-      count: site ? (siteProblems > 0 ? siteProblems : site.counts.passing) : "off",
-      alert: Boolean(site && (site.counts.failing > 0 || site.counts.criticalIncidents > 0)),
-    },
+    { id: "asks", label: "Needs a reply", count: openAsks.length },
     { id: "calendar", label: "Calendar", count: calendarItems.length },
     { id: "tasks", label: "Tasks", count: tasks.length },
     { id: "campaigns", label: "Campaigns", count: campaigns.length + splits.length },
@@ -2611,10 +2627,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               <Segmented
                 label="Whose work to show"
                 value={who}
-                onChange={setWho}
+                onChange={(nextWho) => {
+                  setWho(nextWho);
+                  void fetchFresh(selectedHours, true, { scope: nextWho === "mine" ? "personal" : "shared" });
+                }}
                 options={[
-                  { value: "mine", label: "Mine" },
-                  { value: "team", label: "Team" },
+                  { value: "team", label: "Team (shared)" },
+                  { value: "mine", label: "My work" },
                 ]}
               />
               <Segmented
@@ -2622,7 +2641,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 value={selectedHours}
                 onChange={(hrs) => {
                   setSelectedHours(hrs);
-                  void fetchFresh(hrs, true);
+                  setTodayOnly(false);
+                  void fetchFresh(hrs, true, { today: false });
                 }}
                 options={WINDOW_OPTIONS.map((o) => ({ value: o.hrs as number, label: o.label }))}
               />
@@ -2649,7 +2669,35 @@ export function MonitorPage({ data }: { data: MonitorData }) {
           </div>
 
           {/* Today jump strip */}
-          <nav aria-label="Today at a glance" className="mt-5 flex min-w-0 flex-wrap items-center gap-1.5">
+          <div className="mt-5 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-950">Today at Zenith</h2>
+                  <Badge variant={snap.scope === "shared" ? "success" : "secondary"}>
+                    {snap.scope === "shared" ? "Shared team view (meeting-safe)" : "My work (includes private)"}
+                  </Badge>
+                  {snap.todayPh && <Badge variant="outline">Since Manila midnight</Badge>}
+                </div>
+                <p className="text-[13.5px] leading-6 text-zinc-700">{snap.todaySummary}</p>
+                {snap.scope === "shared" && snap.counts.privateHiddenCount > 0 && (
+                  <p className="text-xs text-zinc-600">
+                    {snap.counts.privateHiddenCount} private item{snap.counts.privateHiddenCount === 1 ? "" : "s"} hidden from this shared view. Switch to My work to review them.
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button asChild size="xs" variant="outline">
+                  <a href="/site-health">Website health</a>
+                </Button>
+                <Button asChild size="xs" variant="outline">
+                  <a href="/page-speed">Page speed &amp; migration</a>
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <nav aria-label="Today at a glance" className="mt-4 flex min-w-0 flex-wrap items-center gap-1.5">
             <span className="mr-1 text-xs font-medium text-zinc-500">{mine ? "Today, mine" : "Today"}</span>
             <TodayChip
               count={snap.counts.activeCampaigns}
@@ -2657,23 +2705,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               tone={snap.counts.activeCampaigns > 0 ? "success" : "muted"}
               onClick={() => openTab("campaigns")}
             />
-            <TodayChip count={overdueCount} label="overdue" tone={overdueCount > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
+            <TodayChip count={snap.counts.overdueItems} label="overdue across all boards" tone={snap.counts.overdueItems > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
             <TodayChip
               count={criticalAsks}
               label={criticalAsks === 1 ? "critical ask" : "critical asks"}
               tone={criticalAsks > 0 ? "destructive" : "muted"}
               onClick={() => openTab("asks")}
             />
-            {site ? (
-              <TodayChip
-                count={site.counts.checkedTargets}
-                label={site.counts.failing > 0 ? `live pages checked, ${site.counts.failing} failing` : "live pages checked"}
-                tone={siteTone}
-                onClick={() => openTab("site-health")}
-              />
-            ) : (
-              <TodayChip count={null} label="Site checks not reporting" tone="muted" onClick={() => openTab("site-health")} />
-            )}
           </nav>
 
           {/* KPI bento */}

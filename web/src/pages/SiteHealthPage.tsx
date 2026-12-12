@@ -1,0 +1,360 @@
+import * as React from "react";
+import { toast } from "sonner";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  CircleAlert,
+  ExternalLink,
+  Gauge,
+  Globe,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+
+import type { SiteHealthPageData } from "../../../src/auth/portalData";
+import type { ProbeVerdict, SiteHealthSummary } from "../../../src/watchdog/types";
+import { AppHeader, SiteFooter } from "@/components/AppHeader";
+import { Badge, StatusDot } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+
+const PAGE_SIZE = 40;
+
+function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
+  if (verdict === "pass") {
+    return (
+      <Badge variant="success">
+        <StatusDot tone="success" />
+        Passing
+      </Badge>
+    );
+  }
+  if (verdict === "warn") {
+    return (
+      <Badge variant="warning">
+        <StatusDot tone="warning" />
+        Needs review
+      </Badge>
+    );
+  }
+  if (verdict === "fail" || verdict === "blocked") {
+    return (
+      <Badge variant="destructive">
+        <StatusDot tone="destructive" />
+        {verdict === "blocked" ? "Blocked" : "Failing"}
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline">
+      <StatusDot tone="muted" />
+      Not checked yet
+    </Badge>
+  );
+}
+
+export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
+  const [health, setHealth] = React.useState<SiteHealthSummary | null>(data.siteHealth);
+  const [query, setQuery] = React.useState("");
+  const [statusFilter, setStatusFilter] = React.useState<"all" | "issues" | "pass" | "redirected">("all");
+  const [visibleCount, setVisibleCount] = React.useState(PAGE_SIZE);
+  const [sweeping, setSweeping] = React.useState(false);
+  const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
+  const [ackingId, setAckingId] = React.useState<string | null>(null);
+
+  const reload = React.useCallback(async (force = false) => {
+    const res = await fetch(`/api/site-health${force ? "?force=1" : ""}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as { siteHealth?: SiteHealthSummary | null };
+    if (body.siteHealth) setHealth(body.siteHealth);
+  }, []);
+
+  const runSweep = async () => {
+    setSweeping(true);
+    try {
+      const res = await fetch("/monitor/site-health/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as { result?: { checked?: number; summary?: SiteHealthSummary } };
+      if (body.result?.summary) setHealth(body.result.summary);
+      else await reload(true);
+      toast.success(`Checked ${body.result?.checked ?? 16} priority pages live`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not run live check");
+    } finally {
+      setSweeping(false);
+    }
+  };
+
+  const recheckOne = async (targetId: string) => {
+    setRecheckingId(targetId);
+    try {
+      const res = await fetch("/monitor/site-health/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ target: targetId }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await reload(true);
+      toast.success(`Rechecked ${targetId}`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Recheck failed");
+    } finally {
+      setRecheckingId(null);
+    }
+  };
+
+  const ackIncident = async (incidentId: string) => {
+    setAckingId(incidentId);
+    try {
+      const res = await fetch("/monitor/incidents/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ incidentId }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await reload(true);
+      toast.success("Incident acknowledged");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not acknowledge");
+    } finally {
+      setAckingId(null);
+    }
+  };
+
+  const q = query.trim().toLowerCase();
+  const allTargets = health?.targets || [];
+  const filteredTargets = React.useMemo(() => {
+    return allTargets.filter((t) => {
+      if (statusFilter === "issues" && t.verdict === "pass") return false;
+      if (statusFilter === "pass" && t.verdict !== "pass") return false;
+      if (statusFilter === "redirected" && !t.redirected) return false;
+      if (!q) return true;
+      return (
+        t.slug.toLowerCase().includes(q) ||
+        t.title.toLowerCase().includes(q) ||
+        t.url.toLowerCase().includes(q) ||
+        t.source.toLowerCase().includes(q)
+      );
+    });
+  }, [allTargets, q, statusFilter]);
+
+  const shownTargets = filteredTargets.slice(0, visibleCount);
+  const counts = health?.counts;
+
+  return (
+    <>
+      <AppHeader brand={data.brand} active="site-health" user={data.user} mcpUrl={data.mcpUrl} />
+      <main id="main" className="shell min-w-0">
+        <section className="pt-10">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">Website health</h1>
+                {counts && (
+                  <Badge variant={counts.failing > 0 ? "destructive" : counts.warning > 0 ? "warning" : "success"}>
+                    <StatusDot tone={counts.failing > 0 ? "destructive" : counts.warning > 0 ? "warning" : "success"} />
+                    {counts.passing} of {counts.checkedTargets} checked pages passing
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-1 max-w-[68ch] text-sm leading-6 text-zinc-600">
+                Automated cloud checks across Zenith CMS, WordPress landing pages, checkout buttons, and tracking markup. Separate from team tasks and app connections.
+                {health?.generatedAtPh ? ` Updated ${health.generatedAtPh}.` : ""}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button asChild size="sm" variant="outline">
+                <a href="/page-speed">
+                  <Gauge className="size-3.5" />
+                  Page speed &amp; migration
+                </a>
+              </Button>
+              <Button type="button" size="sm" onClick={() => void runSweep()} disabled={sweeping}>
+                <RefreshCw className={cn("size-3.5", sweeping && "animate-spin")} />
+                {sweeping ? "Checking 16 priority pages..." : "Recheck 16 priority pages"}
+              </Button>
+            </div>
+          </div>
+
+          {/* Coverage & health summary cards */}
+          {counts && (
+            <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[
+                { label: "Monitored targets", value: counts.totalTargets.toLocaleString(), sub: `${counts.checkedTargets} checked, ${counts.unchecked} queued` },
+                { label: "Passing checks", value: counts.passing.toLocaleString(), sub: `${counts.warning} warnings, ${counts.failing} failing` },
+                { label: "Open incidents", value: counts.openIncidents.toLocaleString(), sub: `${counts.criticalIncidents} critical right now` },
+                { label: "Cache & redirects", value: health?.performance.cacheHitRatePct !== null ? `${health?.performance.cacheHitRatePct}% HIT` : "Measuring", sub: `${health?.performance.redirectedCount ?? 0} redirected URLs, ${health?.performance.cacheStaleCount ?? 0} stale` },
+              ].map((c) => (
+                <div key={c.label} className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
+                  <p className="text-xs font-medium text-zinc-600">{c.label}</p>
+                  <p className="mt-1 text-2xl font-semibold tracking-[-0.025em] text-zinc-950 tabular-nums">{c.value}</p>
+                  <p className="mt-0.5 text-xs text-zinc-600">{c.sub}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Active production incidents */}
+          {health && health.incidents.length > 0 && (
+            <div className="mt-6 overflow-hidden rounded-xl border border-red-200 bg-white shadow-xs">
+              <div className="flex items-center justify-between gap-2 border-b border-red-100 bg-red-50/70 px-4 py-3">
+                <div className="flex items-center gap-2">
+                  <CircleAlert className="size-4 text-red-700" />
+                  <h2 className="text-sm font-semibold text-red-950">Open website incidents ({health.incidents.length})</h2>
+                </div>
+              </div>
+              <ul className="divide-y divide-zinc-100">
+                {health.incidents.map((inc) => (
+                  <li key={inc.incidentId} className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={inc.severity === "critical" ? "destructive" : "warning"}>{inc.severity}</Badge>
+                        <span className="text-sm font-medium text-zinc-950">{inc.title}</span>
+                        {inc.ackBy && <Badge variant="secondary">Acknowledged by {inc.ackBy}</Badge>}
+                      </div>
+                      <p className="text-xs leading-5 text-zinc-700">{inc.detail}</p>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-600">
+                        <span>First seen {inc.openedPh}</span>
+                        <span>Last seen {inc.lastSeenPh}</span>
+                        {inc.url && (
+                          <a href={inc.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-zinc-950">
+                            Open page <ArrowUpRight className="size-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    {!inc.ackBy && (
+                      <Button type="button" size="sm" variant="outline" disabled={ackingId === inc.incidentId} onClick={() => void ackIncident(inc.incidentId)}>
+                        Acknowledge
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Full searchable monitored pages list */}
+          <div className="mt-6 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xs">
+            <div className="flex flex-col gap-3 border-b border-zinc-100 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-950">All monitored pages ({filteredTargets.length} of {allTargets.length})</h2>
+                <p className="text-xs text-zinc-600">Search every monitored CMS and WordPress URL. Checking verifies live HTTP status, checkout buttons against Checkout inventory, and analytics script tags in page HTML.</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-500" />
+                  <Input
+                    type="search"
+                    value={query}
+                    onChange={(e) => { setQuery(e.target.value); setVisibleCount(PAGE_SIZE); }}
+                    placeholder="Search any slug or URL"
+                    aria-label="Search monitored pages"
+                    className="h-9 pr-8 pl-8"
+                  />
+                  {query && (
+                    <button type="button" onClick={() => setQuery("")} aria-label="Clear search" className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-950">
+                      <X className="size-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="inline-flex h-9 items-center rounded-lg bg-zinc-100 p-1 text-xs">
+                  {(["all", "issues", "pass", "redirected"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => { setStatusFilter(f); setVisibleCount(PAGE_SIZE); }}
+                      className={cn(
+                        "h-full cursor-pointer rounded-md px-2.5 font-medium capitalize text-zinc-700",
+                        statusFilter === f && "bg-white text-zinc-950 shadow-xs",
+                      )}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {shownTargets.length > 0 ? (
+              <>
+                <ul className="divide-y divide-zinc-100">
+                  {shownTargets.map((t) => (
+                    <li key={t.targetId} className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <VerdictBadge verdict={t.verdict} />
+                          <Badge variant="outline" className="text-[11px] uppercase">{t.source}</Badge>
+                          <a href={t.url} target="_blank" rel="noreferrer" className="min-w-0 break-words text-sm font-medium text-zinc-950 hover:underline">
+                            {t.title || t.slug}
+                          </a>
+                          {t.campaignSlug && <Badge variant="secondary">Campaign: {t.campaignSlug}</Badge>}
+                          {t.redirected && <Badge variant="warning">Redirected</Badge>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-600">
+                          <span className="font-mono">HTTP {t.httpStatus || "pending"}</span>
+                          <span className="tabular-nums">{t.ttfbMs ? `${t.ttfbMs} ms server response` : "Not timed yet"}</span>
+                          {t.cacheStatus && <span>Cache: {t.cacheStatus}</span>}
+                          <span>
+                            {t.checkoutLinksCount > 0
+                              ? `${t.checkoutLinksCount - t.brokenCheckoutCount} of ${t.checkoutLinksCount} checkout links matched`
+                              : "No checkout links in HTML"}
+                          </span>
+                          <span>
+                            {t.trackingEvidence === "not_applicable"
+                              ? "Service endpoint"
+                              : t.trackingOk
+                                ? "Tracking markup present"
+                                : "No tracking script found"}
+                          </span>
+                          {t.checkedLabel && <span>Checked {t.checkedLabel}</span>}
+                        </div>
+                        {t.redirected && t.finalUrl && (
+                          <p className="text-xs text-amber-800 break-all">Final destination: {t.finalUrl}</p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button asChild size="sm" variant="ghost">
+                          <a href={t.url} target="_blank" rel="noreferrer" aria-label={`Open ${t.slug}`}>
+                            <ExternalLink className="size-3.5" />
+                            Visit
+                          </a>
+                        </Button>
+                        <Button type="button" size="sm" variant="outline" disabled={recheckingId === t.targetId} onClick={() => void recheckOne(t.targetId)}>
+                          <RefreshCw className={cn("size-3.5", recheckingId === t.targetId && "animate-spin")} />
+                          Recheck
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {filteredTargets.length > shownTargets.length && (
+                  <div className="border-t border-zinc-100 p-4 text-center">
+                    <Button type="button" variant="outline" size="sm" onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}>
+                      Load more ({filteredTargets.length - shownTargets.length} remaining)
+                    </Button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-col items-center gap-2 px-6 py-12 text-center">
+                <Globe className="size-6 text-zinc-400" />
+                <p className="text-sm font-medium text-zinc-950">{q ? `No monitored pages match "${query}"` : "No pages in this filter"}</p>
+                <p className="text-xs text-zinc-600">Try clearing the filter or running a live check.</p>
+              </div>
+            )}
+          </div>
+        </section>
+        <SiteFooter brand={data.brand} />
+      </main>
+    </>
+  );
+}

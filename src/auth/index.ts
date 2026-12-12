@@ -43,10 +43,12 @@ import {
   renderConsentPage,
   renderLoginPage,
   renderMonitorPage,
+  renderPageSpeedPage,
   renderResetPasswordPage,
   renderSetupWizardPage,
   renderBenchmarksPage,
   renderSignupPage,
+  renderSiteHealthPage,
   ZENITH_ICON_SVG,
   ZENITH_WORDMARK_SVG,
 } from "./html.js";
@@ -447,12 +449,34 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     // Live real-time team monitor (combines all 9 synced sources, categorized open asks, tasks, campaigns, events, alerts)
     if (url.pathname === "/monitor" && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      const tabParam = url.searchParams.get("tab") || "";
+      if (tabParam === "site-health") {
+        return Response.redirect(`${this.env.ISSUER}/site-health`, 302);
+      }
+      if (tabParam === "migration" || tabParam === "page-speed") {
+        return Response.redirect(`${this.env.ISSUER}/page-speed`, 302);
+      }
+      if (!user) {
+        const nextTarget = encodeURIComponent(url.pathname + url.search);
+        return Response.redirect(`${this.env.ISSUER}/login?next=${nextTarget}`, 302);
+      }
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
-      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh, siteHealth });
+      const scope: "shared" | "personal" = url.searchParams.get("scope") === "personal" ? "personal" : "shared";
+      const query = url.searchParams.get("q") || "";
+      const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
+      const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
+      // Team Monitor never loads Watchdog payloads on refresh — Website Health & Page Speed have their own routes
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
+        hours,
+        todayPh,
+        scope,
+        query,
+        tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
+        eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
+        siteHealth: null,
+      });
       return renderMonitorPage({
         brand,
         issuer: this.env.ISSUER,
@@ -464,14 +488,65 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       });
     }
 
+    // Dedicated Website Health route (Watchdog live pages, incidents, checkout & tracking checks)
+    if (url.pathname === "/site-health" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=${encodeURIComponent(url.pathname + url.search)}`, 302);
+      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
+      return renderSiteHealthPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        user,
+        siteHealth,
+        flash: url.searchParams.get("flash")?.slice(0, 160) || undefined,
+        error: url.searchParams.get("error")?.slice(0, 200) || undefined,
+      });
+    }
+
+    // Dedicated Page Speed & WordPress-to-CMS Migration Parity route
+    if (url.pathname === "/page-speed" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=${encodeURIComponent(url.pathname + url.search)}`, 302);
+      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
+      return renderPageSpeedPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        user,
+        siteHealth,
+        flash: url.searchParams.get("flash")?.slice(0, 160) || undefined,
+        error: url.searchParams.get("error")?.slice(0, 200) || undefined,
+      });
+    }
+
+    if (url.pathname === "/api/site-health" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
+      const forceRebuild = url.searchParams.get("force") === "1";
+      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth({ forceRebuild }).catch(() => null) : null;
+      return Response.json({ ok: true, siteHealth }, { headers: { "Cache-Control": "private, no-cache" } });
+    }
+
     if (url.pathname === "/api/monitor/snapshot" && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const siteHealth = this.env.WATCHDOG ? await this.env.WATCHDOG.getSiteHealth().catch(() => null) : null;
-      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh, siteHealth });
+      const scope: "shared" | "personal" = url.searchParams.get("scope") === "personal" ? "personal" : "shared";
+      const query = url.searchParams.get("q") || "";
+      const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
+      const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
+        hours,
+        todayPh,
+        scope,
+        query,
+        tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
+        eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
+        siteHealth: null,
+      });
       const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
       const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
       const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
@@ -480,6 +555,68 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
       }
       return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+    }
+
+    // Per-user private inbox actions: mark reviewed, snooze, follow, read later
+    if (url.pathname === "/monitor/item-state" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as {
+        itemKey?: string;
+        reviewed?: boolean;
+        followed?: boolean;
+        readLater?: boolean;
+        snoozedUntil?: string | null;
+      } | null;
+      const itemKey = String(body?.itemKey || "").trim().slice(0, 160);
+      if (!itemKey) return Response.json({ ok: false, error: "missing itemKey" }, { status: 400 });
+      const now = new Date().toISOString();
+      const existing = await this.env.DB
+        .prepare("SELECT reviewed_at, snoozed_until, followed, read_later FROM monitor_user_item_state WHERE user_id = ?1 AND item_key = ?2")
+        .bind(user.id, itemKey)
+        .first<{ reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }>()
+        .catch(() => null);
+      const nextReviewed = body?.reviewed !== undefined ? (body.reviewed ? now : null) : (existing?.reviewed_at ?? null);
+      const nextFollowed = body?.followed !== undefined ? (body.followed ? 1 : 0) : (existing?.followed ?? 0);
+      const nextReadLater = body?.readLater !== undefined ? (body.readLater ? 1 : 0) : (existing?.read_later ?? 0);
+      const nextSnoozed = body?.snoozedUntil !== undefined ? body.snoozedUntil : (existing?.snoozed_until ?? null);
+      await this.env.DB
+        .prepare(
+          `INSERT INTO monitor_user_item_state (user_id, item_key, reviewed_at, snoozed_until, followed, read_later, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+           ON CONFLICT(user_id, item_key) DO UPDATE SET
+             reviewed_at = excluded.reviewed_at,
+             snoozed_until = excluded.snoozed_until,
+             followed = excluded.followed,
+             read_later = excluded.read_later,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(user.id, itemKey, nextReviewed, nextSnoozed, nextFollowed, nextReadLater, now)
+        .run();
+      return Response.json({ ok: true, itemKey, reviewed: Boolean(nextReviewed), followed: Boolean(nextFollowed), readLater: Boolean(nextReadLater), snoozedUntil: nextSnoozed });
+    }
+
+    // Per-user saved filter views (create / delete)
+    if (url.pathname === "/monitor/saved-views" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as { action?: "save" | "delete"; id?: string; label?: string; queryJson?: string } | null;
+      if (body?.action === "delete" && body.id) {
+        await this.env.DB.prepare("DELETE FROM monitor_saved_views WHERE id = ?1 AND user_id = ?2").bind(String(body.id), user.id).run();
+        return Response.json({ ok: true, deleted: body.id });
+      }
+      const label = String(body?.label || "").trim().slice(0, 60);
+      const queryJson = String(body?.queryJson || "{}").slice(0, 800);
+      if (!label) return Response.json({ ok: false, error: "missing label" }, { status: 400 });
+      const id = `sv_${randomToken(10)}`;
+      const now = new Date().toISOString();
+      await this.env.DB
+        .prepare("INSERT INTO monitor_saved_views (id, user_id, label, query_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)")
+        .bind(id, user.id, label, queryJson, now)
+        .run();
+      return Response.json({ ok: true, view: { id, label, queryJson, createdAt: now } });
     }
 
     if (url.pathname === "/monitor/site-health/verify" && request.method === "POST") {
