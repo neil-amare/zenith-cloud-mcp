@@ -450,6 +450,13 @@ export class ZenithCmsConnector {
       return u > acc ? u : acc;
     }, "") || null;
 
+    const pageVersions = lpCol.items.map((page) => ({
+      id: String(page.id || ""),
+      slug: String(page.slug || ""),
+      status: String(page.status || ""),
+      updatedAt: normalizeIsoUtc(String(page.updated_at || page.updatedAt || "")),
+    })).sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+    const versionsBySlug = new Map(pageVersions.map(page => [page.slug, page.updatedAt]));
     const landingPagesCount = Math.max(summaryLps.length, lpCol.items.length);
     const expectedLandingPages = summaryLps.length || lpCol.total || lpCol.items.length;
     const publishedLandingPages = summaryLps.length
@@ -492,21 +499,15 @@ export class ZenithCmsConnector {
         bundles: { fetched: bundlesCol.items.length, expected: bundlesCol.total, complete: bundlesCol.complete },
         offers: { fetched: offersCol.items.length, expected: offersCol.total, complete: offersCol.complete },
       },
-      recentPages: lpCol.items
-        .map((p) => ({
-          id: p.id,
-          slug: p.slug,
-          status: p.status,
-          updatedAt: normalizeIsoUtc(String(p.updated_at || p.updatedAt || "")),
-        }))
-        .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
-        .slice(0, 12),
+      recentPages: pageVersions.slice(0, 12),
+      pageVersions,
       publishedPagesList: (summaryLps.length ? summaryLps : lpCol.items)
         .filter((p) => String(p.status || "") === "published" && Boolean(p.slug))
         .map((p) => ({
           id: String(p.id || p.slug || ""),
           slug: String(p.slug || ""),
           title: String(p.title || p.slug || ""),
+          updatedAt: versionsBySlug.get(String(p.slug || "")) ?? null,
         })),
       campaignProblems: problemsJson,
       newestAt,

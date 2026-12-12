@@ -29,6 +29,7 @@ import {
   upsertFtsDocs,
   upsertOpenAsks,
   type ChangeFeedEvent,
+  type FtsDoc,
 } from "./intelligence.js";
 import { acquireD1Lock, releaseD1Lock } from "./locks.js";
 import { attachPhTimestamps, formatPhDateStamp, formatPhTime, formatRelativeAge } from "./timePh.js";
@@ -1353,107 +1354,24 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   };
 }
 
+async function replacePublishedIndex(db: D1Database, source: "wordpress" | "cms", docs: FtsDoc[]) {
+  await upsertFtsDocs(db, docs);
+  const keys = [...new Set(docs.map(doc => doc.docKey))];
+  const row = await db.prepare(
+    "SELECT COUNT(*) AS n FROM search_docs WHERE source=?1 AND deleted=0 AND doc_key IN (SELECT value FROM json_each(?2))",
+  ).bind(source, JSON.stringify(keys)).first<{ n: number }>();
+  if (row?.n !== keys.length) throw new Error(source + " search index is incomplete");
+  await db.prepare(
+    "UPDATE search_docs SET deleted=1, updated_at=?3 WHERE source=?1 AND deleted=0 AND doc_key NOT IN (SELECT value FROM json_each(?2))",
+  ).bind(source, JSON.stringify(keys), new Date().toISOString()).run();
+}
+
 export async function syncWordPressSource(deps: SyncEngineDeps) {
-  const [st, headProbe, prevWpSnap, prevDiffSnap] = await Promise.all([
+  const [st, first, prevWpSnap] = await Promise.all([
     deps.wp.status(),
-    deps.wp.listContent({ type: "pages", page: 1, perPage: 1, orderby: "modified", order: "desc" }),
+    deps.wp.listContent({ type: "pages", page: 1, perPage: 100 }),
     getSourceSnapshot<Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>>(deps.db, "wordpress_pages"),
-    getSourceSnapshot<{ totalPages?: number; newestAt?: string | null }>(deps.db, "wordpress_diff"),
   ]);
-  const headMod = headProbe.items[0]
-    ? normalizeIsoUtc(String((headProbe.items[0] as { modified?: string }).modified || ""), 8) || String((headProbe.items[0] as { modified?: string }).modified || "")
-    : null;
-  // Fast no-op when total count and newest modified timestamp both match previous snapshot
-  if (
-    prevWpSnap?.payload?.length &&
-    !prevWpSnap.corrupt &&
-    prevWpSnap.payload.length === headProbe.total &&
-    prevDiffSnap?.payload?.newestAt &&
-    headMod &&
-    headMod === prevDiffSnap.payload.newestAt
-  ) {
-    await updateSyncState(deps.db, "wordpress", {
-      status: "complete",
-      newestAt: headMod,
-      expectedCount: headProbe.total,
-      fetchedCount: prevWpSnap.payload.length,
-      pagesFetched: 1,
-      summary: { totalPages: headProbe.total, pagesFetched: prevWpSnap.payload.length, added: 0, modified: 0, removed: 0, feedInserted: 0, unchangedFastPath: true },
-      lastError: null,
-    });
-    return { status: "complete", unchangedFastPath: true, baseUrl: st.baseUrl, authVerified: st.authVerified, totalPages: headProbe.total, pagesFetched: prevWpSnap.payload.length, newestAt: headMod, feedInserted: 0 };
-  }
-  // Incremental WP delta: when total count is unchanged and only modified pages exist, fetch modified_after and patch baseline in 1 call
-  if (
-    prevWpSnap?.payload?.length &&
-    !prevWpSnap.corrupt &&
-    prevWpSnap.payload.length === headProbe.total &&
-    prevDiffSnap?.payload?.newestAt &&
-    headMod &&
-    headMod > prevDiffSnap.payload.newestAt
-  ) {
-    const deltaRes = await deps.wp.listContent({ type: "pages", page: 1, perPage: 100, modifiedAfter: prevDiffSnap.payload.newestAt }).catch(() => null);
-    if (deltaRes && deltaRes.totalPages <= 1 && deltaRes.items.length > 0) {
-      const byId = new Map(prevWpSnap.payload.map((p) => [String(p.id ?? p.slug ?? ""), p]));
-      for (const p of deltaRes.items) {
-        const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string };
-        const normMod = normalizeIsoUtc(r.modified || null, 8) || r.modified;
-        const key = String(r.id ?? r.slug ?? "");
-        if (key) byId.set(key, { id: r.id, slug: r.slug, title: r.title, modified: normMod, status: r.status });
-      }
-      const patchedPages = [...byId.values()];
-      if (patchedPages.length === headProbe.total) {
-        const wpDiff = diffWordPressPages(prevWpSnap.payload, patchedPages);
-        const nowIso = new Date().toISOString();
-        const events: ChangeFeedEvent[] = [...wpDiff.added, ...wpDiff.modified].map((p) => ({
-          ts: p.modified || nowIso,
-          ownerUserId: WORKSPACE_USER_ID,
-          source: "wordpress",
-          kind: wpDiff.added.includes(p) ? "page_added" : "page_modified",
-          refId: String(p.id ?? p.slug ?? ""),
-          container: "lp.tryzenith.ph",
-          actor: "",
-          title: p.slug || p.title || "page",
-          summary: `WordPress page ${p.slug || p.id} (${p.status || "publish"})`,
-          dedupeKey: `wp:${p.id ?? p.slug}:${p.modified}`,
-        }));
-        const inserted = await recordChangeFeed(deps.db, events);
-        await Promise.all([
-          putSourceSnapshot(deps.db, "wordpress_pages", patchedPages),
-          putSourceSnapshot(deps.db, "wordpress_diff", { ...wpDiff, totalPages: headProbe.total, newestAt: headMod }),
-          upsertFtsDocs(
-            deps.db,
-            deltaRes.items.map((p) => {
-              const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string };
-              return {
-                docKey: `wordpress:${r.id ?? r.slug}`,
-                ownerUserId: WORKSPACE_USER_ID,
-                source: "wordpress",
-                refId: String(r.id ?? r.slug ?? ""),
-                container: "lp.tryzenith.ph",
-                author: "",
-                ts: normalizeIsoUtc(r.modified || null, 8) || headMod,
-                title: String(r.title || r.slug || ""),
-                body: `${r.slug || ""} ${r.title || ""} ${r.status || ""}`,
-                link: r.slug ? `https://lp.tryzenith.ph/${r.slug}/` : null,
-              };
-            }),
-          ).catch(() => {}),
-        ]);
-        await updateSyncState(deps.db, "wordpress", {
-          status: "complete",
-          newestAt: headMod,
-          expectedCount: headProbe.total,
-          fetchedCount: patchedPages.length,
-          pagesFetched: 2,
-          summary: { totalPages: headProbe.total, pagesFetched: patchedPages.length, added: wpDiff.added.length, modified: wpDiff.modified.length, removed: 0, feedInserted: inserted, incrementalDelta: true },
-          lastError: null,
-        });
-        return { status: "complete", incrementalDelta: true, baseUrl: st.baseUrl, authVerified: st.authVerified, totalPages: headProbe.total, pagesFetched: patchedPages.length, newestAt: headMod, diff: wpDiff, feedInserted: inserted };
-      }
-    }
-  }
-  const first = await deps.wp.listContent({ type: "pages", page: 1, perPage: 100 });
   const allPages = [...first.items];
   const maxExtra = Math.max(0, Math.min(first.totalPages, 25) - 1);
   let pagesFetched = 1;
@@ -1473,6 +1391,15 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
     return maxIsoTimestamp(acc, p.modified || null) || acc;
   }, "");
   const prevCorrupt = Boolean(prevWpSnap?.corrupt);
+  const uniqueIds = new Set(compactPages.map(page => String(page.id ?? page.slug ?? "")).filter(Boolean));
+  if (allPages.length !== first.total || uniqueIds.size !== first.total || pagesFetched < first.totalPages) {
+    const lastError = "Received " + uniqueIds.size + " distinct WordPress pages of " + first.total;
+    await updateSyncState(deps.db, "wordpress", {
+      status: "partial", expectedCount: first.total, fetchedCount: uniqueIds.size, pagesFetched,
+      lastError, preserveCursorOnError: true, summary: { totalPages: first.total, feedInserted: 0 },
+    });
+    return { status: "partial", totalPages: first.total, pagesFetched, feedInserted: 0, lastError };
+  }
   const wpDiff = diffWordPressPages(prevCorrupt ? null : (prevWpSnap?.payload ?? null), compactPages);
   const nowIso = new Date().toISOString();
   const events: ChangeFeedEvent[] = [...wpDiff.added, ...wpDiff.modified].map((p) => ({
@@ -1502,48 +1429,33 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
   // Write change_feed BEFORE advancing baseline snapshot so a feed failure never drops the diff (SE-05)
   const inserted = await recordChangeFeed(deps.db, events);
   const removedIds = wpDiff.removedIds || [];
-  if (removedIds.length > 0 && allPages.length >= first.total) {
-    await deleteFtsDocKeys(deps.db, removedIds.map((id) => `wordpress:${id}`)).catch(() => {});
-    await recordTombstones(deps.db, removedIds.map((id) => ({ source: "wordpress", entityType: "page", entityId: id, reason: "removed_or_unpublished" }))).catch(() => {});
+  if (removedIds.length > 0) {
+    await recordTombstones(deps.db, removedIds.map((id) => ({ source: "wordpress", entityType: "page", entityId: id, reason: "removed_or_unpublished" })));
   }
-  if (allPages.length >= first.total) {
-    const activeWpKeys = new Set(compactPages.map((p) => `wordpress:${p.id ?? p.slug}`));
-    const indexedWp = await deps.db
-      .prepare("SELECT doc_key FROM search_docs WHERE source = 'wordpress' AND deleted = 0")
-      .all<{ doc_key: string }>()
-      .catch(() => ({ results: [] as Array<{ doc_key: string }> }));
-    const staleWpKeys = (indexedWp.results || []).map((r) => r.doc_key).filter((k) => !activeWpKeys.has(k));
-    if (staleWpKeys.length > 0) await deleteFtsDocKeys(deps.db, staleWpKeys).catch(() => {});
-  }
-  if (!prevCorrupt || allPages.length >= first.total) {
-    await Promise.all([
-      putSourceSnapshot(deps.db, "wordpress_pages", compactPages),
-      putSourceSnapshot(deps.db, "wordpress_diff", {
-        added: wpDiff.added.slice(0, 20),
-        modified: wpDiff.modified.slice(0, 20),
-        addedTotal: wpDiff.addedTotal,
-        modifiedTotal: wpDiff.modifiedTotal,
-        removedCount: wpDiff.removedCount,
-        totalPages: first.total,
-        newestAt: newestMod || null,
-      }),
-      upsertFtsDocs(
-        deps.db,
-        compactPages.map((p) => ({
-          docKey: `wordpress:${p.id ?? p.slug}`,
-          ownerUserId: WORKSPACE_USER_ID,
-          source: "wordpress",
-          refId: String(p.id ?? p.slug ?? ""),
-          container: "lp.tryzenith.ph",
-          author: "",
-          ts: p.modified || nowIso,
-          title: String(p.title || p.slug || ""),
-          body: `${p.slug || ""} ${p.title || ""} ${p.status || ""}`,
-          link: p.slug ? `https://lp.tryzenith.ph/${p.slug}/` : null,
-        })),
-      ).catch(() => {}),
-    ]);
-  }
+  await replacePublishedIndex(deps.db, "wordpress",
+    compactPages.map((p) => ({
+      docKey: `wordpress:${p.id ?? p.slug}`,
+      ownerUserId: WORKSPACE_USER_ID,
+      source: "wordpress",
+      refId: String(p.id ?? p.slug ?? ""),
+      container: "lp.tryzenith.ph",
+      author: "",
+      ts: p.modified || nowIso,
+      title: String(p.title || p.slug || ""),
+      body: `${p.slug || ""} ${p.title || ""} ${p.status || ""}`,
+      link: p.slug ? `https://lp.tryzenith.ph/${p.slug}/` : null,
+    })),
+  );
+  await putSourceSnapshot(deps.db, "wordpress_diff", {
+    added: wpDiff.added.slice(0, 20),
+    modified: wpDiff.modified.slice(0, 20),
+    addedTotal: wpDiff.addedTotal,
+    modifiedTotal: wpDiff.modifiedTotal,
+    removedCount: wpDiff.removedCount,
+    totalPages: first.total,
+    newestAt: newestMod || null,
+  });
+  await putSourceSnapshot(deps.db, "wordpress_pages", compactPages);
 
   const status = prevCorrupt || allPages.length < first.total ? "partial" : "complete";
   await updateSyncState(deps.db, "wordpress", {
@@ -1659,14 +1571,16 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
   const prevSnap = await getSourceSnapshot<{
     activeCampaigns?: Array<{ slug?: string }>;
     recentPages?: Array<{ slug?: string; id?: string; updatedAt?: string }>;
+    pageVersions?: Array<{ slug?: string; id?: string; updatedAt?: string }>;
   }>(deps.db, "cms_summary").catch(() => null);
   const sum = await deps.cms.syncSummary();
   let feedInserted = 0;
-  if (sum.connected) {
-    await putSourceSnapshot(deps.db, "cms_summary", sum);
+  const complete = sum.connected && sum.complete &&
+    new Set(sum.publishedPagesList?.map(page => page.slug).filter(Boolean)).size === sum.publishedLandingPages;
+  if (complete) {
     const prevSlugs = new Set((prevSnap?.payload?.activeCampaigns || []).map((c) => String(c.slug || "")));
     const prevPages = new Map(
-      (prevSnap?.payload?.recentPages || []).map((p) => [String(p.slug || p.id || ""), String(p.updatedAt || "")]),
+      (prevSnap?.payload?.pageVersions ?? prevSnap?.payload?.recentPages ?? []).map((p) => [String(p.slug || p.id || ""), String(p.updatedAt || "")]),
     );
     const cmsEvents: ChangeFeedEvent[] = [];
     const nowIso = new Date().toISOString();
@@ -1684,10 +1598,11 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
         dedupeKey: `cms:campaign_active:${slug}:${(sum.newestAt || nowIso).slice(0, 10)}`,
       });
     }
-    for (const p of sum.recentPages) {
+    for (const p of sum.pageVersions ?? sum.recentPages) {
       const key = String(p.slug || p.id || "");
       const upd = String(p.updatedAt || "");
       if (!key || !upd || prevPages.get(key) === upd) continue;
+      if (!prevSnap?.payload?.pageVersions && prevSnap && !prevPages.has(key) && upd <= prevSnap.updatedAt) continue;
       cmsEvents.push({
         ts: upd,
         source: "cms",
@@ -1701,7 +1616,7 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
       });
     }
     if (cmsEvents.length > 0) {
-      feedInserted = await recordChangeFeed(deps.db, cmsEvents).catch(() => 0);
+      feedInserted = await recordChangeFeed(deps.db, cmsEvents);
     }
     const cmsDocs = [
       ...sum.activeCampaigns.map((c) => ({
@@ -1715,7 +1630,7 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
         title: String(c.slug || ""),
         body: `campaign ${c.slug} ${c.status || ""}`,
       })),
-      ...(sum.publishedPagesList && sum.publishedPagesList.length > 0 ? sum.publishedPagesList : sum.recentPages).map((p) => ({
+      ...sum.publishedPagesList.map((p) => ({
         docKey: `cms:page:${p.slug || p.id}`,
         ownerUserId: WORKSPACE_USER_ID,
         source: "cms",
@@ -1728,9 +1643,10 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
         link: p.slug ? `https://promo.tryzenith.ph/${p.slug}/` : null,
       })),
     ].filter((d) => Boolean(d.refId));
-    if (cmsDocs.length > 0) await upsertFtsDocs(deps.db, cmsDocs).catch(() => {});
+    await replacePublishedIndex(deps.db, "cms", cmsDocs);
+    await putSourceSnapshot(deps.db, "cms_summary", sum);
   }
-  const status = !sum.connected ? "blocked" : sum.complete ? "complete" : "partial";
+  const status = !sum.connected ? "blocked" : complete ? "complete" : "partial";
   const errMsg = !sum.connected
     ? sum.errors?.[0] || "Zenith CMS disconnected"
     : sum.errors?.length
@@ -1755,7 +1671,7 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
     lastError: errMsg,
     preserveCursorOnError: true,
   });
-  return { status, ...sum };
+  return { status, ...sum, complete, feedInserted };
 }
 
 export async function syncKlaviyoSource(deps: SyncEngineDeps) {
