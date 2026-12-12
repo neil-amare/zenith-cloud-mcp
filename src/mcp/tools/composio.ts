@@ -2,16 +2,16 @@ import { z } from "zod";
 import type { ComposioConnector } from "../../connectors/composio.js";
 import type { ToolRegistrar } from "./registrar.js";
 
-export function registerComposioTools(reg: ToolRegistrar, composio: ComposioConnector, defaultUserEmail?: string) {
+export function registerComposioTools(reg: ToolRegistrar, composio: ComposioConnector, defaultUserEmail?: string, isAdmin = false) {
   const resolveUid = (explicit?: string) => {
-    const uid = explicit || defaultUserEmail;
+    const uid = isAdmin ? (explicit || defaultUserEmail) : defaultUserEmail;
     if (!uid) throw new Error("Pass userId or sign in with your @amaregroup.ph account so Gmail/Drive scopes to your mailbox.");
     return uid;
   };
   reg("composio_list_accounts", "composio", "List all connected accounts in Composio (Gmail, Drive, Docs, Sheets, Calendar, Meet, Tasks, GitHub, Cloudflare, etc.).", {
     toolkitSlug: z.string().optional(),
     userId: z.string().optional(),
-  }, ({ toolkitSlug, userId }) => composio.listConnectedAccounts(toolkitSlug, userId || defaultUserEmail), true);
+  }, ({ toolkitSlug, userId }) => composio.listConnectedAccounts(toolkitSlug, resolveUid(userId)), true);
 
   reg("composio_search_tools", "composio", "Search any tool across Composio's 1,500+ app catalog by toolkit or keyword.", {
     toolkit: z.string().optional(),
@@ -19,19 +19,28 @@ export function registerComposioTools(reg: ToolRegistrar, composio: ComposioConn
     limit: z.number().int().optional(),
   }, (a) => composio.searchTools(a), true);
 
-  reg("composio_execute_tool", "composio", "Execute any Composio tool directly by slug (full CRUD across every connected app).", {
+  reg("composio_execute_tool", "composio", "Execute any Composio tool directly by slug (scoped to your own account unless admin).", {
     toolSlug: z.string(),
     connectedAccountId: z.string().optional(),
     userId: z.string().optional(),
     arguments: z.record(z.string(), z.unknown()).optional(),
-  }, (a) => composio.executeTool(a));
+  }, (a) => {
+    if (!isAdmin) {
+      const uid = resolveUid(a.userId);
+      return composio.executeTool({ ...a, userId: uid, connectedAccountId: undefined });
+    }
+    return composio.executeTool(a);
+  });
 
-  reg("composio_proxy_execute", "composio", "Send any authenticated HTTP request directly to a Composio-connected app API.", {
+  reg("composio_proxy_execute", "composio", "Send any authenticated HTTP request directly to a Composio-connected app API (admin only).", {
     connectedAccountId: z.string(),
     endpoint: z.string(),
     method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional(),
     body: z.unknown().optional(),
-  }, (a) => composio.proxyExecute(a));
+  }, (a) => {
+    if (!isAdmin) throw new Error("Admin access required for raw proxy calls");
+    return composio.proxyExecute(a);
+  });
 
   // First-class Gmail CRUD helpers (auto-resolves active connected account)
   reg("gmail_search_emails", "gmail", "Search Gmail messages (compact metadata by default; pass includeBody:true for full message text).", {

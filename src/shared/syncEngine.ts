@@ -177,10 +177,12 @@ export async function runSyncSources(
 
   await Promise.all(
     sources.map(async (s) => {
+      const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
+      const stateKey = s === "amare" || s === "gmail" || s === "drive" ? scopedSyncStateKey(s, ownerUid) : s;
       try {
         if (opts.useLease) {
           const leaseTtl = s === "checkout" ? 420 : 240;
-          const leased = await withSourceLease(deps.kv, s, leaseTtl, () => runOne(s), deps.db);
+          const leased = await withSourceLease(deps.kv, stateKey, leaseTtl, () => runOne(s), deps.db);
           if (leased.skipped) {
             results[s] = { status: "skipped", reason: leased.reason };
             return;
@@ -191,7 +193,7 @@ export async function runSyncSources(
         results[s] = await runOne(s);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        const failInfo = await updateSyncState(deps.db, s, {
+        const failInfo = await updateSyncState(deps.db, stateKey, {
           status: "error",
           lastError: msg,
           preserveCursorOnError: true,
@@ -698,6 +700,14 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
   }
 
   const accts = await deps.composio.listConnectedAccounts("gmail");
+  if (ownerUid !== WORKSPACE_USER_ID) {
+    await updateSyncState(deps.db, stateKey, {
+      status: "blocked",
+      lastError: "Connect your own Google account on /connections to sync your private Gmail.",
+      preserveCursorOnError: true,
+    });
+    return { status: "blocked" as const, reason: "Connect Google Workspace on /connections" };
+  }
   const activeRaw = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "gmail");
   if (activeRaw.length === 0) {
     await updateSyncState(deps.db, "gmail", { status: "blocked", lastError: "No active Composio Gmail account", preserveCursorOnError: true });
@@ -913,7 +923,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   }
 
   // Prefer direct official Google OAuth for Drive when connected for this user
-  if (deps.googleDirect && (await deps.googleDirect.isConnected().catch(() => false))) {
+  if (deps.googleDirect && (await deps.googleDirect.hasDriveAccess().catch(() => false))) {
     const driveOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
     const driveStateKey = scopedSyncStateKey("drive", driveOwnerUid);
     const now = new Date().toISOString();
@@ -1052,6 +1062,15 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   }
 
   const accts = await deps.composio.listConnectedAccounts("googledrive");
+  const driveOwnerUidFallback = deps.ownerUserId || WORKSPACE_USER_ID;
+  if (driveOwnerUidFallback !== WORKSPACE_USER_ID) {
+    await updateSyncState(deps.db, scopedSyncStateKey("drive", driveOwnerUidFallback), {
+      status: "blocked",
+      lastError: "Connect your own Google account on /connections to sync your private Drive.",
+      preserveCursorOnError: true,
+    });
+    return { status: "blocked" as const, reason: "Connect Google Workspace on /connections" };
+  }
   const active = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "googledrive");
   if (active.length === 0) {
     await updateSyncState(deps.db, "drive", { status: "blocked", lastError: "No active Composio Google Drive account", preserveCursorOnError: true });
@@ -1595,9 +1614,53 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
 }
 
 export async function syncCmsSource(deps: SyncEngineDeps) {
+  const prevSnap = await getSourceSnapshot<{
+    activeCampaigns?: Array<{ slug?: string }>;
+    recentPages?: Array<{ slug?: string; id?: string; updatedAt?: string }>;
+  }>(deps.db, "cms_summary").catch(() => null);
   const sum = await deps.cms.syncSummary();
+  let feedInserted = 0;
   if (sum.connected) {
     await putSourceSnapshot(deps.db, "cms_summary", sum);
+    const prevSlugs = new Set((prevSnap?.payload?.activeCampaigns || []).map((c) => String(c.slug || "")));
+    const prevPages = new Map(
+      (prevSnap?.payload?.recentPages || []).map((p) => [String(p.slug || p.id || ""), String(p.updatedAt || "")]),
+    );
+    const cmsEvents: ChangeFeedEvent[] = [];
+    const nowIso = new Date().toISOString();
+    for (const c of sum.activeCampaigns) {
+      const slug = String(c.slug || "");
+      if (!slug || prevSlugs.has(slug)) continue;
+      cmsEvents.push({
+        ts: sum.newestAt || nowIso,
+        source: "cms",
+        kind: "campaign_active",
+        refId: slug,
+        container: "zenith_cms",
+        title: `Campaign live: ${slug}`,
+        summary: c.landingPage ? `Live on ${String(c.landingPage)}` : `Campaign ${slug} is active`,
+        dedupeKey: `cms:campaign_active:${slug}:${(sum.newestAt || nowIso).slice(0, 10)}`,
+      });
+    }
+    for (const p of sum.recentPages) {
+      const key = String(p.slug || p.id || "");
+      const upd = String(p.updatedAt || "");
+      if (!key || !upd || prevPages.get(key) === upd) continue;
+      cmsEvents.push({
+        ts: upd,
+        source: "cms",
+        kind: "page_updated",
+        refId: key,
+        container: "zenith_cms",
+        title: `CMS page updated: ${key}`,
+        summary: `Status: ${String(p.status || "published")}`,
+        link: p.slug ? `https://promo.tryzenith.ph/${String(p.slug)}/` : null,
+        dedupeKey: `cms:page:${key}:${upd}`,
+      });
+    }
+    if (cmsEvents.length > 0) {
+      feedInserted = await recordChangeFeed(deps.db, cmsEvents).catch(() => 0);
+    }
     const cmsDocs = [
       ...sum.activeCampaigns.map((c) => ({
         docKey: `cms:campaign:${c.slug}`,

@@ -581,7 +581,7 @@ export class MondayConnector {
         await humanPause(80, 180);
         const q = `query ($ids: [ID!]) {
           boards(ids: $ids) {
-            id name state items_count
+            id name state board_kind items_count
             groups { id title color }
             columns { id title type }
             items_page(limit: 200) {
@@ -629,11 +629,16 @@ export class MondayConnector {
 
         for (const gb of gBoards) {
           boardName = String(gb.name || gb.id);
+          const boardKind = String(gb.board_kind || "").toLowerCase() || null;
+          if (this.userId === WORKSPACE_USER_ID && boardKind === "private") {
+            continue;
+          }
           expectedCount = typeof gb.items_count === "number" ? gb.items_count : null;
           boards.push({
             id: String(gb.id),
             name: boardName,
             state: String(gb.state || "active"),
+            kind: boardKind || undefined,
             itemsCount: expectedCount ?? undefined,
             groups: Array.isArray(gb.groups) ? (gb.groups as unknown[]) : [],
             columns: Array.isArray(gb.columns) ? (gb.columns as unknown[]) : [],

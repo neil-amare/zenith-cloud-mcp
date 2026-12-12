@@ -1,12 +1,13 @@
 import * as React from "react";
-import { ArrowRight, ChevronDown, Clock, Lock, MessageSquare, Terminal } from "lucide-react";
+import { ArrowRight, Clock, Lock, MessageSquare, Terminal } from "lucide-react";
 
+import { MEASURED_AT_PH, VERIFY_PASSING } from "../../../src/auth/benchmarks";
 import { BENCH, type IconId, type SetupData } from "../../../src/auth/portalData";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { BrandTile } from "@/components/BrandIcons";
 import { CopyField, CopyIcon, useCopy } from "@/components/CopyField";
+import { SectionHead } from "@/components/SectionHead";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
@@ -32,18 +33,6 @@ function installCommands(issuer: string) {
     detectPwsh: `irm ${issuer}/install.mjs -OutFile "$env:TEMP\\zenith-install.mjs"; node "$env:TEMP\\zenith-install.mjs" --detect-only`,
     installPwsh: `irm ${issuer}/install.mjs -OutFile "$env:TEMP\\zenith-install.mjs"; $env:ZENITH_MCP_TOKEN="zmcp_YOUR_TOKEN"; node "$env:TEMP\\zenith-install.mjs"`,
   };
-}
-
-function SectionHead({ title, children, aside }: { title: string; children: React.ReactNode; aside?: React.ReactNode }) {
-  return (
-    <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
-      <div className="flex max-w-[64ch] flex-col gap-1">
-        <h2 className="text-base leading-6 font-semibold tracking-[-0.011em] text-zinc-950">{title}</h2>
-        <p className="text-sm leading-[22px] text-zinc-500">{children}</p>
-      </div>
-      {aside}
-    </div>
-  );
 }
 
 const METRICS = [
@@ -334,19 +323,10 @@ interface BenchRow {
 }
 
 const BENCH_ROWS: BenchRow[] = [
-  { title: "Agent catch-up", hint: "Lower is faster", old: BENCH.legacySeconds, oldPct: 100, cloud: `${BENCH.briefWarmMs} warm`, cloudPct: 2, gain: "700x+ faster" },
+  { title: "Agent catch-up", hint: "Lower is faster", old: BENCH.legacySeconds, oldPct: 100, cloud: `${BENCH.briefWarmMs} p50`, cloudPct: 2, gain: `${BENCH.briefSpeedup} faster` },
   { title: "AI tokens per catch-up", hint: "Lower is cheaper", old: BENCH.legacyTokens, oldPct: 100, cloud: BENCH.tokensPerBrief, cloudPct: 6, gain: "18x fewer" },
-  { title: "Checkout pages synced", hint: "Higher is complete", old: "20", oldPct: 7.1, cloud: `${BENCH.checkoutPages} / ${BENCH.checkoutPages}`, cloudPct: 100, gain: "100% coverage" },
-  { title: "CMS landing pages synced", hint: "Higher is complete", old: "30 stale", oldPct: 31.2, cloud: `${BENCH.cmsPages} / ${BENCH.cmsPages}`, cloudPct: 100, gain: "100% coverage" },
-];
-
-const FULL_COMPARISON: Array<[string, string, string, string]> = [
-  ["Sync cadence (Manila work hours)", "Manual only", "Chat every 5m, CMS/Monday/WP/Klaviyo/Google every 30m, Checkout every 4h", "0 AI tokens"],
-  ["Cross-source search (FTS5 v2)", "None", `${BENCH.searchWarmMs} warm across all 9 systems`, "All-in-one"],
-  ["Klaviyo coverage", "100 campaigns, 10 lists, 10 segments", `${BENCH.klaviyoCampaigns} campaigns, ${BENCH.klaviyoFlows} flows, ${BENCH.klaviyoLists} lists, ${BENCH.klaviyoSegments} segments`, "2.3x to 4.5x"],
-  ["Monday.com coverage", "Missing columns, corrupted updates", `${BENCH.mondayItems} items, all columns, 0 corrupted updates`, "100% clean"],
-  ["WordPress coverage", "Local timestamps, no delete tracking", `${BENCH.wpPages} pages, UTC normalized, PHT display`, "Exact"],
-  ["Hosting cost (15-person team)", "Local Chrome RAM per laptop", "$5/mo Cloudflare Workers Paid ($0 extra on Amare CF)", "Shared once"],
+  { title: "Checkout pages synced", hint: "Higher is complete", old: "20", oldPct: 7.1, cloud: `${BENCH.checkoutPages} / ${BENCH.checkoutPages}`, cloudPct: 100, gain: "14.1x" },
+  { title: "CMS landing pages synced", hint: "Higher is complete", old: "30 stale", oldPct: 31.2, cloud: `${BENCH.cmsPages} / ${BENCH.cmsPages}`, cloudPct: 100, gain: "3.2x" },
 ];
 
 function Bar({ pct, tone }: { pct: number; tone: "old" | "new" }) {
@@ -358,7 +338,6 @@ function Bar({ pct, tone }: { pct: number; tone: "old" | "new" }) {
 }
 
 function BenchmarksSection({ brand }: { brand: string }) {
-  const [open, setOpen] = React.useState(false);
   return (
     <section id="benchmarks" className="scroll-mt-20 pt-16">
       <SectionHead
@@ -416,36 +395,17 @@ function BenchmarksSection({ brand }: { brand: string }) {
         </table>
       </div>
 
-      <Collapsible open={open} onOpenChange={setOpen} className="mt-4">
-        <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950">
-          Full 9-source comparison
-          <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
-        </CollapsibleTrigger>
-        <CollapsibleContent>
-          <div className="relative mt-3 overflow-x-auto rounded-xl border bg-white shadow-xs">
-            <table className="w-full min-w-[640px] border-collapse text-[13.5px]">
-              <thead>
-                <tr className="border-b border-zinc-200 text-left text-xs text-zinc-500">
-                  <th className="px-4 py-2 font-medium">Area</th>
-                  <th className="px-4 py-2 font-medium">Old local MCP setup</th>
-                  <th className="px-4 py-2 font-medium">{brand} Cloud MCP</th>
-                  <th className="px-4 py-2 text-right font-medium">Gain</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-100">
-                {FULL_COMPARISON.map(([area, old, cloud, gain]) => (
-                  <tr key={area} className="align-top">
-                    <td className="px-4 py-3 leading-5 font-medium text-zinc-950">{area}</td>
-                    <td className="px-4 py-3 leading-5 text-zinc-400">{old}</td>
-                    <td className="px-4 py-3 leading-5 text-zinc-700">{cloud}</td>
-                    <td className="px-4 py-3 text-right leading-5 font-medium whitespace-nowrap text-zinc-950">{gain}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="text-[13px] text-zinc-500">
+          Measured live {MEASURED_AT_PH}. {VERIFY_PASSING.passed} of {VERIFY_PASSING.total} sync checks passing.
+        </p>
+        <Button asChild variant="outline" className="h-auto min-h-9 max-w-full py-2 text-left whitespace-normal">
+          <a href="/benchmarks">
+            View full benchmarks, charts &amp; team ROI calculator
+            <ArrowRight />
+          </a>
+        </Button>
+      </div>
     </section>
   );
 }

@@ -198,5 +198,56 @@ export class ComposioConnector {
     }
     return res;
   }
+
+  async findManagedAuthConfigId(toolkitSlug: string): Promise<string | null> {
+    const qs = new URLSearchParams({ toolkit_slug: toolkitSlug, limit: "25" });
+    const data = (await this.req(`/api/v3/auth_configs?${qs.toString()}`)) as {
+      items?: Array<{ id?: string; status?: string; is_composio_managed?: boolean; auth_scheme?: string; toolkit?: { slug?: string } }>;
+    };
+    const items = (data?.items || []).filter(
+      (item) => item?.id && item.status === "ENABLED" && item.toolkit?.slug === toolkitSlug,
+    );
+    const preferred = items.find((i) => i.is_composio_managed) || items[0];
+    return preferred?.id || null;
+  }
+
+  async createConnectLink(args: { authConfigId: string; userId: string; callbackUrl: string }): Promise<{
+    redirectUrl: string;
+    connectedAccountId: string;
+    expiresAt?: string;
+  }> {
+    const res = (await this.req("/api/v3/connected_accounts/link", {
+      method: "POST",
+      body: {
+        auth_config_id: args.authConfigId,
+        user_id: args.userId,
+        callback_url: args.callbackUrl,
+      },
+    })) as { redirect_url?: string; connected_account_id?: string; expires_at?: string } | null;
+    if (!res?.redirect_url || !res?.connected_account_id) {
+      throw new Error("Hosted Google sign-in link failed to initialize");
+    }
+    return {
+      redirectUrl: res.redirect_url,
+      connectedAccountId: res.connected_account_id,
+      expiresAt: res.expires_at,
+    };
+  }
+
+  async getConnectedAccount(connectedAccountId: string): Promise<{
+    id?: string;
+    status?: string;
+    user_id?: string;
+    toolkit?: { slug?: string };
+    state?: { val?: { access_token?: string; refresh_token?: string; expires_in?: number; scope?: string } };
+  } | null> {
+    return (await this.req(`/api/v3/connected_accounts/${encodeURIComponent(connectedAccountId)}`)) as {
+      id?: string;
+      status?: string;
+      user_id?: string;
+      toolkit?: { slug?: string };
+      state?: { val?: { access_token?: string; refresh_token?: string; expires_in?: number; scope?: string } };
+    } | null;
+  }
 }
 

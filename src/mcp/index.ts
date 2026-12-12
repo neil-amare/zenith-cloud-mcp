@@ -180,9 +180,14 @@ function createResourceServer(env: McpEnv) {
             tokenVerifyCache.delete(cacheKey);
             return null;
           }
+          if (result.props) {
+            result.props = { ...result.props, role: u.role };
+          }
         }
-        if (tokenVerifyCache.size > 256) tokenVerifyCache.clear();
-        tokenVerifyCache.set(cacheKey, { expiresAtMs: nowMs + 15_000, result });
+        if (!hit || hit.expiresAtMs <= nowMs) {
+          if (tokenVerifyCache.size > 256) tokenVerifyCache.clear();
+          tokenVerifyCache.set(cacheKey, { expiresAtMs: nowMs + 15_000, result });
+        }
       }
       return result;
     },

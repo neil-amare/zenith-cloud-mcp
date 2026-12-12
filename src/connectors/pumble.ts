@@ -613,10 +613,10 @@ export class PumbleConnector {
     }
 
     const rawChannels = [...channelMap.values()];
-    // Shared workspace sync only indexes team channels (never personal 1:1 DMs or self-notes)
+    // Shared workspace sync only indexes public team channels (never 1:1 DMs, self-notes, or private channels)
     const channels = (
       this.userId === WORKSPACE_USER_ID
-        ? rawChannels.filter((ch) => ch.kind !== "direct" && ch.kind !== "self")
+        ? rawChannels.filter((ch) => ch.kind !== "direct" && ch.kind !== "self" && !ch.isPrivate)
         : rawChannels
     ).sort((a, b) => b.remoteLastMsgTs - a.remoteLastMsgTs);
     if (channels.length === 0) {
@@ -1105,12 +1105,16 @@ export class PumbleConnector {
 
   async messagesSince(sinceTs: number, limit = 100) {
     const cap = Math.min(Math.max(limit, 1), 300);
+    const visibilityClause =
+      this.userId === WORKSPACE_USER_ID
+        ? "AND c.kind NOT IN ('direct', 'self') AND COALESCE(c.is_private, 0) = 0"
+        : "";
     const [rows, ppl] = await Promise.all([
       this.db
         .prepare(
           `SELECT m.id, m.channel_id, c.name as channel_name, m.author_name, m.text, m.ts, m.thread_root_id
-           FROM pumble_messages m LEFT JOIN pumble_channels c ON c.id = m.channel_id
-           WHERE m.deleted = 0 AND m.ts > ?1 ORDER BY m.ts DESC LIMIT ?2`,
+           FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id
+           WHERE m.deleted = 0 ${visibilityClause} AND m.ts > ?1 ORDER BY m.ts DESC LIMIT ?2`,
         )
         .bind(sinceTs, cap)
         .all<{ id: string; channel_id: string; channel_name: string | null; author_name: string | null; text: string; ts: number; thread_root_id: string | null }>(),

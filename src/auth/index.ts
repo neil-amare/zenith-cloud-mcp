@@ -27,6 +27,7 @@ import {
 } from "../shared/users.js";
 import { listAllSyncStates } from "../shared/intelligence.js";
 import { GoogleDirectConnector } from "../connectors/googleDirect.js";
+import { ComposioConnector } from "../connectors/composio.js";
 import { KlaviyoConnector } from "../connectors/klaviyo.js";
 import { PumbleConnector } from "../connectors/pumble.js";
 import { WordPressConnector } from "../connectors/wordpress.js";
@@ -41,12 +42,15 @@ import {
   renderConnectionsPage,
   renderConsentPage,
   renderLoginPage,
+  renderMonitorPage,
   renderResetPasswordPage,
   renderSetupWizardPage,
+  renderBenchmarksPage,
   renderSignupPage,
   ZENITH_ICON_SVG,
   ZENITH_WORDMARK_SVG,
 } from "./html.js";
+import { buildMonitorSnapshot } from "./monitorData.js";
 
 const SERVICE_LABELS: Record<string, string> = {
   zenith_cms: "Zenith CMS",
@@ -70,6 +74,7 @@ export interface AuthEnv {
   TEAM_INVITE_CODE?: string;
   AMARE_WORK_BASE_URL?: string;
   ZENITH_CMS_URL?: string;
+  ZENITH_CMS_ADMIN_URL?: string;
   WORDPRESS_BASE_URL?: string;
   AMARE_CHECKOUT_URL?: string;
   MONDAY_BASE_URL?: string;
@@ -81,6 +86,7 @@ export interface AuthEnv {
   SESSION_SECRET: string;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
+  COMPOSIO_API_KEY?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
 }
@@ -362,8 +368,67 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         mcpUrl: this.env.MCP_SERVER_URL,
         user,
         vault,
-        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
+        googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
       });
+    }
+
+    // Live real-time team monitor (combines all 9 synced sources, categorized open asks, tasks, campaigns, events, alerts)
+    if (url.pathname === "/monitor" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      const hoursRaw = Number(url.searchParams.get("hours") || 24);
+      const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
+      const todayPh = url.searchParams.get("today") === "1";
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh });
+      return renderMonitorPage({
+        brand,
+        issuer: this.env.ISSUER,
+        mcpUrl: this.env.MCP_SERVER_URL,
+        user,
+        snapshot,
+        flash: url.searchParams.get("flash") || undefined,
+        error: url.searchParams.get("error") || undefined,
+      });
+    }
+
+    if (url.pathname === "/api/monitor/snapshot" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
+      const hoursRaw = Number(url.searchParams.get("hours") || 24);
+      const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
+      const todayPh = url.searchParams.get("today") === "1";
+      const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, { hours, todayPh });
+      return Response.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
+    }
+
+    if (url.pathname === "/monitor/asks/update" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      const form = await request.formData();
+      const askId = String(form.get("askId") || "").trim();
+      const nextStatus = String(form.get("status") || "").trim();
+      if (askId && (nextStatus === "cleared" || nextStatus === "open" || nextStatus === "answered")) {
+        const now = new Date().toISOString();
+        await this.env.DB
+          .prepare(
+            `UPDATE open_asks
+             SET status = ?1,
+                 updated_at = ?2,
+                 cleared_at = CASE WHEN ?1 = 'cleared' THEN ?2 ELSE NULL END,
+                 cleared_reason = CASE WHEN ?1 = 'cleared' THEN ?3 ELSE NULL END
+             WHERE id = ?4 AND owner_user_id IN (?5, ?6)`,
+          )
+          .bind(nextStatus, now, `Cleared in Monitor by ${user.email}`, askId, user.id, WORKSPACE_USER_ID)
+          .run();
+        await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", true, 0, { askId, nextStatus });
+      }
+      return Response.redirect(`${this.env.ISSUER}/monitor?flash=${encodeURIComponent(nextStatus === "cleared" ? "Marked ask as done" : "Reopened ask")}`, 302);
+    }
+
+    // Public benchmarks with a live freshness strip read straight from production sync_state
+    if (url.pathname === "/benchmarks" && request.method === "GET") {
+      const [user, syncStates] = await Promise.all([getSignedInUser(request, this.env), listAllSyncStates(this.env.DB).catch(() => [])]);
+      return renderBenchmarksPage({ brand, issuer: this.env.ISSUER, mcpUrl: this.env.MCP_SERVER_URL, user, syncStates });
     }
 
     if (url.pathname === "/oauth/client-metadata.json") {
@@ -691,7 +756,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         tokens,
         teamUsers,
         syncStates,
-        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
+        googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
         pumbleImportCode,
         mondayImportCode,
         smsPending: url.searchParams.get("sms") === "sent",
@@ -765,7 +830,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           const lists = await kl.listLists();
           summary = `Klaviyo live (${lists.count} lists)`;
         } else if (service === "google_workspace") {
-          const gd = new GoogleDirectConnector(this.env.DB, this.env.VAULT_KEY, this.env.GOOGLE_CLIENT_ID, this.env.GOOGLE_CLIENT_SECRET, targetUserId, this.env.ISSUER);
+          const gd = new GoogleDirectConnector(this.env.DB, this.env.VAULT_KEY, this.env.GOOGLE_CLIENT_ID, this.env.GOOGLE_CLIENT_SECRET, targetUserId, this.env.ISSUER, this.env.COMPOSIO_API_KEY);
           const prof = await gd.getProfile();
           summary = `Google Workspace live as ${prof.emailAddress}`;
         } else if (service === "checkout") {
@@ -877,49 +942,99 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Connected Monday as ${loginRes.userName || email}`)}`, 302);
     }
 
-    // Hosted 1-click Zenith CMS OAuth (official EmDash DCR — works for every employee with a CMS login, zero PAT hunting)
+    // Hosted Zenith Studio login (signs in at zenith.zeian.cc/admin-login and mints a personal token automatically)
+    if (url.pathname === "/connect/zenith-cms/login" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const email = String(form.get("email") || user.email).trim();
+      const password = String(form.get("password") || "");
+      if (!email || !password) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("Enter your Zenith Studio email and password.")}`, 302);
+      }
+      const cmsOrigin = (this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph").replace(/\/+$/, "");
+      const adminOrigin = (this.env.ZENITH_CMS_ADMIN_URL || "https://zenith.zeian.cc").replace(/\/+$/, "");
+      const cms = new ZenithCmsConnector(this.env.DB, this.env.VAULT_KEY, `${cmsOrigin}/_emdash/api/mcp`, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
+      const loginRes = await cms.loginAndMintToken({
+        adminOrigin,
+        mcpUrl: `${cmsOrigin}/_emdash/api/mcp`,
+        email,
+        password,
+        tokenLabel: `Zenith Cloud MCP (${user.email})`,
+      });
+      await logAudit(this.env.DB, user.email, "zenith_cms", "hosted_studio_login", loginRes.ok, 0, { scope: reqScope, error: loginRes.error });
+      if (!loginRes.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(loginRes.error || "Zenith Studio sign-in failed.")}`, 302);
+      }
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Connected Zenith CMS as ${loginRes.email || email}`)}`, 302);
+    }
+
+    // 1-click WordPress Application Authorization (built-in WordPress approve flow, zero manual password copying)
+    if (url.pathname === "/connect/wordpress/start" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connect/wordpress/start`, 302);
+      const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const wpOrigin = (this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph").replace(/\/+$/, "");
+      const state = randomToken(24);
+      await this.env.OAUTH_KV.put(
+        `oauth:wp:${state}`,
+        JSON.stringify({ userId: user.id, email: user.email, scope: reqScope }),
+        { expirationTtl: 900 },
+      );
+      const authUrl = new URL(`${wpOrigin}/wp-admin/authorize-application.php`);
+      authUrl.searchParams.set("app_name", `${brand} Cloud MCP (${user.email})`);
+      authUrl.searchParams.set("app_id", "8c6d2f74-3a9d-4c8d-b21e-5a84d6c4e120");
+      authUrl.searchParams.set("success_url", `${this.env.ISSUER}/connect/wordpress/callback?state=${encodeURIComponent(state)}`);
+      authUrl.searchParams.set("reject_url", `${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("WordPress approval was canceled.")}`);
+      return Response.redirect(authUrl.toString(), 302);
+    }
+
+    if (url.pathname === "/connect/wordpress/callback" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const state = url.searchParams.get("state") || "";
+      const wpUser = (url.searchParams.get("user_login") || "").trim();
+      const wpPass = (url.searchParams.get("password") || "").trim();
+      const savedRaw = state ? await this.env.OAUTH_KV.get(`oauth:wp:${state}`) : null;
+      if (!savedRaw || !wpUser || !wpPass) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("WordPress approval expired or did not return credentials. Try approving again.")}`, 302);
+      }
+      await this.env.OAUTH_KV.delete(`oauth:wp:${state}`).catch(() => {});
+      const saved = JSON.parse(savedRaw) as { userId: string; email: string; scope: "personal" | "workspace" };
+      if (saved.userId !== user.id) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("WordPress approval session did not match the signed-in user.")}`, 302);
+      }
+      const targetUserId = saved.scope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const wpOrigin = (this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph").replace(/\/+$/, "");
+      const verifyRes = await fetch(`${wpOrigin}/wp-json/wp/v2/users/me`, {
+        headers: { Authorization: "Basic " + btoa(`${wpUser}:${wpPass}`), Accept: "application/json" },
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => null);
+      if (!verifyRes || !verifyRes.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&error=${encodeURIComponent("WordPress returned credentials that failed verification. Try approving again.")}`, 302);
+      }
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "wordpress",
+        "basic_auth",
+        { baseUrl: wpOrigin, username: wpUser, password: wpPass },
+        { username: wpUser, connectedVia: "wp_authorize_app" },
+        null,
+        targetUserId,
+      );
+      await logAudit(this.env.DB, user.email, "wordpress", "wp_authorize_connect", true, 0, { scope: saved.scope, wpUser });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${saved.scope}&flash=${encodeURIComponent(`Connected WordPress as ${wpUser}`)}`, 302);
+    }
+
+    // Legacy OAuth redirect route (promo.tryzenith.ph blocks /_emdash/api/oauth/*; route cleanly to the hosted login card)
     if (url.pathname === "/connect/zenith-cms/start" && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connect/zenith-cms/start`, 302);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
       const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
-      const cmsOrigin = (this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph").replace(/\/+$/, "");
-      let cmsClientId = await this.env.OAUTH_KV.get("cache:zenith_cms:dcr_client_id");
-      if (!cmsClientId) {
-        const regRes = await fetch(`${cmsOrigin}/_emdash/api/oauth/register`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            client_name: `${brand} Cloud MCP Gateway`,
-            redirect_uris: [`${this.env.ISSUER}/connect/zenith-cms/callback`],
-            grant_types: ["authorization_code", "refresh_token"],
-            response_types: ["code"],
-            token_endpoint_auth_method: "none",
-          }),
-        });
-        if (!regRes.ok) {
-          return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Zenith CMS OAuth register failed (${regRes.status})`)}`, 302);
-        }
-        const reg = (await regRes.json()) as { client_id: string };
-        cmsClientId = reg.client_id;
-        await this.env.OAUTH_KV.put("cache:zenith_cms:dcr_client_id", cmsClientId).catch(() => {});
-      }
-      const state = randomToken(24);
-      const verifier = randomToken(48);
-      const challenge = await pkceChallenge(verifier);
-      await this.env.OAUTH_KV.put(
-        `upstream:cms:${state}`,
-        JSON.stringify({ verifier, clientId: cmsClientId, userId: user.id, email: user.email, scope: reqScope }),
-        { expirationTtl: 600 },
-      );
-      const authUrl = new URL(`${cmsOrigin}/_emdash/oauth/authorize`);
-      authUrl.searchParams.set("response_type", "code");
-      authUrl.searchParams.set("client_id", cmsClientId);
-      authUrl.searchParams.set("redirect_uri", `${this.env.ISSUER}/connect/zenith-cms/callback`);
-      authUrl.searchParams.set("scope", "content:read content:write media:read media:write schema:read settings:read mcp:tools");
-      authUrl.searchParams.set("state", state);
-      authUrl.searchParams.set("code_challenge", challenge);
-      authUrl.searchParams.set("code_challenge_method", "S256");
-      return Response.redirect(authUrl.toString(), 302);
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}#svc-zenith_cms`, 302);
     }
 
     if (url.pathname === "/connect/zenith-cms/callback" && request.method === "GET") {
@@ -1063,13 +1178,38 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.redirect(`${this.env.ISSUER}/connections?scope=team&flash=${encodeURIComponent("Updated team member access")}`, 302);
     }
 
-    // Official Direct Google OAuth 2.0 (Gmail + Google Drive + Docs + Sheets, zero third-party middleware)
+    // 1-click Google Workspace sign-in (uses direct Google OAuth when configured, or hosted managed OAuth fallback seamlessly)
     if (url.pathname === "/connect/google/start" && request.method === "POST") {
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
       if (!this.env.GOOGLE_CLIENT_ID || !this.env.GOOGLE_CLIENT_SECRET) {
+        if (this.env.COMPOSIO_API_KEY) {
+          try {
+            const composio = new ComposioConnector(this.env.COMPOSIO_API_KEY, this.env.OAUTH_KV);
+            const gmailConfigId = await composio.findManagedAuthConfigId("gmail");
+            if (!gmailConfigId) {
+              return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Google sign-in is temporarily unavailable. Ask your admin to check the Google auth config.")}`, 302);
+            }
+            const state = randomToken(24);
+            const callbackUrl = `${this.env.ISSUER}/connect/google/managed-callback?state=${encodeURIComponent(state)}&step=gmail`;
+            const link = await composio.createConnectLink({
+              authConfigId: gmailConfigId,
+              userId: user.email,
+              callbackUrl,
+            });
+            await this.env.OAUTH_KV.put(
+              `oauth:google_managed:${state}`,
+              JSON.stringify({ userId: user.id, email: user.email, step: "gmail", gmailAccountId: link.connectedAccountId }),
+              { expirationTtl: 900 },
+            );
+            return Response.redirect(link.redirectUrl, 302);
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent(`Google sign-in failed to start: ${msg}`)}`, 302);
+          }
+        }
         return Response.redirect(
-          `${this.env.ISSUER}/connections?error=${encodeURIComponent("Direct Google OAuth is not configured yet. Ask your admin to set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.")}`,
+          `${this.env.ISSUER}/connections?error=${encodeURIComponent("Google sign-in is not enabled yet. Ask your team admin.")}`,
           302,
         );
       }
@@ -1157,6 +1297,114 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       );
       await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail });
       return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace as ${verifiedEmail}`)}`, 302);
+    }
+
+    // Managed Google OAuth callback (chains Gmail -> Drive cleanly in 2 quick Google clicks, zero admin client setup)
+    if (url.pathname === "/connect/google/managed-callback" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const state = url.searchParams.get("state") || "";
+      const step = url.searchParams.get("step") || "gmail";
+      const pendingRaw = state ? await this.env.OAUTH_KV.get(`oauth:google_managed:${state}`) : null;
+      if (!pendingRaw || !this.env.COMPOSIO_API_KEY) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Google sign-in session expired. Try connecting again.")}`, 302);
+      }
+      const pending = JSON.parse(pendingRaw) as {
+        userId: string;
+        email: string;
+        step: "gmail" | "drive";
+        gmailAccountId?: string;
+        driveAccountId?: string;
+      };
+      if (pending.userId !== user.id) {
+        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Google sign-in did not match the signed-in user.")}`, 302);
+      }
+      const composio = new ComposioConnector(this.env.COMPOSIO_API_KEY, this.env.OAUTH_KV);
+      if (step === "gmail" && pending.gmailAccountId) {
+        const gmailAcct = await composio.getConnectedAccount(pending.gmailAccountId).catch(() => null);
+        if (!gmailAcct || gmailAcct.status !== "ACTIVE") {
+          await this.env.OAUTH_KV.delete(`oauth:google_managed:${state}`).catch(() => {});
+          return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("Google sign-in was not completed. Try again.")}`, 302);
+        }
+        let verifiedEmail = user.email;
+        const tok = gmailAcct.state?.val?.access_token;
+        if (tok) {
+          try {
+            const profRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
+              headers: { Authorization: `Bearer ${tok}`, Accept: "application/json" },
+            });
+            if (profRes.ok) {
+              const prof = (await profRes.json()) as { emailAddress?: string };
+              if (prof.emailAddress) verifiedEmail = prof.emailAddress;
+            }
+          } catch {}
+        }
+        // Save Gmail immediately so user already has a working connection even if they skip Drive
+        await putCredential(
+          this.env.DB,
+          this.env.VAULT_KEY,
+          "google_workspace",
+          "oauth2",
+          {
+            provider: "managed",
+            email: verifiedEmail,
+            gmailAccountId: pending.gmailAccountId,
+            composioUserId: user.email,
+          },
+          { email: verifiedEmail, connectedVia: "google_oauth", services: ["gmail"] },
+          null,
+          user.id,
+        );
+        // Chain Google Drive authorization right after Gmail
+        const driveConfigId = await composio.findManagedAuthConfigId("googledrive").catch(() => null);
+        if (driveConfigId) {
+          const nextState = randomToken(24);
+          const callbackUrl = `${this.env.ISSUER}/connect/google/managed-callback?state=${encodeURIComponent(nextState)}&step=drive`;
+          const driveLink = await composio.createConnectLink({
+            authConfigId: driveConfigId,
+            userId: user.email,
+            callbackUrl,
+          }).catch(() => null);
+          if (driveLink) {
+            await this.env.OAUTH_KV.delete(`oauth:google_managed:${state}`).catch(() => {});
+            await this.env.OAUTH_KV.put(
+              `oauth:google_managed:${nextState}`,
+              JSON.stringify({ userId: user.id, email: verifiedEmail, step: "drive", gmailAccountId: pending.gmailAccountId, driveAccountId: driveLink.connectedAccountId }),
+              { expirationTtl: 900 },
+            );
+            return Response.redirect(driveLink.redirectUrl, 302);
+          }
+        }
+        await this.env.OAUTH_KV.delete(`oauth:google_managed:${state}`).catch(() => {});
+        await logAudit(this.env.DB, user.email, "google_workspace", "google_managed_connect", true, 0, { verifiedEmail, services: ["gmail"] });
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace (Gmail) as ${verifiedEmail}`)}`, 302);
+      }
+
+      // Step 2: Drive completed
+      await this.env.OAUTH_KV.delete(`oauth:google_managed:${state}`).catch(() => {});
+      const driveAcct = pending.driveAccountId ? await composio.getConnectedAccount(pending.driveAccountId).catch(() => null) : null;
+      const driveActive = driveAcct?.status === "ACTIVE";
+      await putCredential(
+        this.env.DB,
+        this.env.VAULT_KEY,
+        "google_workspace",
+        "oauth2",
+        {
+          provider: "managed",
+          email: pending.email,
+          gmailAccountId: pending.gmailAccountId,
+          ...(driveActive && pending.driveAccountId ? { driveAccountId: pending.driveAccountId } : {}),
+          composioUserId: user.email,
+        },
+        { email: pending.email, connectedVia: "google_oauth", services: driveActive ? ["gmail", "drive"] : ["gmail"] },
+        null,
+        user.id,
+      );
+      await logAudit(this.env.DB, user.email, "google_workspace", "google_managed_connect", true, 0, { verifiedEmail: pending.email, driveActive });
+      return Response.redirect(
+        `${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace (${driveActive ? "Gmail + Drive" : "Gmail"}) as ${pending.email}`)}`,
+        302,
+      );
     }
 
     if (url.pathname === "/connections/save" && request.method === "POST") {

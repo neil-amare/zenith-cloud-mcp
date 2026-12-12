@@ -1,3 +1,4 @@
+import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { isCampaignActiveAt, isDraftInWindowAt, normalizeIsoUtc } from "../shared/intelligence.js";
 import { acquireD1Lock, releaseD1Lock } from "../shared/locks.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -10,6 +11,7 @@ export interface ZenithCmsCreds {
   refreshToken?: string;
   expiresAtMs?: number;
   clientId?: string;
+  email?: string;
 }
 
 export class ZenithCmsConnector {
@@ -21,6 +23,99 @@ export class ZenithCmsConnector {
     private readonly userId: string = WORKSPACE_USER_ID,
     private readonly authPortalUrl = "",
   ) {}
+
+  async loginAndMintToken(args: {
+    adminOrigin: string;
+    mcpUrl: string;
+    email: string;
+    password: string;
+    tokenLabel?: string;
+  }): Promise<{ ok: boolean; email?: string; name?: string; role?: number; error?: string }> {
+    const origin = args.adminOrigin.replace(/\/+$/, "");
+    const loginUrl = `${origin}/admin-login`;
+    const loginRes = await fetch(loginUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: origin,
+        Referer: loginUrl,
+        Accept: "text/html,application/xhtml+xml",
+      },
+      body: new URLSearchParams({ email: args.email, password: args.password }).toString(),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const setCookies = extractSetCookies(loginRes.headers);
+    const { header: cookieHeader } = mergeSetCookies("", setCookies);
+    if (!cookieHeader || (loginRes.status !== 302 && loginRes.status !== 303 && loginRes.status !== 200)) {
+      return { ok: false, error: "Incorrect Zenith Studio email or password." };
+    }
+    const meRes = await fetch(`${origin}/_emdash/api/auth/me`, {
+      headers: { Cookie: cookieHeader, Accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const meJson = (await meRes.json().catch(() => null)) as {
+      success?: boolean;
+      data?: { id?: string; email?: string; name?: string; role?: number };
+    } | null;
+    if (!meRes.ok || !meJson?.success || !meJson.data?.email) {
+      return { ok: false, error: "Incorrect Zenith Studio email or password." };
+    }
+    const cmsEmail = meJson.data.email;
+    const cmsName = meJson.data.name || cmsEmail;
+    const cmsRole = meJson.data.role ?? 0;
+    const tokRes = await fetch(`${origin}/_emdash/api/admin/api-tokens`, {
+      method: "POST",
+      headers: {
+        Cookie: cookieHeader,
+        Origin: origin,
+        Referer: `${origin}/_emdash/admin`,
+        "X-EmDash-Request": "1",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        name: (args.tokenLabel || `Zenith Cloud MCP (${cmsEmail})`).slice(0, 96),
+        scopes: ["content:read", "content:write", "media:read", "media:write", "schema:read", "settings:read", "mcp:tools"],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const tokJson = (await tokRes.json().catch(() => null)) as {
+      success?: boolean;
+      data?: { token?: string; rawToken?: string; id?: string; prefix?: string };
+      token?: string;
+      error?: { code?: string; message?: string };
+    } | null;
+    const rawToken = tokJson?.data?.token || tokJson?.data?.rawToken || tokJson?.token || "";
+    if (!tokRes.ok || !rawToken) {
+      if (tokRes.status === 403) {
+        return {
+          ok: false,
+          error: `Signed in as ${cmsEmail}, but Zenith Studio requires admin role to mint personal tokens. Your account can still use shared CMS reads automatically.`,
+        };
+      }
+      return { ok: false, error: tokJson?.error?.message || `Could not create a Zenith Studio token (HTTP ${tokRes.status}).` };
+    }
+    await putCredential(
+      this.db,
+      this.vaultKey,
+      "zenith_cms",
+      "pat",
+      {
+        mcpUrl: args.mcpUrl,
+        tokenType: "pat",
+        accessToken: rawToken,
+        email: cmsEmail,
+      },
+      { email: cmsEmail, name: cmsName, connectedVia: "hosted_login" },
+      null,
+      this.userId,
+    );
+    if (this.kv) {
+      await this.kv.delete(`cache:cms:status:${this.userId}`).catch(() => {});
+    }
+    return { ok: true, email: cmsEmail, name: cmsName, role: cmsRole };
+  }
 
   private async getToken(mode: "read" | "write" = "read"): Promise<{ token: string; mcpUrl: string }> {
     const cred = await resolveCredentialForActor<ZenithCmsCreds>(this.db, this.vaultKey, "zenith_cms", this.userId, mode);

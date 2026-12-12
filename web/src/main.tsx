@@ -7,7 +7,9 @@ import type { PortalData } from "../../src/auth/portalData";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { readPortalData } from "@/lib/portal";
 import { ConsentPage, LoginPage, ResetExpiredPage, ResetPasswordPage, SignupPage } from "@/pages/AuthPages";
+import { BenchmarksPage } from "@/pages/BenchmarksPage";
 import { ConnectionsPage } from "@/pages/ConnectionsPage";
+import { MonitorPage } from "@/pages/MonitorPage";
 import { SetupPage } from "@/pages/SetupPage";
 
 function Page({ data }: { data: PortalData }) {
@@ -26,6 +28,10 @@ function Page({ data }: { data: PortalData }) {
       return <SetupPage data={data} />;
     case "connections":
       return <ConnectionsPage data={data} />;
+    case "benchmarks":
+      return <BenchmarksPage data={data} />;
+    case "monitor":
+      return <MonitorPage data={data} />;
   }
 }
 

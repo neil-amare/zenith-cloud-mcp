@@ -2,11 +2,13 @@
 // The Worker serializes one PortalData object into #zenith-portal-data. The portal renders it.
 
 import type { ServiceId } from "../shared/vault.js";
+import { BRIEF_SPEEDUP } from "./benchmarks.js";
+import type { MonitorSnapshot } from "./monitorData.js";
 
 export const BENCH = {
-  briefWarmMs: "35 ms",
-  briefColdMs: "125 ms",
-  searchWarmMs: "38 ms",
+  briefWarmMs: "41 ms",
+  searchWarmMs: "40 ms",
+  briefSpeedup: BRIEF_SPEEDUP,
   tokensPerBrief: "2,218",
   legacyTokens: "40,000+",
   legacySeconds: "90+ sec",
@@ -20,7 +22,7 @@ export const BENCH = {
   klaviyoLists: "13",
   klaviyoSegments: "45",
   mondayItems: "729",
-  wpPages: "103",
+  wpPages: "100",
 } as const;
 
 export type IconId = ServiceId | "chatgpt" | "claude" | "terminal";
@@ -45,12 +47,12 @@ export interface ServiceCatalogEntry {
 
 /** Connections page rows, in display order. */
 export const SERVICE_CATALOG: readonly ServiceCatalogEntry[] = [
-  { id: "zenith_cms", name: "Zenith CMS", syncSrc: "cms", blurb: "Official 1-click OAuth sign-in using your normal Zenith Studio editor account." },
+  { id: "zenith_cms", name: "Zenith CMS", syncSrc: "cms", blurb: "Shared team sync covers all 96 pages and live campaigns automatically. Sign in with your Zenith Studio login only if you publish edits." },
   { id: "amare_work_web", name: "Amare Work", syncSrc: "amare", blurb: "Hosted SMS login with automatic 30-day OAuth renewal." },
   { id: "monday", name: "Monday.com", syncSrc: "monday", blurb: "Sign in with your normal Monday email and password, or use the 1-click bookmark if you sign in with Google." },
   { id: "pumble", name: "Pumble", syncSrc: "pumble", blurb: "No workspace owner permissions needed. Sync your own signed-in Pumble tab with one bookmark click." },
-  { id: "google_workspace", name: "Google Workspace", syncSrc: "gmail", personalOnly: true, blurb: "Direct Google OAuth 2.0 for your private Gmail and Google Drive. No third-party middleware." },
-  { id: "wordpress", name: "WordPress", syncSrc: "wordpress", blurb: `Shared reads cover all ${BENCH.wpPages} published pages. Save your personal Application Password to publish edits under your name.` },
+  { id: "google_workspace", name: "Google Workspace", syncSrc: "gmail", personalOnly: true, blurb: "1-click Google sign-in for your private Gmail and Google Drive. Only you can see your inbox and files." },
+  { id: "wordpress", name: "WordPress", syncSrc: "wordpress", blurb: `Shared reads cover all ${BENCH.wpPages} published pages automatically. Approve on WordPress in 1 click only if you publish edits.` },
   { id: "checkout", name: "Amare Checkout", syncSrc: "checkout", blurb: `Shared reads cover all ${BENCH.checkoutPages} pages, ${BENCH.checkoutOffers} offers, and ${BENCH.checkoutSplitTests} split tests. Connect your own login only if you edit offers or prices.` },
   { id: "klaviyo_amare", name: "Klaviyo", syncSrc: "klaviyo", blurb: `Shared reads cover all ${BENCH.klaviyoCampaigns} campaigns, ${BENCH.klaviyoFlows} flows, ${BENCH.klaviyoLists} lists, and ${BENCH.klaviyoSegments} segments. Save a Private API Key for edits.` },
   { id: "github_amare", name: "GitHub", blurb: "Personal fine-grained token for repo, PR, and workflow tools." },
@@ -180,6 +182,39 @@ export interface ConnectionsData extends PageBase {
   error: string | null;
 }
 
-export type PortalData = LoginData | SignupData | ResetData | ResetExpiredData | ConsentData | SetupData | ConnectionsData;
+/** One row of the public live freshness strip. Never carries user ids, emails, or error text. */
+export interface LiveSourceView {
+  source: string;
+  name: string;
+  icon: IconId;
+  status: "complete" | "partial" | "missing";
+  fetched: number | null;
+  expected: number | null;
+  /** Amare Work, Gmail, and Drive sync per teammate, so the public page shows freshness only. */
+  perTeammate: boolean;
+  lastSync: TimeLabel | null;
+}
+
+export interface BenchmarksData extends PageBase {
+  page: "benchmarks";
+  issuer: string;
+  mcpUrl: string;
+  user: PortalUser | null;
+  sources: LiveSourceView[];
+  /** Philippine time this page was rendered, e.g. "Dec 12, 2026 5:19 PM PHT (GMT+8)". */
+  renderedPh: string;
+}
+
+export interface MonitorData extends PageBase {
+  page: "monitor";
+  issuer: string;
+  mcpUrl: string;
+  user: PortalUser & { id: string };
+  snapshot: MonitorSnapshot;
+  flash: string | null;
+  error: string | null;
+}
+
+export type PortalData = LoginData | SignupData | ResetData | ResetExpiredData | ConsentData | SetupData | ConnectionsData | BenchmarksData | MonitorData;
 
 export const PORTAL_DATA_ELEMENT_ID = "zenith-portal-data";

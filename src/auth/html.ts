@@ -4,10 +4,13 @@ import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
 import {
   PORTAL_DATA_ELEMENT_ID,
   SERVICE_CATALOG,
+  type BenchmarksData,
   type ConnectionsData,
   type ConsentData,
   type IconId,
+  type LiveSourceView,
   type LoginData,
+  type MonitorData,
   type PortalData,
   type PortalUser,
   type ResetData,
@@ -16,6 +19,7 @@ import {
   type SetupData,
   type SignupData,
 } from "./portalData.js";
+import type { MonitorSnapshot } from "./monitorData.js";
 
 // Every page is the same document: fonts, /assets/portal.css, /assets/portal.js (served by
 // Workers Static Assets from dist/web), and a JSON bootstrap the React portal renders from.
@@ -226,7 +230,86 @@ type SyncStateLite = {
   status: string;
   lastSyncAt: string | null;
   newestAt: string | null;
+  fetchedCount?: number | null;
+  expectedCount?: number | null;
 };
+
+const LIVE_SOURCES: ReadonlyArray<{ source: string; name: string; icon: IconId; perTeammate?: boolean }> = [
+  { source: "pumble", name: "Pumble", icon: "pumble" },
+  { source: "monday", name: "Monday.com", icon: "monday" },
+  { source: "cms", name: "Zenith CMS", icon: "zenith_cms" },
+  { source: "wordpress", name: "WordPress", icon: "wordpress" },
+  { source: "checkout", name: "Amare Checkout", icon: "checkout" },
+  { source: "klaviyo", name: "Klaviyo", icon: "klaviyo_amare" },
+  { source: "amare", name: "Amare Work", icon: "amare_work_web", perTeammate: true },
+  { source: "gmail", name: "Gmail", icon: "google_workspace", perTeammate: true },
+  { source: "drive", name: "Google Drive", icon: "google_workspace", perTeammate: true },
+];
+
+/** Public freshness rows. Per-teammate sources collapse their per-user rows (`gmail:<uid>`) into the freshest one. */
+function liveSources(states: SyncStateLite[], nowMs: number): LiveSourceView[] {
+  return LIVE_SOURCES.map((def) => {
+    const rows = states.filter((s) => s.source === def.source || (def.perTeammate && s.source.startsWith(`${def.source}:`)));
+    const freshest = rows.reduce<SyncStateLite | undefined>(
+      (best, s) => (!best || Date.parse(s.lastSyncAt || "") > Date.parse(best.lastSyncAt || "") ? s : best),
+      undefined,
+    );
+    const ph = freshest?.lastSyncAt ? formatPhTime(freshest.lastSyncAt) : null;
+    return {
+      source: def.source,
+      name: def.name,
+      icon: def.icon,
+      status: !freshest ? "missing" : freshest.status === "complete" ? "complete" : "partial",
+      fetched: def.perTeammate ? null : freshest?.fetchedCount ?? null,
+      expected: def.perTeammate ? null : freshest?.expectedCount ?? null,
+      perTeammate: Boolean(def.perTeammate),
+      lastSync: freshest?.lastSyncAt && ph ? { label: formatRelativeAge(freshest.lastSyncAt, nowMs) || ph, ph } : null,
+    };
+  });
+}
+
+export function renderBenchmarksPage(opts: {
+  brand: string;
+  issuer: string;
+  mcpUrl: string;
+  user: UserRecord | null;
+  syncStates: SyncStateLite[];
+  nowMs?: number;
+}): Response {
+  const nowMs = opts.nowMs ?? Date.now();
+  const data: BenchmarksData = {
+    page: "benchmarks",
+    brand: opts.brand,
+    issuer: opts.issuer,
+    mcpUrl: opts.mcpUrl,
+    user: opts.user ? portalUser(opts.user) : null,
+    sources: liveSources(opts.syncStates, nowMs),
+    renderedPh: formatPhTime(nowMs) || "",
+  };
+  return pageShell(`Benchmarks | ${opts.brand} Cloud MCP`, data);
+}
+
+export function renderMonitorPage(opts: {
+  brand: string;
+  issuer: string;
+  mcpUrl: string;
+  user: UserRecord;
+  snapshot: MonitorSnapshot;
+  flash?: string;
+  error?: string;
+}): Response {
+  const data: MonitorData = {
+    page: "monitor",
+    brand: opts.brand,
+    issuer: opts.issuer,
+    mcpUrl: opts.mcpUrl,
+    user: { ...portalUser(opts.user), id: opts.user.id },
+    snapshot: opts.snapshot,
+    flash: opts.flash || null,
+    error: opts.error || null,
+  };
+  return pageShell(`Live Monitor | ${opts.brand} Cloud MCP`, data);
+}
 
 type RevealItem = {
   kind: "token" | "reset_link" | "invite_link";

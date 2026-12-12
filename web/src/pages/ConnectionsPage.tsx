@@ -351,17 +351,31 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
     case "zenith_cms":
       return (
         <div className="grid gap-5">
-          <FormSection title="Sign in with Zenith Studio" description="Uses your normal Zenith Studio editor account. No token to copy.">
-            <div>
-              <Button asChild size="sm" variant={svc.ownScope ? "outline" : "default"}>
-                <a href={`/connect/zenith-cms/start?scope=${scopeQ}`}>{svc.ownScope ? "Reconnect" : "Sign in with Zenith CMS"}</a>
-              </Button>
-            </div>
+          <FormSection
+            title="Sign in with Zenith Studio"
+            description="Enter your normal Zenith Studio email and password. We sign in for you and set up your personal access automatically."
+          >
+            <PostForm action="/connect/zenith-cms/login" className="grid gap-4">
+              <ScopeInput data={data} />
+              <TwoCol>
+                <Field label="Zenith Studio email" htmlFor="cms-email">
+                  <Input id="cms-email" type="email" name="email" defaultValue={svc.prefill.email || data.user.email} required autoComplete="username" />
+                </Field>
+                <Field label="Password" htmlFor="cms-password">
+                  <PasswordInput id="cms-password" name="password" placeholder="Your Zenith Studio password" required autoComplete="current-password" />
+                </Field>
+              </TwoCol>
+              <div>
+                <SubmitButton size="sm" variant={svc.ownScope ? "outline" : "default"}>
+                  {svc.ownScope ? "Reconnect Zenith Studio" : "Sign in to Zenith Studio"}
+                </SubmitButton>
+              </div>
+            </PostForm>
           </FormSection>
-          <FoldOut title="Or paste a Personal Access Token">
+          <FoldOut title="Advanced: paste an access token instead">
             <SaveForm data={data} service="zenith_cms" submitLabel="Save token">
-              <Field label="Personal Access Token" htmlFor="cms-token">
-                <PasswordInput id="cms-token" name="accessToken" placeholder="emdash_..." required autoComplete="off" />
+              <Field label="Zenith Studio token" htmlFor="cms-token">
+                <PasswordInput id="cms-token" name="accessToken" placeholder="ec_pat_..." required autoComplete="off" />
               </Field>
             </SaveForm>
           </FoldOut>
@@ -392,9 +406,9 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
           <FormSection title="Sign in to Monday with Google? Use the sync bookmark.">
             <BookmarkletGuide service="Monday" appUrl="https://tryzenith.monday.com" snippet={data.bookmarklets.monday} />
           </FormSection>
-          <FoldOut title="Or save a Personal API v2 Token">
+          <FoldOut title="Advanced: paste a Monday API token">
             <SaveForm data={data} service="monday" submitLabel="Save token">
-              <Field label="Monday API v2 Token" htmlFor="mon-token">
+              <Field label="Monday API token" htmlFor="mon-token">
                 <PasswordInput id="mon-token" name="apiToken" placeholder="eyJhbGci..." required autoComplete="off" />
               </Field>
             </SaveForm>
@@ -405,7 +419,7 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
       return (
         <div className="grid gap-5">
           <BookmarkletGuide service="Pumble" appUrl="https://app.pumble.com" snippet={data.bookmarklets.pumble} />
-          <FoldOut title="Or paste a Pumble API key manually">
+          <FoldOut title="Advanced: paste a Pumble API key">
             <SaveForm data={data} service="pumble" submitLabel="Save API key">
               <TwoCol>
                 <Field label="Workspace ID" htmlFor="pum-ws">
@@ -423,9 +437,10 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
       if (data.googleOAuthReady)
         return (
           <FormSection
+            title="Sign in with your Amare Google account"
             description={
               <>
-                Connect the <span className="font-mono text-[12.5px] text-zinc-800">{data.user.email}</span> inbox and Drive with Google OAuth.
+                Connect Gmail and Google Drive for <span className="font-mono text-[12.5px] text-zinc-800">{data.user.email}</span> in one click. Only you can read your inbox and files.
               </>
             }
           >
@@ -436,40 +451,43 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
             </PostForm>
           </FormSection>
         );
-      return data.user.role === "admin" ? (
+      return (
         <Alert>
           <CircleAlert />
-          <AlertDescription className="grid gap-1.5 leading-5">
-            <span className="font-medium text-zinc-950">Admin setup (1 time)</span>
-            <span>
-              Create a Google Cloud Web OAuth Client ID with redirect URI <code className="code-inline">{data.issuer}/connect/google/callback</code>, then set{" "}
-              <code className="code-inline">GOOGLE_CLIENT_ID</code> and <code className="code-inline">GOOGLE_CLIENT_SECRET</code> on the auth and mcp workers.
-            </span>
-          </AlertDescription>
-        </Alert>
-      ) : (
-        <Alert>
-          <CircleAlert />
-          <AlertDescription>Your Zenith admin has not turned on direct Google OAuth yet. Ask them to add the Google Cloud OAuth Client ID.</AlertDescription>
+          <AlertDescription>Google sign-in is being enabled by your team admin. Check back in a moment.</AlertDescription>
         </Alert>
       );
     case "wordpress":
       return (
-        <SaveForm
-          data={data}
-          service="wordpress"
-          submitLabel="Save WordPress login"
-          aside={<ExternalLink href={`${data.wpUrl}/wp-admin/profile.php#application-passwords-section`}>Create Application Password</ExternalLink>}
-        >
-          <TwoCol>
-            <Field label="WordPress username" htmlFor="wp-user">
-              <Input id="wp-user" type="text" name="username" defaultValue={svc.prefill.username || ""} placeholder="your-wp-username" required autoComplete="username" />
-            </Field>
-            <Field label="Application Password" htmlFor="wp-pass">
-              <PasswordInput id="wp-pass" name="password" placeholder="xxxx xxxx xxxx xxxx xxxx xxxx" required autoComplete="off" />
-            </Field>
-          </TwoCol>
-        </SaveForm>
+        <div className="grid gap-5">
+          <FormSection
+            title="1-click WordPress approval"
+            description="Opens lp.tryzenith.ph so you can click 'Yes, I approve'. WordPress sends your connection back here automatically."
+          >
+            <div>
+              <Button asChild size="sm" variant={svc.ownScope ? "outline" : "default"}>
+                <a href={`/connect/wordpress/start?scope=${scopeQ}`}>{svc.ownScope ? "Reconnect WordPress" : "Approve on WordPress"}</a>
+              </Button>
+            </div>
+          </FormSection>
+          <FoldOut title="Advanced: enter username and Application Password manually">
+            <SaveForm
+              data={data}
+              service="wordpress"
+              submitLabel="Save WordPress login"
+              aside={<ExternalLink href={`${data.wpUrl}/wp-admin/profile.php#application-passwords-section`}>Open WordPress profile</ExternalLink>}
+            >
+              <TwoCol>
+                <Field label="WordPress username" htmlFor="wp-user">
+                  <Input id="wp-user" type="text" name="username" defaultValue={svc.prefill.username || ""} placeholder="your-wp-username" required autoComplete="username" />
+                </Field>
+                <Field label="Application Password" htmlFor="wp-pass">
+                  <PasswordInput id="wp-pass" name="password" placeholder="xxxx xxxx xxxx xxxx xxxx xxxx" required autoComplete="off" />
+                </Field>
+              </TwoCol>
+            </SaveForm>
+          </FoldOut>
+        </div>
       );
     case "checkout":
       return (
@@ -486,34 +504,51 @@ function ManageBody({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
       );
     case "klaviyo_amare":
       return (
-        <SaveForm
-          data={data}
-          service="klaviyo_amare"
-          submitLabel="Save Klaviyo key"
-          aside={<ExternalLink href="https://www.klaviyo.com/settings/account/api-keys">Open Klaviyo API keys</ExternalLink>}
-        >
-          <Field label="Private API Key" htmlFor="kl-key">
-            <PasswordInput id="kl-key" name="apiKey" placeholder="pk_..." required autoComplete="off" />
-          </Field>
-        </SaveForm>
+        <div className="grid gap-4">
+          {svc.state === "shared" && (
+            <Alert>
+              <CircleAlert />
+              <AlertDescription>
+                Klaviyo is already connected through the shared team vault. Your AI can read campaigns, flows, lists, and segments right now without adding a key.
+              </AlertDescription>
+            </Alert>
+          )}
+          <FoldOut title={svc.state === "shared" ? "Advanced: connect your own Klaviyo key" : "Enter Klaviyo API key"} defaultOpen={svc.state !== "shared"}>
+            <SaveForm
+              data={data}
+              service="klaviyo_amare"
+              submitLabel="Save Klaviyo key"
+              aside={<ExternalLink href="https://www.klaviyo.com/settings/account/api-keys">Open Klaviyo API keys</ExternalLink>}
+            >
+              <Field label="Private API Key" htmlFor="kl-key">
+                <PasswordInput id="kl-key" name="apiKey" placeholder="pk_..." required autoComplete="off" />
+              </Field>
+            </SaveForm>
+          </FoldOut>
+        </div>
       );
     case "github_amare":
       return (
-        <SaveForm
-          data={data}
-          service="github_amare"
-          submitLabel="Save GitHub token"
-          aside={<ExternalLink href="https://github.com/settings/personal-access-tokens/new">Create GitHub token</ExternalLink>}
-        >
-          <TwoCol>
-            <Field label="GitHub username" htmlFor="gh-user">
-              <Input id="gh-user" type="text" name="username" defaultValue={svc.prefill.username || ""} placeholder="your-github-handle" autoComplete="username" />
-            </Field>
-            <Field label="Personal Access Token" htmlFor="gh-token">
-              <PasswordInput id="gh-token" name="token" placeholder="github_pat_..." required autoComplete="off" />
-            </Field>
-          </TwoCol>
-        </SaveForm>
+        <div className="grid gap-4">
+          <p className="text-[13px] leading-5 text-zinc-500">
+            Optional developer tool for pull requests and repos. Most marketing teammates can skip this.
+          </p>
+          <SaveForm
+            data={data}
+            service="github_amare"
+            submitLabel="Save GitHub token"
+            aside={<ExternalLink href="https://github.com/settings/personal-access-tokens/new">Create GitHub token</ExternalLink>}
+          >
+            <TwoCol>
+              <Field label="GitHub username" htmlFor="gh-user">
+                <Input id="gh-user" type="text" name="username" defaultValue={svc.prefill.username || ""} placeholder="your-github-handle" autoComplete="username" />
+              </Field>
+              <Field label="Personal Access Token" htmlFor="gh-token">
+                <PasswordInput id="gh-token" name="token" placeholder="github_pat_..." required autoComplete="off" />
+              </Field>
+            </TwoCol>
+          </SaveForm>
+        </div>
       );
     default:
       return null;
@@ -584,16 +619,23 @@ function ServiceSubline({ svc }: { svc: ServiceView }) {
   );
 }
 
-function PrimaryCta({ data, svc }: { data: ConnectionsData; svc: ServiceView }) {
+function PrimaryCta({ data, svc, onOpenManage }: { data: ConnectionsData; svc: ServiceView; onOpenManage: () => void }) {
   if (svc.id === "zenith_cms") {
     return (
-      <Button asChild size="sm" variant={svc.ownScope ? "ghost" : "default"}>
-        <a href={`/connect/zenith-cms/start?scope=${encodeURIComponent(data.editingScope)}`}>{svc.ownScope ? "Reconnect" : "Sign in with Zenith CMS"}</a>
+      <Button type="button" size="sm" variant={svc.ownScope ? "ghost" : "default"} onClick={onOpenManage}>
+        {svc.ownScope ? "Reconnect" : "Sign in"}
+      </Button>
+    );
+  }
+  if (svc.id === "wordpress" && !svc.ownScope) {
+    return (
+      <Button asChild size="sm" variant="outline">
+        <a href={`/connect/wordpress/start?scope=${encodeURIComponent(data.editingScope)}`}>Approve</a>
       </Button>
     );
   }
   if (svc.id === "google_workspace") {
-    if (!data.googleOAuthReady) return <span className="pr-1 text-[13px] text-zinc-400">Needs admin setup</span>;
+    if (!data.googleOAuthReady) return null;
     const connected = svc.state !== "missing";
     return (
       <PostForm action="/connect/google/start">
@@ -625,7 +667,7 @@ function ServiceRow({ data, svc }: { data: ConnectionsData; svc: ServiceView }) 
           <ServiceSubline svc={svc} />
         </div>
         <div className="flex w-full shrink-0 items-center gap-1.5 pl-11 sm:w-auto sm:pl-0">
-          <PrimaryCta data={data} svc={svc} />
+          <PrimaryCta data={data} svc={svc} onOpenManage={() => setManageOpen(true)} />
           {hasData && (
             <PostForm action="/connections/test" id={testFormId} className="hidden sm:block">
               <ScopeInput data={data} />
@@ -1175,11 +1217,16 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
   }, [data.flash, data.error]);
 
   const connected = data.services.filter((s) => s.state === "connected");
-  const available = data.services.filter((s) => s.state !== "connected");
+  const readyShared = data.services.filter((s) => s.state === "shared");
+  const needsPersonal = data.services.filter((s) => s.state === "missing" && s.id !== "github_amare");
+  const developerTools = data.services.filter((s) => s.state === "missing" && s.id === "github_amare");
   const q = query.trim().toLowerCase();
   const matches = (s: ServiceView) => !q || s.name.toLowerCase().includes(q) || s.id.replace(/_/g, " ").includes(q);
-  const shownAvailable = filter === "connected" ? [] : available.filter(matches);
+  const shownNeeds = filter === "connected" ? [] : needsPersonal.filter(matches);
+  const shownShared = filter === "connected" ? [] : readyShared.filter(matches);
+  const shownDev = filter === "connected" ? [] : developerTools.filter(matches);
   const shownConnected = filter === "available" ? [] : connected.filter(matches);
+  const availableCount = readyShared.length + needsPersonal.length + developerTools.length;
   const isTeam = data.activeTab === "team";
 
   const sub =
@@ -1187,7 +1234,7 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
       ? `Shared company vault. Credentials saved here power background sync and shared reads for every teammate on ${data.brand}.`
       : isTeam
         ? "Invite teammates, issue 1-time reset links, and manage access."
-        : `${connected.length} connected, ${available.length} available. Every credential is encrypted with AES-256-GCM.`;
+        : `${connected.length + readyShared.length} ready to use, ${needsPersonal.length} optional personal sign-ins. All logins stay encrypted.`;
 
   return (
     <>
@@ -1220,11 +1267,13 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
               setQuery={setQuery}
               filter={filter}
               setFilter={setFilter}
-              counts={{ all: data.services.length, connected: connected.length, available: available.length }}
+              counts={{ all: data.services.length, connected: connected.length, available: availableCount }}
             />
-            <ServiceGroup title="Available to connect" hint="Optional. For private DMs, inbox, or edits under your own name." services={shownAvailable} data={data} />
+            <ServiceGroup title="Connect your account" hint="Simple sign-ins for your own inbox, DMs, or work account." services={shownNeeds} data={data} />
+            <ServiceGroup title="Ready via shared team access" hint="Already working for reads. Connect your own login only if you publish edits." services={shownShared} data={data} />
             <ServiceGroup title="Connected" hint="Test live to verify a session. Manage to update or disconnect." services={shownConnected} data={data} />
-            {shownAvailable.length === 0 && shownConnected.length === 0 && (
+            <ServiceGroup title="Developer tools" hint="Optional. Only needed if you work with code repos." services={shownDev} data={data} />
+            {shownNeeds.length === 0 && shownShared.length === 0 && shownConnected.length === 0 && shownDev.length === 0 && (
               <div className="mt-8 flex flex-col items-center gap-2 rounded-xl border border-dashed border-zinc-300 px-6 py-10 text-center">
                 <p className="text-sm font-medium text-zinc-950">{q ? `No services match "${query.trim()}"` : "Nothing here yet"}</p>
                 <p className="text-[13px] text-zinc-500">{filter === "connected" ? "Connect a service from the Available list." : "Try another name or filter."}</p>

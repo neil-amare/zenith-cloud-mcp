@@ -354,6 +354,9 @@ export async function recordTombstones(
 
 export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: number; monday: number; mondayUpdates: number; amare: number; gmail: number; drive: number; wordpress: number; checkout: number; cms: number; klaviyo: number }> {
   const lockHolder = await acquireD1Lock(db, "lock:fts:rebuild", 60_000);
+  if (!lockHolder) {
+    return { pumble: 0, monday: 0, mondayUpdates: 0, amare: 0, gmail: 0, drive: 0, wordpress: 0, checkout: 0, cms: 0, klaviyo: 0 };
+  }
   await putSourceSnapshot(db, "fts_rebuild_state", { status: "in_progress", startedAt: new Date().toISOString() }).catch(() => {});
   try {
   await db.prepare("DELETE FROM search_docs").run().catch(() => {});
@@ -362,12 +365,12 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     db.prepare("SELECT id, COALESCE(NULLIF(display_name, ''), name) as name FROM pumble_people").all<{ id: string; name: string }>(),
     db
       .prepare(
-        "SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts FROM pumble_messages m LEFT JOIN pumble_channels c ON c.id = m.channel_id WHERE m.deleted = 0 ORDER BY m.ts DESC LIMIT 2000",
+        "SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id WHERE m.deleted = 0 AND c.kind NOT IN ('direct', 'self') AND COALESCE(c.is_private, 0) = 0 ORDER BY m.ts DESC LIMIT 2000",
       )
       .all<{ id: string; ch: string; author: string; text: string; ts: number }>(),
     db
       .prepare(
-        "SELECT i.id, COALESCE(b.name, i.board_id) as board, i.name, COALESCE(i.creator, '') as creator, COALESCE(i.updated_at, '') as updated_at, i.search_text FROM monday_items i LEFT JOIN monday_boards b ON b.id = i.board_id WHERE i.deleted = 0 AND i.archived = 0 ORDER BY i.updated_at DESC LIMIT 5000",
+        "SELECT i.id, COALESCE(b.name, i.board_id) as board, i.name, COALESCE(i.creator, '') as creator, COALESCE(i.updated_at, '') as updated_at, i.search_text FROM monday_items i LEFT JOIN monday_boards b ON b.id = i.board_id WHERE i.deleted = 0 AND i.archived = 0 AND LOWER(COALESCE(b.kind, '')) != 'private' ORDER BY i.updated_at DESC LIMIT 5000",
       )
       .all<{ id: string; board: string; name: string; creator: string; updated_at: string; search_text: string }>(),
     db
@@ -383,7 +386,7 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
       .prepare("SELECT id, owner_user_id, account_email, name, mime_type, modified_at, web_view_link FROM drive_files WHERE trashed = 0 ORDER BY modified_at DESC LIMIT 1200")
       .all<{ id: string; owner_user_id: string; account_email: string; name: string; mime_type: string; modified_at: string; web_view_link: string | null }>(),
     db
-      .prepare("SELECT kind, payload_json, updated_at FROM source_snapshots WHERE kind IN ('wordpress_pages', 'checkout_overview', 'cms_summary', 'klaviyo_summary')")
+      .prepare("SELECT kind, payload_json, updated_at FROM source_snapshots WHERE kind IN ('wordpress_pages', 'checkout_state', 'checkout_overview', 'cms_summary', 'klaviyo_summary')")
       .all<{ kind: string; payload_json: string; updated_at: string }>()
       .catch(() => ({ results: [] as Array<{ kind: string; payload_json: string; updated_at: string }> })),
   ]);
@@ -395,7 +398,7 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     if (!parsed.corrupt && parsed.value !== null) snapByKind.set(s.kind, { payload: parsed.value, updatedAt: s.updated_at });
   }
   const wpSnap = (snapByKind.get("wordpress_pages") ?? null) as { payload: Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>; updatedAt: string } | null;
-  const chkSnap = (snapByKind.get("checkout_overview") ?? null) as { payload: { pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }; updatedAt: string } | null;
+  const chkSnap = (snapByKind.get("checkout_state") ?? snapByKind.get("checkout_overview") ?? null) as { payload: { pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }; updatedAt: string } | null;
   const cmsSnap = (snapByKind.get("cms_summary") ?? null) as { payload: { activeCampaigns?: Array<{ slug?: string; status?: string; endAt?: string }> }; updatedAt: string } | null;
   const klavSnap = (snapByKind.get("klaviyo_summary") ?? null) as { payload: { recentCampaigns?: Array<{ id?: string; name?: string; status?: string; updated?: string; sendTime?: string }>; flows?: Array<{ id?: string; name?: string; status?: string; updated?: string }> }; updatedAt: string } | null;
 

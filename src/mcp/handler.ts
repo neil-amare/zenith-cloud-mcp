@@ -190,7 +190,7 @@ export function createEngineDeps(env: GatewayDepsEnv, userId: string = WORKSPACE
     cms: new ZenithCmsConnector(env.DB, env.VAULT_KEY, env.ZENITH_CMS_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
     klaviyo: new KlaviyoConnector(env.DB, env.VAULT_KEY, userId, allowSharedKlaviyoWrite, env.AUTH_SERVER_URL, env.CACHE_KV),
     composio: new ComposioConnector(env.COMPOSIO_API_KEY, env.CACHE_KV),
-    googleDirect: new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, userId, env.AUTH_SERVER_URL),
+    googleDirect: new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, userId, env.AUTH_SERVER_URL, env.COMPOSIO_API_KEY),
   };
 }
 
@@ -478,10 +478,20 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
   }, async ({ sources, keyword, refreshLive, maxGmailPages, verbose }) => {
     const picked: SyncSourceName[] = sources?.length ? sources : [...ALL_SYNC_SOURCES];
     const kw = keyword || "zenith";
-    const results = await runSyncSources(deps, picked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true });
-    const hasPrivateSources = picked.some((s) => s === "gmail" || s === "drive" || s === "amare");
-    const isPersonalRun = ctxActor.userId !== WORKSPACE_USER_ID && hasPrivateSources;
-    const digest = await rebuildCloudDigest(deps, 24);
+    const sharedPicked = picked.filter((s) => s !== "gmail" && s !== "drive" && s !== "amare");
+    const privatePicked = picked.filter((s) => s === "gmail" || s === "drive" || s === "amare");
+    const workspaceDeps = sharedPicked.length > 0 && ctxActor.userId !== WORKSPACE_USER_ID ? createEngineDeps(env, WORKSPACE_USER_ID) : deps;
+    const [sharedRes, privateRes] = await Promise.all([
+      sharedPicked.length > 0
+        ? runSyncSources(workspaceDeps, sharedPicked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true })
+        : Promise.resolve({} as Record<string, Record<string, unknown>>),
+      privatePicked.length > 0
+        ? runSyncSources(deps, privatePicked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true })
+        : Promise.resolve({} as Record<string, Record<string, unknown>>),
+    ]);
+    const results: Record<string, Record<string, unknown>> = { ...sharedRes, ...privateRes };
+    const isPersonalRun = ctxActor.userId !== WORKSPACE_USER_ID && privatePicked.length > 0;
+    const digest = await rebuildCloudDigest(workspaceDeps, 24);
     const ranAt = new Date().toISOString();
     const allComplete = picked.every((s) => results[s]?.status === "complete");
     const isFull = picked.length === ALL_SYNC_SOURCES.length && allComplete;
@@ -516,7 +526,7 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
   registerPumbleTools(reg, deps.pumble, env.PUMBLE_WORKSPACE_ID || "");
   registerMondayTools(reg, deps.monday);
   registerCheckoutTools(reg, deps.checkout);
-  registerComposioTools(reg, deps.composio, ctxActor.email);
+  registerComposioTools(reg, deps.composio, ctxActor.email, ctxActor.role === "admin");
   registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
   registerIntelligenceTools(reg, deps, ctxActor.userId);
 }

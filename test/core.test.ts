@@ -1284,5 +1284,38 @@ describe("accuracy & completeness fixes", () => {
     expect(hrefs.some((s) => s.includes("pum_code_123"))).toBe(true);
     expect(hrefs.some((s) => s.includes("mon_code_456"))).toBe(true);
   });
+  it("renders the public benchmarks page with a live 9-source strip that hides per-teammate rows and error text", async () => {
+    const { renderBenchmarksPage } = await import("../src/auth/html.js");
+    const nowMs = Date.parse("2026-12-12T09:19:00Z");
+    const res = renderBenchmarksPage({
+      brand: "Zenith",
+      issuer: "https://zenith-auth.zeian.cc",
+      mcpUrl: "https://zenith-mcp.zeian.cc/mcp",
+      user: null,
+      nowMs,
+      syncStates: [
+        { source: "pumble", status: "complete", lastSyncAt: "2026-12-12T09:15:18Z", newestAt: null, fetchedCount: 1280, expectedCount: 1280 },
+        { source: "checkout", status: "partial", lastSyncAt: "2026-12-12T08:10:51Z", newestAt: null, fetchedCount: 400, expectedCount: 426 },
+        { source: "gmail", status: "complete", lastSyncAt: "2026-12-11T21:49:30Z", newestAt: null, fetchedCount: 55, expectedCount: null },
+        { source: "gmail:usr_secret_neil", status: "complete", lastSyncAt: "2026-12-12T09:00:00Z", newestAt: null, fetchedCount: 627, expectedCount: null },
+      ],
+    });
+    const html = await res.text();
+    expect(res.headers.get("Content-Type")).toContain("text/html");
+    expect(html).not.toMatch(/[\u2014\u2013]/);
+    expect(html).not.toContain("usr_secret_neil");
+    const json = html.match(/<script id="zenith-portal-data" type="application\/json">([\s\S]*?)<\/script>/)?.[1] || "";
+    const data = JSON.parse(json);
+    expect(data.page).toBe("benchmarks");
+    expect(data.user).toBeNull();
+    expect(data.sources.map((s: { source: string }) => s.source)).toEqual(["pumble", "monday", "cms", "wordpress", "checkout", "klaviyo", "amare", "gmail", "drive"]);
+    const by = Object.fromEntries(data.sources.map((s: { source: string }) => [s.source, s]));
+    expect(by.pumble).toMatchObject({ status: "complete", fetched: 1280, expected: 1280 });
+    expect(by.checkout.status).toBe("partial");
+    expect(by.monday).toMatchObject({ status: "missing", lastSync: null });
+    expect(by.gmail).toMatchObject({ status: "complete", fetched: null, expected: null, perTeammate: true });
+    expect(by.gmail.lastSync.ph).toContain("5:00 PM");
+    expect(data.renderedPh).toContain("5:19 PM");
+  });
 });
 

@@ -1,7 +1,7 @@
-// Dev-only sample bootstraps for `npm run dev:web` (?page=setup|connections|team|login|signup|reset|expired|consent).
+// Dev-only sample bootstraps for `npm run dev:web` (?page=setup|benchmarks|benchmarks-guest|connections|team|login|signup|reset|expired|consent).
 // Loaded behind import.meta.env.DEV, so production builds drop this module.
 
-import { SERVICE_CATALOG, type ConnectionsData, type PortalData, type ServiceView } from "../../../src/auth/portalData";
+import { SERVICE_CATALOG, type ConnectionsData, type LiveSourceView, type PortalData, type ServiceView } from "../../../src/auth/portalData";
 
 const brand = "Zenith";
 const issuer = "https://zenith-auth.zeian.cc";
@@ -68,6 +68,39 @@ function connections(tab: ConnectionsData["activeTab"]): ConnectionsData {
   };
 }
 
+function benchmarks(guest: boolean): PortalData {
+  const at = (label: string, time: string) => ({ label, ph: `Dec 12, 2026 ${time} PHT (GMT+8)` });
+  const row = (source: string, name: string, icon: LiveSourceView["icon"], fetched: number | null, lastSync: LiveSourceView["lastSync"], perTeammate = false): LiveSourceView => ({
+    source,
+    name,
+    icon,
+    status: "complete",
+    fetched,
+    expected: fetched,
+    perTeammate,
+    lastSync,
+  });
+  return {
+    page: "benchmarks",
+    brand,
+    issuer,
+    mcpUrl,
+    user: guest ? null : admin,
+    renderedPh: "Dec 12, 2026 5:19 PM PHT (GMT+8)",
+    sources: [
+      row("pumble", "Pumble", "pumble", 1280, at("4 min ago", "5:15 PM")),
+      row("monday", "Monday.com", "monday", 729, at("19 min ago", "5:01 PM")),
+      row("cms", "Zenith CMS", "zenith_cms", 96, at("19 min ago", "5:00 PM")),
+      row("wordpress", "WordPress", "wordpress", 100, at("19 min ago", "5:00 PM")),
+      row("checkout", "Amare Checkout", "checkout", 426, at("1 hr ago", "4:10 PM")),
+      row("klaviyo", "Klaviyo", "klaviyo_amare", 226, at("19 min ago", "5:00 PM")),
+      row("amare", "Amare Work", "amare_work_web", null, at("4 min ago", "5:15 PM"), true),
+      row("gmail", "Gmail", "google_workspace", null, at("12 hr ago", "5:49 AM"), true),
+      row("drive", "Google Drive", "google_workspace", null, at("12 hr ago", "5:49 AM"), true),
+    ],
+  };
+}
+
 export function devFixture(page: string | null): PortalData {
   switch (page) {
     case "connections":
@@ -100,6 +133,10 @@ export function devFixture(page: string | null): PortalData {
         allScopes: ["mcp:read", "mcp:write", "pumble:read", "pumble:write", "monday:read", "monday:write", "cms:write", "wordpress:write"],
         chosenScopes: ["mcp:read", "pumble:read", "monday:read"],
       };
+    case "benchmarks":
+      return benchmarks(false);
+    case "benchmarks-guest":
+      return benchmarks(true);
     default:
       return { page: "setup", brand, issuer, mcpUrl, user: admin, googleOAuthReady: false };
   }

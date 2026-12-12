@@ -1,4 +1,4 @@
-import { BookOpen, Copy, LogOut, Plug, Share2, Users } from "lucide-react";
+import { Activity, BarChart3, BookOpen, Copy, LogOut, Plug, Share2, Users } from "lucide-react";
 
 import type { PortalUser } from "../../../src/auth/portalData";
 import { BrandLockup, ZenithWordmark } from "@/components/BrandIcons";
@@ -45,7 +45,7 @@ export function Avatar({ initials, size = 28, className }: { initials: string; s
   );
 }
 
-export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: "setup" | "connections"; user: PortalUser | null; mcpUrl: string }) {
+export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: "setup" | "monitor" | "benchmarks" | "connections"; user: PortalUser | null; mcpUrl: string }) {
   const isZenith = brand.toLowerCase() === "zenith";
   return (
     <header className="sticky top-0 z-40 border-b border-zinc-200/80 bg-white/90 backdrop-blur-md supports-[backdrop-filter]:bg-white/75">
@@ -54,8 +54,8 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
           {isZenith ? (
             <span className="inline-flex items-center gap-2.5">
               <ZenithWordmark height={20} />
-              <span aria-hidden="true" className="hidden h-3.5 w-px bg-zinc-300 min-[400px]:inline-block" />
-              <span className="hidden text-zinc-500 min-[400px]:inline">Cloud MCP</span>
+              <span aria-hidden="true" className="hidden h-3.5 w-px bg-zinc-300 min-[480px]:inline-block" />
+              <span className="hidden text-zinc-500 min-[480px]:inline">Cloud MCP</span>
             </span>
           ) : (
             <BrandLockup brand={brand} />
@@ -63,10 +63,15 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
         </a>
 
         <nav aria-label="Primary" className="flex items-center gap-0.5">
-          <NavLink href="/setup" active={active === "setup"}>
+          <NavLink href="/setup" active={active === "setup"} className="hidden sm:inline-flex">
             Overview
           </NavLink>
-          <NavLink href="/setup#benchmarks" className="hidden sm:inline-flex">
+          {user && (
+            <NavLink href="/monitor" active={active === "monitor"}>
+              Monitor
+            </NavLink>
+          )}
+          <NavLink href="/benchmarks" active={active === "benchmarks"} className={user ? "hidden sm:inline-flex" : undefined}>
             Benchmarks
           </NavLink>
           {user ? (
@@ -102,6 +107,12 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
                   <DropdownMenuSeparator />
                   <DropdownMenuGroup>
                     <DropdownMenuItem asChild>
+                      <a href="/monitor">
+                        <Activity />
+                        Live monitor
+                      </a>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild>
                       <a href="/connections">
                         <Plug />
                         My connections
@@ -129,6 +140,12 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
                         Setup guide
                       </a>
                     </DropdownMenuItem>
+                    <DropdownMenuItem asChild>
+                      <a href="/benchmarks">
+                        <BarChart3 />
+                        Benchmarks
+                      </a>
+                    </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => void copyText(mcpUrl, "MCP URL")}>
                       <Copy />
                       Copy MCP URL
@@ -144,7 +161,9 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
             </>
           ) : (
             <>
-              <NavLink href="/login">Sign in</NavLink>
+              <NavLink href="/login" className="hidden sm:inline-flex">
+                Sign in
+              </NavLink>
               <Button asChild size="sm" className="ml-1.5">
                 <a href="/signup">Create account</a>
               </Button>

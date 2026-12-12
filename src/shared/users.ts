@@ -145,7 +145,10 @@ export async function updateUserAccess(
   patch: { role?: "admin" | "member"; status?: "active" | "disabled" },
 ): Promise<void> {
   if (patch.role) {
-    await db.prepare("UPDATE users SET role = ?1 WHERE id = ?2").bind(patch.role, targetUserId).run();
+    await db
+      .prepare("UPDATE users SET role = ?1, session_version = COALESCE(session_version, 1) + 1 WHERE id = ?2")
+      .bind(patch.role, targetUserId)
+      .run();
   }
   if (patch.status) {
     if (patch.status === "disabled") {

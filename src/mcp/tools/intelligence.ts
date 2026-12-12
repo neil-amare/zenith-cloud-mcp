@@ -279,6 +279,23 @@ export function registerIntelligenceTools(
         tasks.push(
           (async () => {
             try {
+              if (deps.googleDirect && (await deps.googleDirect.isConnected().catch(() => false))) {
+                const page = await deps.googleDirect.fetchGmailMessages(query, cap);
+                const prof = await deps.googleDirect.getProfile().catch(() => ({ emailAddress: "gmail" }));
+                for (const m of page.messages) {
+                  hits.push({
+                    source: "gmail",
+                    id: m.id,
+                    container: prof.emailAddress || "gmail",
+                    author: m.sender,
+                    ts: m.ts,
+                    title: m.subject,
+                    snippet: m.snippet.slice(0, 220),
+                  });
+                }
+                return;
+              }
+              if (actorUserId !== WORKSPACE_USER_ID) return;
               const accts = await deps.composio.listConnectedAccounts("gmail");
               const active = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "gmail");
               const seen = new Set<string>();
@@ -317,6 +334,35 @@ export function registerIntelligenceTools(
         tasks.push(
           (async () => {
             try {
+              if (deps.googleDirect && (await deps.googleDirect.hasDriveAccess().catch(() => false))) {
+                const safeQ = query.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+                const qs = new URLSearchParams({
+                  q: `(name contains '${safeQ}' or fullText contains '${safeQ}') and trashed = false`,
+                  pageSize: String(cap),
+                  includeItemsFromAllDrives: "true",
+                  supportsAllDrives: "true",
+                  corpora: "allDrives",
+                  fields: "files(id,name,mimeType,modifiedTime,webViewLink)",
+                });
+                const resp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/files?${qs.toString()}`)) as {
+                  files?: Array<Record<string, unknown>>;
+                };
+                for (const f of resp?.files || []) {
+                  const fid = String(f.id || "");
+                  if (!fid) continue;
+                  hits.push({
+                    source: "drive",
+                    id: fid,
+                    container: String(f.mimeType || "file"),
+                    ts: String(f.modifiedTime || ""),
+                    title: String(f.name || fid),
+                    snippet: String(f.webViewLink || ""),
+                    link: String(f.webViewLink || ""),
+                  });
+                }
+                return;
+              }
+              if (actorUserId !== WORKSPACE_USER_ID) return;
               const accts = await deps.composio.listConnectedAccounts("googledrive");
               const active = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "googledrive");
               const safeQ = query.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
@@ -744,6 +790,9 @@ export function registerIntelligenceTools(
         }
       }
 
+      if (actorUserId !== WORKSPACE_USER_ID) {
+        return { found: false, url, parsed, error: "Connect your Google account on /connections to read Drive documents." };
+      }
       const driveAccts = await deps.composio.listConnectedAccounts("googledrive");
       const activeDrive = driveAccts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "googledrive");
       if (activeDrive.length === 0) throw new Error("No active Google Drive account in Composio");

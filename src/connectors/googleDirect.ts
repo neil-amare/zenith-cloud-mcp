@@ -2,11 +2,15 @@ import { WORKSPACE_USER_ID } from "../shared/users.js";
 import { getCredential, putCredential } from "../shared/vault.js";
 
 export interface GoogleWorkspaceCreds {
-  access_token: string;
+  access_token?: string;
   refresh_token?: string;
-  expires_at_ms: number;
+  expires_at_ms?: number;
   email?: string;
   scope?: string;
+  provider?: "direct" | "managed";
+  gmailAccountId?: string;
+  driveAccountId?: string;
+  composioUserId?: string;
 }
 
 export class GoogleDirectConnector {
@@ -17,15 +21,43 @@ export class GoogleDirectConnector {
     private readonly clientSecret: string | undefined,
     private readonly userId: string = WORKSPACE_USER_ID,
     private readonly authPortalUrl = "",
+    private readonly composioApiKey?: string,
   ) {}
 
-  async getValidAccessToken(): Promise<{ token: string; email?: string }> {
+  async getCredentialInfo(): Promise<GoogleWorkspaceCreds | null> {
+    const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
+    return cred?.data || null;
+  }
+
+  async getValidAccessToken(serviceHint: "gmail" | "drive" = "gmail"): Promise<{ token: string; email?: string }> {
     const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
     const portal = this.authPortalUrl ? `${this.authPortalUrl}/connections` : "/connections";
-    if (!cred?.data?.access_token) {
+    if (!cred?.data) {
       throw new Error(`Google Workspace (Gmail & Drive) is not connected. Sign in with Google at ${portal}.`);
     }
-    if (cred.data.expires_at_ms - 60_000 > Date.now()) {
+    if (cred.data.provider === "managed") {
+      const acctId = serviceHint === "drive" ? cred.data.driveAccountId || cred.data.gmailAccountId : cred.data.gmailAccountId || cred.data.driveAccountId;
+      if (!acctId || !this.composioApiKey) {
+        throw new Error(`Google Workspace connection needs a refresh. Reconnect at ${portal}.`);
+      }
+      const res = await fetch(`https://backend.composio.dev/api/v3/connected_accounts/${encodeURIComponent(acctId)}`, {
+        headers: { "x-api-key": this.composioApiKey, Accept: "application/json" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        throw new Error(`Google Workspace session check failed (${res.status}). Reconnect at ${portal}.`);
+      }
+      const acct = (await res.json()) as { status?: string; state?: { val?: { access_token?: string } } };
+      const tok = acct?.state?.val?.access_token;
+      if (acct?.status !== "ACTIVE" || !tok) {
+        throw new Error(`Google Workspace session expired. Reconnect at ${portal}.`);
+      }
+      return { token: tok, email: cred.data.email };
+    }
+    if (!cred.data.access_token) {
+      throw new Error(`Google Workspace (Gmail & Drive) is not connected. Sign in with Google at ${portal}.`);
+    }
+    if (cred.data.expires_at_ms && cred.data.expires_at_ms - 60_000 > Date.now()) {
       return { token: cred.data.access_token, email: cred.data.email };
     }
     if (!cred.data.refresh_token || !this.clientId || !this.clientSecret) {
@@ -46,6 +78,9 @@ export class GoogleDirectConnector {
       throw new Error(`Google token refresh failed (${res.status}). Reconnect at ${portal}.`);
     }
     const refreshed = (await res.json()) as { access_token: string; expires_in?: number; scope?: string };
+    if (!refreshed?.access_token) {
+      throw new Error(`Google token refresh returned no access token. Reconnect at ${portal}.`);
+    }
     const nextExp = Date.now() + (refreshed.expires_in ?? 3600) * 1000;
     const nextData: GoogleWorkspaceCreds = {
       ...cred.data,
@@ -63,12 +98,13 @@ export class GoogleDirectConnector {
       new Date(nextExp).toISOString(),
       this.userId,
     );
-    return { token: nextData.access_token, email: nextData.email };
+    return { token: refreshed.access_token, email: nextData.email };
   }
 
   async api(url: string, opts: { method?: string; body?: unknown } = {}) {
-    const { token } = await this.getValidAccessToken();
     const parsed = new URL(url);
+    const hint: "gmail" | "drive" = parsed.hostname.toLowerCase() === "gmail.googleapis.com" ? "gmail" : "drive";
+    const { token } = await this.getValidAccessToken(hint);
     const allowedOrigins = new Set([
       "https://gmail.googleapis.com",
       "https://www.googleapis.com",
@@ -96,7 +132,14 @@ export class GoogleDirectConnector {
 
   async isConnected(): Promise<boolean> {
     const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
-    return Boolean(cred?.data?.access_token);
+    return Boolean(cred?.data?.access_token || cred?.data?.gmailAccountId || cred?.data?.driveAccountId);
+  }
+
+  async hasDriveAccess(): Promise<boolean> {
+    const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
+    if (!cred?.data) return false;
+    if (cred.data.provider === "managed") return Boolean(cred.data.driveAccountId);
+    return Boolean(cred.data.access_token);
   }
 
   async getProfile(): Promise<{ emailAddress: string; historyId?: string }> {
