@@ -511,6 +511,29 @@ export async function buildMonitorSnapshot(
   const feedArgs = (since: string) => [
     scopeOwnerA, scopeOwnerB, since, parsedQ.source ?? "", parsedQ.owner ?? "", q, Number(requiresTaskFields),
   ];
+  type FeedRow = {
+    id: number; owner_user_id: string; ts: string; source: string; kind: string;
+    container: string; actor: string; title: string; summary: string; link: string | null;
+  };
+  type DailyCount = { day: string; total: number };
+  const loadFeed = async () => {
+    const details = `SELECT id, owner_user_id, ts, source, kind, container, actor, title, summary, link
+      FROM change_feed WHERE ${feedWhere}`;
+    const order = "ORDER BY ts DESC, id DESC";
+    if (category || (windowHours === 168 && !todayPh)) {
+      const rows = await db.prepare(`${details} ${order}`).bind(...feedArgs(sinceIso)).all<FeedRow>();
+      return { rows: rows.results, earlier: [] };
+    }
+    // Keep noncanonical timestamps on the JS path so older offset formats use Date.parse.
+    const older = "ts < ?8 AND ts LIKE '____-__-__T__:__:__.___Z'";
+    const args = [...feedArgs(sinceIso), new Date(sinceMs).toISOString()];
+    const [rows, earlier] = await db.batch<FeedRow | DailyCount>([
+      db.prepare(`${details} AND NOT (${older}) ${order}`).bind(...args),
+      db.prepare(`SELECT date(ts, '+8 hours') AS day, count(*) AS total
+        FROM change_feed WHERE ${feedWhere} AND ${older} GROUP BY day`).bind(...args),
+    ]);
+    return { rows: rows.results as FeedRow[], earlier: earlier.results as DailyCount[] };
+  };
 
   const [
     syncStates,
@@ -598,10 +621,7 @@ export async function buildMonitorSnapshot(
           .all<{ id: string; label: string; query_json: string; created_at: string }>()
           .catch(() => ({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }))
       : Promise.resolve({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }),
-    db.prepare(`SELECT id, owner_user_id, ts, source, kind, container, actor, title, summary, link
-         FROM change_feed WHERE ${feedWhere} ORDER BY ts DESC, id DESC`)
-      .bind(...feedArgs(sinceIso))
-      .all<{ id: number; owner_user_id: string; ts: string; source: string; kind: string; container: string; actor: string; title: string; summary: string; link: string | null }>(),
+    loadFeed(),
     scope === "personal" && actorUserId !== WORKSPACE_USER_ID
       ? db.prepare("SELECT id, email, name FROM users WHERE id = ?1").bind(actorUserId).first<{ id: string; email: string; name: string | null }>().catch(() => null)
       : Promise.resolve(null),
@@ -939,7 +959,7 @@ export async function buildMonitorSnapshot(
   const tasksHasMore = tasksOffset + tasksLimit < selectedTasks.length;
   const tasks = selectedTasks.slice(tasksOffset, tasksOffset + tasksLimit);
 
-  const week = matchingFeed.results.map(e => ({
+  const week = matchingFeed.rows.map(e => ({
     ...e,
     category: categorizeItem(`${e.title} ${e.summary}`, e.source, e.container),
   }));
@@ -1161,6 +1181,9 @@ export async function buildMonitorSnapshot(
     const label = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric" }).format(new Date(dMs));
     dayCounts.set(dk, 0);
     dayOrder.push({ dateKey: dk, label, count: 0 });
+  }
+  for (const { day, total } of matchingFeed.earlier) {
+    if (dayCounts.has(day)) dayCounts.set(day, total);
   }
   for (const row of week) {
     if (!inCategory(row.category) || Date.parse(row.ts) > nowMs) continue;

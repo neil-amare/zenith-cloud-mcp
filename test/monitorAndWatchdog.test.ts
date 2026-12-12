@@ -29,7 +29,10 @@ function makeSqliteD1(dir: string): { sqlite: DatabaseSync; db: D1Database } {
       bind(...values: SQLInputValue[]) { rawArgs = values; return this; },
       async all() { return { results: statement.all(...ordered()) }; },
       async first() { return statement.get(...ordered()) ?? null; },
-      async run() { return { meta: statement.run(...ordered()) }; },
+      async run() {
+        if (statement.columns().length) return this.all();
+        return { meta: statement.run(...ordered()) };
+      },
     };
   };
   const db = {
@@ -47,6 +50,26 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
   const openDbs: DatabaseSync[] = [];
   afterEach(() => {
     while (openDbs.length) openDbs.pop()?.close();
+  });
+
+  it("keeps earlier Manila day counts scoped and the window boundary inclusive", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const nowMs = Date.parse("2026-12-12T13:00:00+08:00");
+    const insert = sqlite.prepare("INSERT INTO change_feed(ts,owner_user_id,source,kind,ref_id,dedupe_key) VALUES (?,?,?,'update','id',?)");
+    insert.run("2026-12-10T15:59:59.999Z", WORKSPACE_USER_ID, "cms", "a");
+    insert.run("2026-12-10T16:00:00.000Z", WORKSPACE_USER_ID, "cms", "b");
+    insert.run("2026-12-10T16:00:00.000Z", "other", "gmail", "c");
+    insert.run("2026-12-11T05:00:00.000Z", WORKSPACE_USER_ID, "cms", "d");
+    insert.run("2026-12-10T16:00:00.000Z", "me", "gmail", "e");
+    const shared = await buildMonitorSnapshot(db, "me", { nowMs });
+    expect(shared.activityByDay.slice(-3).map(day => day.count)).toEqual([1, 2, 0]);
+    expect(shared.events).toHaveLength(1);
+    const personal = await buildMonitorSnapshot(db, "me", { nowMs, scope: "personal" });
+    expect(personal.activityByDay.slice(-3).map(day => day.count)).toEqual([1, 3, 0]);
+    const week = await buildMonitorSnapshot(db, "me", { nowMs, hours: 168 });
+    expect(week.activityByDay).toEqual(shared.activityByDay);
+    expect(week.events).toHaveLength(3);
   });
 
   it("decodes HTML entities in checkout URLs before normalizing", () => {
