@@ -1202,10 +1202,7 @@ export async function listAllSyncStates(db: D1Database) {
   });
 }
 
-export function isActiveManilaHours(utcDate: Date): boolean {
-  const phtHour = (utcDate.getUTCHours() + 8) % 24;
-  return phtHour >= 9 || phtHour < 2;
-}
+export { isActiveManilaHours } from "./syncScope.js";
 
 const NEGATIVE_RESOLUTION = /\b(no idea|not yet|not (?:fully )?(?:complete|completed|fixed|resolved|confirmed|live|cleared)|no longer approved|not sure|not approved|not ok|not okay|not done|not ready|don't approve|do not approve|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i;
 
@@ -1255,13 +1252,12 @@ export async function reconcilePumbleAsks(db: D1Database): Promise<number> {
   return reconcileReplies(db, results);
 }
 
-export async function reconcileMondayAsks(db: D1Database, threadRoots: Map<string, string>) {
-  if (threadRoots.size === 0) return 0;
-  // Monday exposes parentage in each live response. Only re-evaluate threads we saw.
+export async function reconcileMondayAsks(db: D1Database, completeIds: string[]) {
+  if (completeIds.length === 0) return 0;
   const { results } = await db.prepare(`
     WITH messages AS (
-      SELECT u.*, t.value AS root
-      FROM json_each(?1) t JOIN monday_updates u ON u.id=t.key
+      SELECT u.*, COALESCE(u.parent_update_id,u.id) AS root
+      FROM monday_updates u WHERE u.item_id IN (SELECT value FROM json_each(?1))
     ), questions AS (
       SELECT a.id,a.status,a.cleared_at,a.cleared_reason,m.root,m.item_id,m.author_name,m.created_at,
         lead(m.created_at) OVER (PARTITION BY m.item_id,m.root ORDER BY m.created_at,m.id) AS next_question
@@ -1274,11 +1270,34 @@ export async function reconcileMondayAsks(db: D1Database, threadRoots: Map<strin
       AND r.created_at>q.created_at AND (q.next_question IS NULL OR r.created_at<q.next_question)
       AND NULLIF(lower(trim(r.author_name)),'')<>NULLIF(lower(trim(q.author_name)),'')
     ORDER BY q.id,r.created_at,r.id`)
-    .bind(JSON.stringify(Object.fromEntries(threadRoots)), WORKSPACE_USER_ID).all<AskReply>();
+    .bind(JSON.stringify(completeIds), WORKSPACE_USER_ID).all<AskReply>();
   return reconcileReplies(db, results);
 }
 
-async function reconcileReplies(db: D1Database, results: AskReply[]) {
+export async function reconcileAmareAsks(db: D1Database, ownerId: string) {
+  const prefix = ownerId === WORKSPACE_USER_ID ? "amare:" : `amare:${ownerId}:`;
+  const { results } = await db.prepare(`
+    WITH questions AS (
+      SELECT a.id,a.status,a.cleared_at,a.cleared_reason,p.conv_id,p.created_at,p.author_name,
+        COALESCE(p.thread_root_id,p.id) AS root,
+        p.thread_root_id IS NULL AND lower(p.conv_name) LIKE 'dm:%' AS direct,
+        lead(p.created_at) OVER (PARTITION BY p.conv_id,
+          CASE WHEN p.thread_root_id IS NULL AND lower(p.conv_name) LIKE 'dm:%' THEN NULL
+               ELSE COALESCE(p.thread_root_id,p.id) END ORDER BY p.created_at,p.id) AS next_question
+      FROM open_asks a JOIN amare_posts p ON p.owner_user_id=a.owner_user_id AND p.id=substr(a.id,length(?2)+1)
+      WHERE a.owner_user_id=?1 AND a.source='amare' AND a.id=?2 || p.id AND p.deleted=0
+    )
+    SELECT q.id,q.status,q.cleared_at,q.cleared_reason,r.body AS text,r.author_name,
+      round(unixepoch(r.created_at,'subsec')*1000) AS ts
+    FROM questions q LEFT JOIN amare_posts r ON r.owner_user_id=?1 AND r.conv_id=q.conv_id AND r.deleted=0
+      AND (r.thread_root_id=q.root OR (q.direct AND r.thread_root_id IS NULL))
+      AND r.created_at>q.created_at AND (q.next_question IS NULL OR r.created_at<q.next_question)
+      AND NULLIF(lower(trim(r.author_name)),'')<>NULLIF(lower(trim(q.author_name)),'')
+    ORDER BY q.id,r.created_at,r.id`).bind(ownerId, prefix).all<AskReply>();
+  return reconcileReplies(db, results, ownerId);
+}
+
+async function reconcileReplies(db: D1Database, results: AskReply[], ownerId = WORKSPACE_USER_ID) {
   const answers = new Map<string, AskReply>();
   for (const row of results) {
     if (row.ts && row.ts > Date.now()) continue;
@@ -1298,7 +1317,7 @@ async function reconcileReplies(db: D1Database, results: AskReply[]) {
     if (answered && row.status !== "answered") closed++;
     writes.push(db.prepare(`UPDATE open_asks SET status=?1, cleared_at=?2, cleared_reason=?3,
       updated_at=COALESCE(?2,created_at) WHERE id=?4 AND owner_user_id=?5 AND status=?6`)
-      .bind(status, time, reason, row.id, WORKSPACE_USER_ID, row.status));
+      .bind(status, time, reason, row.id, ownerId, row.status));
   }
   for (let i = 0; i < writes.length; i += 60) await db.batch(writes.slice(i, i + 60));
   return closed;

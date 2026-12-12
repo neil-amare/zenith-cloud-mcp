@@ -246,23 +246,3 @@ export async function updateUserPassword(db: D1Database, userId: string, newPass
     .run()
     .catch(() => {});
 }
-
-export async function listActiveUsersWithService(
-  db: D1Database,
-  services: readonly string[],
-): Promise<Array<{ id: string; email: string }>> {
-  if (services.length === 0) return [];
-  const placeholders = services.map((_, idx) => `?${idx + 1}`).join(", ");
-  const rows = await db
-    .prepare(
-      `SELECT DISTINCT u.id, u.email
-       FROM users u
-       JOIN user_credentials c ON c.user_id = u.id
-       WHERE u.status = 'active' AND c.service IN (${placeholders})
-       ORDER BY u.id ASC
-       LIMIT 200`,
-    )
-    .bind(...services)
-    .all<{ id: string; email: string }>();
-  return rows.results;
-}

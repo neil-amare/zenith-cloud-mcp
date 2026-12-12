@@ -112,13 +112,19 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
       { id: "1", name: "Launch", board: { id: "b" }, updates },
     ] } } });
     await upsertOpenAsks(db, updates.map(u => ({ id: "monday:" + u.id, source: "monday", askText, ts: created })));
-    const sync = async () => reconcileMondayAsks(db, (await connector.syncRecentUpdates()).threadRoots);
+    const sync = async () => reconcileMondayAsks(db, (await connector.syncRecentUpdates()).completeIds);
     await sync();
     sqlite.prepare("INSERT INTO change_feed(ts,source,kind,ref_id,dedupe_key) VALUES (?,'monday','comment','1','monday_update:one')").run(created);
     const snap = await buildMonitorSnapshot(db, "me");
     expect(snap.answeredAsks.map(a => a.id)).toEqual(["monday:one"]);
     expect(snap.openAsks.map(a => a.id)).toEqual(["monday:two"]);
     expect(snap.events).toHaveLength(1);
+    expect(sqlite.prepare("SELECT parent_update_id FROM monday_updates WHERE id='r'").get()).toEqual({ parent_update_id: "one" });
+    vi.mocked(connector.graphql).mockResolvedValueOnce({ status: 200, data: { data: { items: [
+      { id: "1", updates: [{ ...updates[0], replies: null }] },
+    ] } } });
+    await sync();
+    expect((await buildMonitorSnapshot(db, "me")).answeredAsks.map(a => a.id)).toEqual(["monday:one"]);
     replies.length = 0;
     await sync();
     expect((await buildMonitorSnapshot(db, "me")).openAsks).toHaveLength(2);
@@ -296,7 +302,7 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     sqlite.prepare("INSERT INTO monday_items (id, board_id, name, updated_at, columns_json, captured_at) VALUES ('old_item', '5030774165', 'Preserved row', ?, '{}', ?)").run(nowIso, nowIso);
 
     const connector = new MondayConnector(db, "test-key", "https://tryzenith.monday.com");
-    vi.spyOn(connector, "syncRecentUpdates").mockResolvedValue({ itemsChecked: 0, updatesSaved: 0, errors: [], recentUpdates: [], threadRoots: new Map() });
+    vi.spyOn(connector, "syncRecentUpdates").mockResolvedValue({ itemsChecked: 0, updatesSaved: 0, errors: [], recentUpdates: [], completeIds: [] });
     vi.spyOn(connector, "graphql").mockImplementation(async (query: string, vars?: Record<string, unknown>) => {
       if (query.includes("boards(limit: 50")) {
         return {

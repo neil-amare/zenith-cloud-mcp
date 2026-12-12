@@ -10,14 +10,17 @@ import AuthServer from "../src/auth/index.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
 import { verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../src/shared/identityLinks.js";
 import { upsertOpenAsks } from "../src/shared/intelligence.js";
-import { skippedSharedSyncs } from "../src/shared/syncScope.js";
+import { duePersonalSyncs, sharedSyncRetries, skippedSharedSyncs, syncIsCurrent } from "../src/shared/syncScope.js";
 import { putCredential } from "../src/shared/vault.js";
 import { PumbleConnector } from "../src/connectors/pumble.js";
-import { runSyncSources, syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
+import { AmareWorkConnector } from "../src/connectors/amareWork.js";
+import { GoogleDirectConnector } from "../src/connectors/googleDirect.js";
+import { runSyncSources, syncAmareSource, syncDriveSource, syncGmailSource, syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
 import { CheckoutConnector } from "../src/connectors/checkout.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
+import { incidentPage } from "../src/watchdog/evidence.js";
 import { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
 import { WORKSPACE_USER_ID } from "../src/shared/users.js";
 
@@ -253,7 +256,10 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
     for (let i = 0; i < 61; i++) {
       insInc.run(`inc_${i}`, i < 5 ? "critical" : "warning", `fp_${i}`, now - i * 1000, now - i * 1000);
     }
+    health.sqlite.exec("UPDATE incidents SET status='acknowledged', ack_by='old owner' WHERE incident_id='inc_0'");
     const summary = await buildSiteHealthSummary(env);
+    expect(summary.incidents[0]).toMatchObject({ status: "open", ackBy: null });
+    expect((await incidentPage(health.db, false, 0)).incidents[0]).toMatchObject({ status: "open", ackBy: null });
     expect(summary.counts.openIncidents).toBe(61);
     expect(summary.counts.criticalIncidents).toBe(5);
     expect(summary.counts.incidentsShown).toBe(50);
@@ -494,28 +500,26 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('a_shared', '__workspace__', 'pumble', '#ops', 'Urgent: approve shared change?', 'Ana', 'open', ?, ?), ('a_priv', 'u1', 'amare', 'DM', 'Urgent: private ask for u1', 'User One', 'open', ?, ?)").run(pastIso, pastIso, pastIso, pastIso);
     sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, reminder_at, escalate_at, updated_by, updated_at) VALUES ('a_shared', 'u1@example.test', 'u2@example.test', ?, ?, 'u1@example.test', ?), ('a_priv', 'u1@example.test', 'u2@example.test', ?, ?, 'u1@example.test', ?)").run(pastIso, pastIso, pastIso, pastIso, pastIso, pastIso);
 
-    // Quiet hours suppresses u1's digest and reminders
+    // Quiet hours suppress the digest.
     const qTick = await runInPortalNotificationTick(db, quietNow);
     expect(qTick.digestsCreated).toBe(0);
     expect(qTick.skippedQuietHours).toBeGreaterThanOrEqual(1);
 
-    // Active PH daytime creates 1 digest for opt-in u1 (0 for opt-out u2), reminders, and ONLY shared escalation for u2
+    // Old manual assignments cannot trigger reminders or escalations.
     const aTick = await runInPortalNotificationTick(db, activeNow);
     expect(aTick.digestsCreated).toBe(1);
-    expect(aTick.remindersCreated).toBe(2);
-    expect(aTick.escalationsCreated).toBe(1); // a_priv never escalated to u2
+    expect(sqlite.prepare("SELECT user_id,kind FROM portal_notifications").all()).toEqual([{ user_id: "u1", kind: "digest" }]);
 
     // Running again deduplicates cleanly
     const dupTick = await runInPortalNotificationTick(db, activeNow);
     expect(dupTick.digestsCreated).toBe(0);
-    expect(dupTick.remindersCreated).toBe(0);
-    expect(dupTick.escalationsCreated).toBe(0);
 
     // Shared snapshot never leaks u1's notifications; personal snapshot includes them
     const sharedSnap = await buildMonitorSnapshot(db, "u1", { scope: "shared", nowMs: activeNow });
     expect(sharedSnap.notifications).toEqual([]);
     const personalSnap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: activeNow });
-    expect(personalSnap.notifications.length).toBeGreaterThanOrEqual(3);
+    expect(personalSnap.notifications.map(n => n.kind)).toEqual(["digest"]);
+    expect(personalSnap.notifications[0].body).toContain("0 shared open asks");
 
     // Adoption milestones preserve first connection and first brief separately
     await recordAdoptionMilestone(db, "u1", { kind: "connection", service: "monday" }, "2026-12-10T01:00:00.000Z");
@@ -655,6 +659,289 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect((await buildMonitorSnapshot(db, "u1")).openAsks).toHaveLength(0);
   });
 
+  it("keeps a capped Pumble channel partial until the tail and new activity both arrive", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    await putCredential(db, "test-key", "pumble", "api_token", {
+      workspaceId: "w", selfUserId: "user", apiKey: "test",
+    }, {}, null);
+    const pumble = new PumbleConnector(db, "test-key", "https://example.test");
+    const ts = Date.now() - 120000;
+    let remote = ts;
+    const cursors: Array<string | null> = [];
+    vi.spyOn(pumble, "apiRequest").mockImplementation(async path => {
+      if (path.endsWith("/workspaceUsers")) return { status: 200, data: [] };
+      if (path.includes("/messages?")) {
+        const cursor = new URL(path, "https://example.test").searchParams.get("cursor");
+        cursors.push(cursor);
+        const i = cursor ? Number(cursor.slice(1)) + 1 : remote === ts ? 0 : -1;
+        return { status: 200, data: {
+          messages: [{ id: "m" + i, author: "1", timestampMilli: ts - i * 60000, text: "Hello" }],
+          hasMoreBefore: i >= 0 && i < 6,
+        } };
+      }
+      return { status: 200, data: [{ id: "c", name: "launch", lastMessageTimestampMilli: remote }] };
+    });
+    const sync = () => syncPumbleSource({ db, pumble } as SyncEngineDeps);
+    expect((await sync()).status).toBe("partial");
+    remote += 60000;
+    expect((await sync()).status).toBe("partial");
+    expect((await sync()).status).toBe("complete");
+    expect(cursors).toEqual([null, "m0", "m1", "m2", "m3", "m4", "m5", null]);
+    expect((await buildMonitorSnapshot(db, "u1")).events).toHaveLength(8);
+  });
+
+  it("repairs older Pumble threads in batches even when the first thread fails", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    await putCredential(db, "test-key", "pumble", "api_token", {
+      workspaceId: "w", selfUserId: "user", apiKey: "test",
+    }, {}, null);
+    const pumble = new PumbleConnector(db, "test-key", "https://example.test");
+    const ts = Date.now() - 10 * 86400_000;
+    const now = Date.now() - 60000;
+    const askText = "Can we approve the launch banner?";
+    const roots = Array.from({ length: 7 }, (_, i) => "m" + i);
+    for (const id of roots) {
+      sqlite.prepare(`INSERT INTO pumble_messages(id,channel_id,author_id,text,ts,reply_count,last_reply_at,captured_at)
+        VALUES (?,'c','1',?,?,1,?,?)`).run(id, askText, ts, ts + 1, new Date(ts).toISOString());
+    }
+    await upsertOpenAsks(db, roots.map(id => ({ id: "pumble:" + id, source: "pumble", askText, ts: new Date(ts).toISOString() })));
+    const attempted: string[] = [];
+    vi.spyOn(pumble, "apiRequest").mockImplementation(async path => {
+      if (path.endsWith("/workspaceUsers")) return { status: 200, data: [] };
+      if (path.endsWith("/repliesV1")) {
+        const id = path.split("/").at(-2)!;
+        attempted.push(id);
+        if (attempted.length === 1) throw new Error("Unavailable");
+        return { status: 200, data: [{ id: "r" + id, author: "2", timestampMilli: ts + 1, text: "Approved" }] };
+      }
+      if (path.includes("/messages?")) return { status: 200, data: [{ id: "new", author: "1", timestampMilli: now, text: "Hi" }] };
+      return { status: 200, data: [{ id: "c", name: "launch", lastMessageTimestampMilli: now }] };
+    });
+    const sync = () => syncPumbleSource({ db, pumble } as SyncEngineDeps);
+    await sync();
+    expect(attempted).toEqual(roots.slice(0, 5));
+    expect((await buildMonitorSnapshot(db, "u1")).sources.find(s => s.source === "pumble")?.status).toBe("partial");
+    await sync();
+    expect(attempted.slice(5)).toEqual(["m5", "m6", "m0"]);
+    expect(sqlite.prepare("SELECT count(*) n FROM open_asks WHERE status='answered'").get()).toEqual({ n: 7 });
+    await sync();
+    expect(attempted).toHaveLength(8);
+    expect((await buildMonitorSnapshot(db, "u1")).sources.find(s => s.source === "pumble")?.status).toBe("complete");
+  });
+
+  it("resolves private Amare requests only in the right account, conversation and thread", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const createdAt = new Date(Date.now() - 3600_000).toISOString();
+    const lastPostAt = new Date(Date.now() - 60000).toISOString();
+    const amare = new AmareWorkConnector(db, "test", "https://example.test", undefined, "u1");
+    const question = { id: "q", createdAt, body: "Can we approve the launch banner?", authorName: "Ana", replyCount: 0 };
+    const answer = { id: "a", createdAt: lastPostAt, body: "Approved", authorName: "Bea" };
+    const roots = [question, { ...question, id: "other", replyCount: 1 }];
+    const replies = [answer];
+    vi.spyOn(amare, "keepalive").mockResolvedValue({
+      webAlive: true, oauthAlive: false, oauthRenewed: false, fullSignInBy: null, daysUntilFullSignIn: null,
+    });
+    vi.spyOn(amare, "callWebApi").mockImplementation(async path => {
+      if (path.endsWith("/conversations")) return { conversations: ["one", "two"].map(id => ({ id, name: "Team", lastPostAt })) };
+      if (path.endsWith("/mentions")) return { mentions: [] };
+      if (path.endsWith("/one/posts")) return { posts: roots, hasMore: false };
+      if (path.endsWith("/two/posts")) return { posts: [{ ...answer, id: "other-conv", threadRootId: "q" }], hasMore: false };
+      if (path.endsWith("/other/thread")) return { replies: [{ ...answer, id: "other-thread" }] };
+      if (path.endsWith("/q/thread")) return { replies };
+      throw new Error(path);
+    });
+    sqlite.prepare(`INSERT INTO amare_posts(owner_user_id,id,conv_id,author_name,body,created_at,thread_root_id,captured_at)
+      VALUES ('u2','a','one','Bea','Approved',?,'q',?)`).run(lastPostAt, lastPostAt);
+    const sync = () => syncAmareSource({ db, amare, ownerUserId: "u1" } as SyncEngineDeps);
+    const snapshot = () => buildMonitorSnapshot(db, "u1", { scope: "personal" });
+    expect((await sync()).status).toBe("complete");
+    expect((await snapshot()).answeredAsks.map(a => a.id)).toEqual(["amare:u1:other"]);
+    question.replyCount = 1;
+    await sync();
+    expect((await snapshot()).answeredAsks).toHaveLength(2);
+    answer.body = "Not approved";
+    await sync();
+    expect((await snapshot()).openAsks.map(a => a.id)).toContain("amare:u1:q");
+    answer.body = "Approved";
+    await sync();
+    replies.length = 0;
+    expect((await sync()).status).toBe("partial");
+    expect((await snapshot()).answeredAsks).toHaveLength(2);
+    question.replyCount = 0;
+    await sync();
+    expect((await snapshot()).openAsks.map(a => a.id)).toEqual(["amare:u1:q"]);
+    roots.shift();
+    await sync();
+    expect((await snapshot()).openAsks).toHaveLength(0);
+    expect((await buildMonitorSnapshot(db, "u2", { scope: "personal" })).events).toHaveLength(0);
+  });
+
+  it("continues Amare conversations, posts and threads beyond a single run", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const amare = new AmareWorkConnector(db, "test", "https://example.test", undefined, "u1");
+    const deps = { db, amare, ownerUserId: "u1" } as SyncEngineDeps;
+    const createdAt = new Date(Date.now() - 120000).toISOString();
+    const conversations = Array.from({ length: 25 }, (_, i) => ({ id: "c" + i, lastPostAt: createdAt }));
+    const roots = Array.from({ length: 16 }, (_, i) => ({ id: "q" + i, body: "Post", replyCount: 1, createdAt }));
+    const fetched: string[] = [];
+    vi.spyOn(amare, "keepalive").mockResolvedValue({
+      webAlive: true, oauthAlive: false, oauthRenewed: false, fullSignInBy: null, daysUntilFullSignIn: null,
+    });
+    vi.spyOn(amare, "callWebApi").mockImplementation(async path => {
+      if (path.endsWith("/conversations")) return { conversations };
+      if (path.endsWith("/mentions")) return { mentions: [] };
+      if (path.endsWith("/c0/posts")) return { posts: roots, hasMore: false };
+      if (path.endsWith("/thread")) {
+        const id = path.split("/").at(-2)!;
+        fetched.push(id);
+        return { replies: [{ id: "r" + id, body: "Reply", createdAt }] };
+      }
+      if (path.includes("/c1/posts")) {
+        const seq = Number(new URL(path, "https://example.test").searchParams.get("before") || 6) - 1;
+        return { posts: [{ id: "page" + seq, body: "Page", seq, createdAt }], hasMore: seq > 1 };
+      }
+      return { posts: [{ id: path.split("/").at(-2), body: "Post", createdAt }], hasMore: false };
+    });
+    expect((await syncAmareSource(deps)).status).toBe("partial");
+    expect(fetched).toHaveLength(15);
+    expect((await syncAmareSource(deps)).status).toBe("complete");
+    expect(fetched).toEqual(roots.map(root => root.id));
+    expect(sqlite.prepare("SELECT count(*) n FROM amare_posts WHERE deleted=0").get()).toEqual({ n: 60 });
+    const snapshot = await buildMonitorSnapshot(db, "u1", { scope: "personal" });
+    expect(snapshot.sources.find(s => s.source === "amare")).toMatchObject({ status: "complete", expected: 25, fetched: 25 });
+  });
+
+  it("resumes workspace Drive listing before reading changes and retries incomplete pages", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const tokens: Array<string | null> = [];
+    const queries = new Set<string | null>();
+    let incomplete = true;
+    const deps = {
+      db, composio: {
+        async listConnectedAccounts() {
+          return { accounts: [{ id: "account", userId: "me", toolkit: "googledrive", status: "ACTIVE" }] };
+        },
+        async proxyExecute({ endpoint }: { endpoint: string }) {
+          const url = new URL(endpoint);
+          if (url.pathname.endsWith("/startPageToken")) return { data: { startPageToken: "initial" } };
+          const token = url.searchParams.get("pageToken");
+          tokens.push(token);
+          if (url.pathname.endsWith("/changes")) return { data: { changes: [], newStartPageToken: "next" } };
+          queries.add(url.searchParams.get("q"));
+          const page = Number(token || 0) + 1;
+          if (page === 6 && incomplete) {
+            incomplete = false;
+            return { data: { files: [], incompleteSearch: true } };
+          }
+          return { data: { files: [{ id: "f" + page }], nextPageToken: page < 6 ? String(page) : undefined } };
+        },
+      },
+    } as unknown as SyncEngineDeps;
+    expect((await syncDriveSource(deps)).status).toBe("partial");
+    expect((await syncDriveSource(deps)).status).toBe("partial");
+    expect((await syncDriveSource(deps)).status).toBe("complete");
+    expect((await syncDriveSource(deps)).status).toBe("complete");
+    expect(tokens).toEqual([null, "1", "2", "3", "4", "5", "5", "initial"]);
+    expect(queries.size).toBe(1);
+    expect(sqlite.prepare("SELECT count(*) n FROM drive_files").get()).toEqual({ n: 6 });
+  });
+
+  it("resumes private Gmail with the newest message across pages and keeps Drive changes in order", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const googleDirect = new GoogleDirectConnector(db, "test", undefined, undefined, "u1");
+    const deps = { db, googleDirect, ownerUserId: "u1" } as SyncEngineDeps;
+    vi.spyOn(googleDirect, "isConnected").mockResolvedValue(true);
+    vi.spyOn(googleDirect, "hasDriveAccess").mockResolvedValue(true);
+    vi.spyOn(googleDirect, "getProfile").mockResolvedValue({ emailAddress: "u1@example.test" });
+    const newest = new Date(Date.now() - 60000).toISOString();
+    const older = new Date(Date.now() - 3600_000).toISOString();
+    const message = { id: "m1", sender: "A", subject: "Hello", snippet: "Hi", threadId: "t", labels: [], isUnread: true, ts: newest };
+    const fetchMail = vi.spyOn(googleDirect, "fetchGmailMessages")
+      .mockResolvedValueOnce({ messages: [message], nextPageToken: "resume" })
+      .mockResolvedValueOnce({ messages: [{ ...message, id: "m2", ts: older }] });
+    expect((await syncGmailSource(deps, "zenith", 1)).status).toBe("partial");
+    expect((await syncGmailSource(deps, "zenith", 1)).status).toBe("complete");
+    expect(fetchMail.mock.calls[1]).toEqual([fetchMail.mock.calls[0][0], 50, "resume"]);
+    expect(sqlite.prepare("SELECT json_extract(cursor_meta_json,'$.newestAt') newest FROM sync_state WHERE source='gmail:u1'").get()).toEqual({ newest });
+
+    const files = Array.from({ length: 125 }, (_, i) => ({ id: "f" + i, name: "Doc " + i, modifiedTime: older }));
+    const api = vi.spyOn(googleDirect, "api").mockImplementation(async url => {
+      if (url.includes("/startPageToken")) return { startPageToken: "start" };
+      if (url.includes("/files?")) return { files };
+      return { newStartPageToken: "next", changes: [
+        { fileId: "f0", removed: true }, { fileId: "f1", removed: true },
+        { file: { ...files[1], name: "Restored", modifiedTime: newest } },
+      ] };
+    });
+    const drive = () => buildMonitorSnapshot(db, "u1", { scope: "personal", query: "source:drive", eventsLimit: 500 });
+    expect((await syncDriveSource(deps)).status).toBe("complete");
+    expect((await drive()).events).toHaveLength(125);
+    await syncDriveSource(deps);
+    const snap = await drive();
+    expect(snap.events.some(e => e.title === "Doc 0")).toBe(false);
+    expect(snap.events.some(e => e.kind === "file_removed" && e.title === "f0")).toBe(true);
+    expect(snap.events.some(e => e.title === "Restored")).toBe(true);
+    expect((await buildMonitorSnapshot(db, "u2", { scope: "personal" })).events).toHaveLength(0);
+    expect((await buildMonitorSnapshot(db, "u1")).events).toHaveLength(0);
+    api.mockResolvedValueOnce({ changes: [] });
+    expect((await runSyncSources(deps, ["drive"])).drive.status).toBe("error");
+    vi.mocked(googleDirect.hasDriveAccess).mockResolvedValue(false);
+    vi.mocked(googleDirect.isConnected).mockResolvedValue(false);
+    expect((await syncDriveSource(deps)).status).toBe("blocked");
+    expect((await syncGmailSource(deps)).status).toBe("blocked");
+  });
+
+  it("drains private account batches on the next tick and retries only the missed source", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T03:00:00+08:00");
+    const iso = new Date(now).toISOString();
+    for (let i = 0; i < 17; i++) {
+      const id = "u" + i;
+      sqlite.prepare("INSERT INTO users(id,email,name,password_hash,password_salt,role,created_at) VALUES (?,?,'A','h','s','member',?)")
+        .run(id, id + "@example.test", iso);
+      sqlite.prepare("INSERT INTO user_credentials(user_id,service,kind,ciphertext,iv,updated_at) VALUES (?,'google_workspace','oauth','x','y',?)")
+        .run(id, iso);
+    }
+    const first = await duePersonalSyncs(db, "google", now);
+    expect(first).toHaveLength(15);
+    for (const u of first) {
+      for (const source of u.sources) {
+        sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at) VALUES (?,'complete',?)").run(source + ":" + u.id, iso);
+      }
+    }
+    sqlite.exec("UPDATE sync_state SET status='partial' WHERE source='gmail:u0'");
+    const next = await duePersonalSyncs(db, "google", now + 300000);
+    expect(next).toHaveLength(3);
+    expect(next.find(u => u.id === "u0")?.sources).toEqual(["gmail"]);
+    expect(new Set([...first, ...next].map(u => u.id)).size).toBe(17);
+    sqlite.prepare("INSERT INTO sync_run_history(source,scope_owner_id,status,started_at,finished_at) VALUES ('drive','u0','skipped',?,?)")
+      .run(iso, new Date(now + 1000).toISOString());
+    const snap = await buildMonitorSnapshot(db, "u0", { scope: "personal", nowMs: now + 300000 });
+    expect(snap.sources.find(s => s.source === "drive")?.status).toBe("stale");
+    expect((await duePersonalSyncs(db, "google", now + 300000)).find(u => u.id === "u0")?.sources.sort()).toEqual(["drive", "gmail"]);
+  });
+
+  it("uses the same exact sync deadlines and counts on public and personal health checks", () => {
+    const now = Date.parse("2026-12-12T20:00:00+08:00");
+    const state = (source: string, age: number) => ({
+      source, status: "complete", lastSyncAt: new Date(now - age).toISOString(), newestAt: null,
+    });
+    const rows = liveSources([
+      state("pumble", 420001), state("gmail", 0), state("gmail:u1", 33 * 60000),
+      state("drive:u1", -60000), state("drive:u2", 0), { ...state("cms", 0), fetchedCount: 3, expectedCount: 5 },
+    ], now);
+    expect(rows.filter(row => row.status === "complete").map(row => row.source)).toEqual(["drive"]);
+    expect(syncIsCurrent({ ...state("pumble", 420001), ageMinutes: 7, nowMs: now })).toBe(false);
+    expect(syncIsCurrent({ ...state("pumble", 420000), ageMinutes: 7, nowMs: now })).toBe(true);
+  });
+
   it("keeps skipped shared runs pending until a new checkpoint arrives", async () => {
     const { sqlite, db } = makeSqliteD1("migrations");
     openDbs.push(sqlite);
@@ -669,6 +956,10 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     sqlite.prepare("UPDATE sync_state SET last_sync_at=?").run(new Date(nowMs).toISOString());
     expect((await health())?.status).toBe("complete");
     expect((await skippedSharedSyncs(db)).size).toBe(0);
+    sqlite.prepare(`INSERT INTO sync_state(source,status,last_sync_at,cursor_meta_json) VALUES
+      ('monday','partial',?,'{"consecutiveFailures":1}'),('wordpress','error',?,'{"consecutiveFailures":3}'),
+      ('cms','complete',?,'{}'),('drive:u1','error',?,'{}')`).run(before, before, new Date(nowMs - 3600000).toISOString(), before);
+    expect(await sharedSyncRetries(db, nowMs)).toEqual(new Set(["monday", "cms"]));
   });
 
   it("leaves Checkout freshness and the last real run intact during cached reads", async () => {

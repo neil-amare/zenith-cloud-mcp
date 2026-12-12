@@ -26,6 +26,12 @@ export interface AmareWorkWebCreds {
   sessionExpiresAt?: string;
 }
 
+export interface AmareSyncProgress {
+  checked?: Record<string, number>;
+  before?: Record<string, number>;
+  threads?: Record<string, Record<string, number>>;
+}
+
 export class AmareWorkConnector {
   constructor(
     private readonly db: D1Database,
@@ -646,7 +652,7 @@ export class AmareWorkConnector {
     };
   }
 
-  async syncRecentMessages(sinceIso?: string, maxConversations = 24) {
+  async syncRecentMessages(sinceIso?: string, maxConversations = 24, progress: AmareSyncProgress = {}) {
     const cutoffMs = sinceIso ? Date.parse(sinceIso) : Date.now() - 48 * 3600_000;
     const safeCutoffMs = Number.isNaN(cutoffMs) ? Date.now() - 48 * 3600_000 : cutoffMs;
     const [convsRaw, mentionsRaw] = await Promise.all([
@@ -677,9 +683,15 @@ export class AmareWorkConnector {
     const allActive = convList
       .filter((c) => (c.lastPostMs > 0 && c.lastPostMs >= lookbackMs) || (!c.archived && c.unread > 0))
       .sort((a, b) => (b.lastPostMs || 0) - (a.lastPostMs || 0));
-    const activeConvs = allActive.slice(0, maxConversations);
+    const checked = new Map(Object.entries(progress.checked || {}));
+    const before = new Map(Object.entries(progress.before || {}));
+    const threads = new Map(Object.entries(progress.threads || {}));
+    const pending = allActive.filter(c => checked.get(c.id) !== c.lastPostMs);
+    // Give conversations waiting for their first page a turn before resuming busy ones.
+    const activeConvs = pending.sort((a, b) => Number(before.has(a.id) || threads.has(a.id)) -
+      Number(before.has(b.id) || threads.has(b.id))).slice(0, maxConversations);
     const convErrors: Array<{ convId: string; name: string; error: string }> = [];
-    const truncatedConvs = allActive.length > maxConversations;
+    const truncatedConvs = pending.length > maxConversations;
     const mentionsFailed = mentionsRaw === null;
 
     const now = new Date().toISOString();
@@ -724,19 +736,23 @@ export class AmareWorkConnector {
     // Fetch conversations sequentially with paging (beforeSeq) + thread replies (AW-03, AW-13, AW-19)
     for (const conv of activeConvs) {
       try {
-        let beforeSeq: number | undefined;
-        const threadRootsToFetch: string[] = [];
+        const resumeBefore = before.get(conv.id);
+        let beforeSeq = resumeBefore;
+        const checkedThreads = new Map(Object.entries(threads.get(conv.id) || {}));
+        const verifiedRoots = new Set<string>();
+        const threadRootsToFetch = new Map<string, number>();
         const seenInConv = new Set<string>();
         let reachedEndOfWindow = false;
-        let threadFetchTruncated = false;
         for (let page = 0; page < 4; page++) {
           const qs = beforeSeq !== undefined ? `?before=${encodeURIComponent(String(beforeSeq))}` : "";
           const postsRaw = (await this.callWebApi(`/api/messages/conversations/${encodeURIComponent(conv.id)}/posts${qs}`)) as {
             posts?: Array<Record<string, unknown>>;
             hasMore?: boolean;
           };
-          const posts = Array.isArray(postsRaw?.posts) ? postsRaw.posts : [];
+          if (!Array.isArray(postsRaw?.posts)) throw new Error("Missing conversation posts");
+          const posts = postsRaw.posts;
           if (posts.length === 0) {
+            if (postsRaw.hasMore) throw new Error("Empty conversation page with more posts pending");
             reachedEndOfWindow = true;
             break;
           }
@@ -744,23 +760,26 @@ export class AmareWorkConnector {
           let oldestMs = Number.POSITIVE_INFINITY;
           for (const p of posts) {
             const id = String(p.id || "");
-            if (id) seenInConv.add(id);
+            if (!id) throw new Error("Missing Amare post ID");
+            seenInConv.add(id);
             absorbPost(conv, p, null);
             const seq = Number(p.seq);
             if (Number.isFinite(seq) && seq < minSeq) minSeq = seq;
             const tsMs = p.createdAt ? Date.parse(normalizeIsoUtc(String(p.createdAt)) || "") : 0;
             if (tsMs > 0 && tsMs < oldestMs) oldestMs = tsMs;
-            const replyCount = Number(p.replyCount || p.repliesCount || (p.thread as { replyCount?: number } | undefined)?.replyCount || 0);
-            if (replyCount > 0 && id) {
-              if (threadRootsToFetch.length < 15) threadRootsToFetch.push(id);
-              else threadFetchTruncated = true;
-            }
+            const reported = p.replyCount ?? p.repliesCount ?? (p.thread as { replyCount?: number } | undefined)?.replyCount;
+            if (reported == null) continue;
+            const replyCount = Number(reported);
+            if (!Number.isSafeInteger(replyCount) || replyCount < 0) throw new Error("Invalid Amare reply count");
+            if (replyCount === 0) verifiedRoots.add(id);
+            else if (checkedThreads.get(id) !== replyCount) threadRootsToFetch.set(id, replyCount);
           }
-          if (!Number.isFinite(minSeq) || minSeq === beforeSeq || (oldestMs < safeCutoffMs && page >= 0)) {
+          if (oldestMs < lookbackMs || postsRaw.hasMore === false) {
             reachedEndOfWindow = true;
             break;
           }
-          if (postsRaw?.hasMore === false) {
+          if (!Number.isFinite(minSeq) || minSeq === beforeSeq) {
+            if (postsRaw.hasMore || minSeq === beforeSeq) throw new Error("Amare pagination stopped advancing");
             reachedEndOfWindow = true;
             break;
           }
@@ -768,14 +787,27 @@ export class AmareWorkConnector {
         }
         // Fetch thread replies for active threads (AW-13)
         let convThreadFailed = false;
-        for (const rootId of threadRootsToFetch) {
+        const threadFetchTruncated = threadRootsToFetch.size > 15;
+        if (!reachedEndOfWindow || threadFetchTruncated) {
+          convErrors.push({ convId: conv.id, name: conv.name, error: "Incomplete conversation pages or threads" });
+        }
+        for (const [rootId, expected] of [...threadRootsToFetch].slice(0, 15)) {
           try {
             const tRaw = (await this.callWebApi(`/api/messages/posts/${encodeURIComponent(rootId)}/thread`)) as {
               replies?: Array<Record<string, unknown>>;
               posts?: Array<Record<string, unknown>>;
             };
             const replies = Array.isArray(tRaw?.replies) ? tRaw.replies : Array.isArray(tRaw?.posts) ? tRaw.posts : [];
+            const replyIds = new Set(replies.map(r => String(r.id || "")).filter(id => id && id !== rootId));
+            if (replyIds.size !== expected || replies.some(r => !r.id)) {
+              convThreadFailed = true;
+              convErrors.push({ convId: conv.id, name: conv.name, error: `Fetched ${replyIds.size} of ${expected} replies` });
+              continue;
+            }
+            verifiedRoots.add(rootId);
+            checkedThreads.set(rootId, expected);
             for (const r of replies) {
+              if (String(r.id) === rootId) continue;
               if (r.id) seenInConv.add(String(r.id));
               absorbPost(conv, r, rootId);
             }
@@ -784,14 +816,28 @@ export class AmareWorkConnector {
             convErrors.push({ convId: conv.id, name: `${conv.name} (thread ${rootId})`, error: e instanceof Error ? e.message : String(e) });
           }
         }
-        // Only soft-delete missing posts when we reached the end of the 48h window with zero thread truncation/errors
-        if (seenInConv.size > 0 && reachedEndOfWindow && !threadFetchTruncated && !convThreadFailed) {
-          const recentIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+        if (threadFetchTruncated) {
+          threads.set(conv.id, Object.fromEntries(checkedThreads));
+        } else {
+          threads.delete(conv.id);
+          if (convThreadFailed) {
+            checked.delete(conv.id);
+          } else if (reachedEndOfWindow) {
+            before.delete(conv.id);
+            checked.set(conv.id, conv.lastPostMs);
+          } else if (beforeSeq !== undefined) {
+            before.set(conv.id, beforeSeq);
+          }
+        }
+        // A resumed page cannot establish that a top-level post on an earlier page disappeared.
+        const fullWindow = reachedEndOfWindow && resumeBefore === undefined && !threadFetchTruncated && !convThreadFailed;
+        if ((fullWindow && seenInConv.size) || verifiedRoots.size) {
           const storedRecent = await this.db
-            .prepare("SELECT id FROM amare_posts WHERE owner_user_id = ?1 AND conv_id = ?2 AND COALESCE(deleted, 0) = 0 AND created_at >= ?3")
-            .bind(this.userId, conv.id, recentIso)
-            .all<{ id: string }>()
-            .catch(() => ({ results: [] as Array<{ id: string }> }));
+            .prepare(`SELECT id FROM amare_posts WHERE owner_user_id = ?1 AND conv_id = ?2 AND deleted = 0
+              AND ((?3=1 AND created_at >= ?4 AND thread_root_id IS NULL)
+                OR thread_root_id IN (SELECT value FROM json_each(?5)))`)
+            .bind(this.userId, conv.id, Number(fullWindow && seenInConv.size > 0), new Date(lookbackMs).toISOString(), JSON.stringify([...verifiedRoots]))
+            .all<{ id: string }>();
           const missing = storedRecent.results.map((r) => r.id).filter((id) => !seenInConv.has(id));
           if (missing.length > 0) {
             const delStmts: D1PreparedStatement[] = [];
@@ -801,11 +847,12 @@ export class AmareWorkConnector {
               delStmts.push(this.db.prepare("DELETE FROM search_fts WHERE doc_key IN (?1, ?2)").bind(`amare:${this.userId}:${mid}`, `amare:${mid}`));
             }
             for (let i = 0; i < delStmts.length; i += 60) {
-              await this.db.batch(delStmts.slice(i, i + 60)).catch(() => {});
+              await this.db.batch(delStmts.slice(i, i + 60));
             }
           }
         }
       } catch (e) {
+        checked.delete(conv.id);
         convErrors.push({ convId: conv.id, name: conv.name, error: e instanceof Error ? e.message : String(e) });
       }
     }
@@ -817,7 +864,10 @@ export class AmareWorkConnector {
           .prepare(
             `INSERT INTO amare_posts (id, conv_id, conv_name, author_name, body, created_at, thread_root_id, links_json, captured_at, owner_user_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(owner_user_id, id) DO UPDATE SET body = excluded.body, conv_name = excluded.conv_name, links_json = excluded.links_json, deleted = 0, captured_at = excluded.captured_at`,
+             ON CONFLICT(owner_user_id, id) DO UPDATE SET body = excluded.body, conv_name = excluded.conv_name,
+               author_name = excluded.author_name, conv_id = excluded.conv_id,
+               thread_root_id = COALESCE(excluded.thread_root_id, amare_posts.thread_root_id),
+               links_json = excluded.links_json, deleted = 0, captured_at = excluded.captured_at`,
           )
           .bind(p.id, p.convId, p.convName, p.authorName, p.body, p.createdAt, p.threadRootId, JSON.stringify(p.links), now, this.userId),
       );
@@ -850,9 +900,10 @@ export class AmareWorkConnector {
     }
 
     // Exclude posts without explicit createdAt from re-firing as new on every run (AW-54), compare epoch ms (AW-11), and return ALL new posts (AW-23)
-    const newPosts = fetchedPosts
-      .filter((p) => p.hasExplicitTs && p.createdMs >= safeCutoffMs)
+    const recentPosts = fetchedPosts
+      .filter((p) => p.hasExplicitTs && p.createdMs >= lookbackMs)
       .sort((a, b) => b.createdMs - a.createdMs);
+    const newPosts = recentPosts.filter(p => p.createdMs >= safeCutoffMs);
     const mentionsList = Array.isArray((mentionsRaw as { mentions?: unknown[] } | null)?.mentions)
       ? ((mentionsRaw as { mentions: Array<Record<string, unknown>> }).mentions).slice(0, 15)
       : [];
@@ -867,6 +918,14 @@ export class AmareWorkConnector {
       mentionsFailed,
       ftsFailed,
       conversations: convList.length,
+      conversationsDue: allActive.length,
+      conversationsCovered: allActive.filter(c => checked.get(c.id) === c.lastPostMs).length,
+      progress: truncatedConvs || convErrors.length ? {
+        checked: truncatedConvs || before.size || threads.size ? Object.fromEntries(checked) : {},
+        before: Object.fromEntries(before),
+        threads: Object.fromEntries(threads),
+      } : {},
+      recentPosts,
       unreadConversations: convList.filter((c) => (c.unread || 0) > 0).length,
       conversationsChecked: activeConvs.length,
       postsSaved: fetchedPosts.length,

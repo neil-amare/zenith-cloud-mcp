@@ -1,4 +1,4 @@
-import { skippedSharedSyncs, visibleOwnerSql, visibleSyncStates } from "../shared/syncScope.js";
+import { duePersonalSyncs, sharedSyncRetries, visibleOwnerSql, visibleSyncStates } from "../shared/syncScope.js";
 import { OAuthResourceServer, type AuthorizationServerBinding } from "@cloudflare/workers-oauth-provider";
 import { CheckoutConnector } from "../connectors/checkout.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
@@ -6,7 +6,7 @@ import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.
 import { sha256Hex, timingSafeEqual } from "../shared/crypto.js";
 import { listAllSyncStates, rebuildFtsFromStore, searchRepairPending, updateSyncState } from "../shared/intelligence.js";
 import { attachPhTimestamps, formatPhDateStamp } from "../shared/timePh.js";
-import { getUserById, listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
+import { getUserById, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
 import {
   rebuildCloudDigest,
   runSyncSources,
@@ -386,13 +386,13 @@ export default {
   async scheduled(controller: ScheduledController, env: McpEnv, _ctx: ExecutionContext): Promise<void> {
     const deps = createEngineDeps(env);
     const now = new Date(controller.scheduledTime || Date.now());
-    const { runChat, runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
+    const { runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
     const recSources: SyncSourceName[] = runDaily ? ["monday", "wordpress", "cms", "klaviyo"] : [];
-    const skipped = await skippedSharedSyncs(env.DB).catch(async error => {
+    const retries = await sharedSyncRetries(env.DB, now.getTime()).catch(async error => {
       await logAudit(env.DB, "scheduler", "sync", "retry_lookup_failed", false, 0, { error: String(error) });
       return [];
     });
-    for (const source of [...skipped, ...recSources]) {
+    for (const source of [...retries, ...recSources]) {
       if (!toRun.includes(source)) toRun.push(source);
     }
 
@@ -413,61 +413,52 @@ export default {
       }
     }
 
-    // In-portal scheduled digests & due/escalation reminders (strictly opt-in, PH quiet-hours & dedupe enforced; zero external messages)
-    await runInPortalNotificationTick(env.DB, now.getTime()).catch(() => {});
-
     // Per-user private background sync (strictly scoped by owner_user_id so no cross-user data leaks)
-    if (runChat) {
-      const amareUsers = await listActiveUsersWithService(env.DB, ["amare_work_web", "amare_work_oauth"]).catch(() => []);
-      const batchSize = 15;
-      const tickBucket = Math.floor(now.getTime() / (5 * 60_000));
-      const startIdx = amareUsers.length > batchSize ? (tickBucket * batchSize) % amareUsers.length : 0;
-      const amareBatch = amareUsers.length <= batchSize
-        ? amareUsers
-        : [...amareUsers.slice(startIdx), ...amareUsers.slice(0, startIdx)].slice(0, batchSize);
-      for (const u of amareBatch) {
-        const userDeps = createEngineDeps(env, u.id);
-        const uRes = await runSyncSources(userDeps, ["amare"], { refreshLive: true, useLease: true }).catch(() => ({} as Record<string, Record<string, unknown>>));
-        // Check 30-day Amare Work SMS deadline alert for this user (0..3 days remaining)
-        const awRes = uRes.amare as { daysUntilFullSignIn?: number | null; fullSignInBy?: string | null } | undefined;
-        if (
-          awRes?.daysUntilFullSignIn !== null &&
-          awRes?.daysUntilFullSignIn !== undefined &&
-          awRes.daysUntilFullSignIn >= 0 &&
-          awRes.daysUntilFullSignIn <= 3 &&
-          env.CACHE_KV &&
-          u.email.toLowerCase() === (env.ALERT_EMAIL || "").trim().toLowerCase()
-        ) {
-          const deadlineKey = (awRes.fullSignInBy || now.toISOString()).slice(0, 10);
-          const alertKey = `alert:aw:fullsignin:${u.id}:${deadlineKey}:${Math.max(0, Math.floor(awRes.daysUntilFullSignIn))}`;
-          if (!(await env.CACHE_KV.get(alertKey))) {
-            const sent = await sendOwnerAlert(
-              env,
-              deps,
-              `[${env.BRAND_NAME || "Zenith"} Cloud MCP] Amare Work 30-day SMS renewal due in ${awRes.daysUntilFullSignIn}d`,
-              `Amare Work's 30-day full sign-in cap (${awRes.fullSignInBy}) is coming up. Open ${env.AUTH_SERVER_URL}/connections, click "1. Send SMS code", and enter the 6-digit code to renew both web and OAuth for another 30 days.`,
-            );
-            if (sent.sent) {
-              await env.CACHE_KV.put(alertKey, "sent", { expirationTtl: 7 * 86400 });
-            }
+    const listDue = (service: "amare" | "google") => duePersonalSyncs(env.DB, service, now.getTime()).catch(async error => {
+      await logAudit(env.DB, "scheduler", service, "personal_sync_lookup_failed", false, 0, { error: String(error) });
+      return [];
+    });
+    const [amareBatch, googleBatch] = await Promise.all([listDue("amare"), listDue("google")]);
+    for (const u of amareBatch) {
+      const userDeps = createEngineDeps(env, u.id);
+      const uRes = await runSyncSources(userDeps, ["amare"], { refreshLive: true, useLease: true }).catch(() => ({} as Record<string, Record<string, unknown>>));
+      // Check 30-day Amare Work SMS deadline alert for this user (0..3 days remaining)
+      const awRes = uRes.amare as { daysUntilFullSignIn?: number | null; fullSignInBy?: string | null } | undefined;
+      if (
+        awRes?.daysUntilFullSignIn !== null &&
+        awRes?.daysUntilFullSignIn !== undefined &&
+        awRes.daysUntilFullSignIn >= 0 &&
+        awRes.daysUntilFullSignIn <= 3 &&
+        env.CACHE_KV &&
+        u.email.toLowerCase() === (env.ALERT_EMAIL || "").trim().toLowerCase()
+      ) {
+        const deadlineKey = (awRes.fullSignInBy || now.toISOString()).slice(0, 10);
+        const alertKey = `alert:aw:fullsignin:${u.id}:${deadlineKey}:${Math.max(0, Math.floor(awRes.daysUntilFullSignIn))}`;
+        if (!(await env.CACHE_KV.get(alertKey))) {
+          const sent = await sendOwnerAlert(
+            env,
+            deps,
+            `[${env.BRAND_NAME || "Zenith"} Cloud MCP] Amare Work 30-day SMS renewal due in ${awRes.daysUntilFullSignIn}d`,
+            `Amare Work's 30-day full sign-in cap (${awRes.fullSignInBy}) is coming up. Open ${env.AUTH_SERVER_URL}/connections, click "1. Send SMS code", and enter the 6-digit code to renew both web and OAuth for another 30 days.`,
+          );
+          if (sent.sent) {
+            await env.CACHE_KV.put(alertKey, "sent", { expirationTtl: 7 * 86400 });
           }
         }
       }
     }
 
-    if (runHourly) {
-      const googleUsers = await listActiveUsersWithService(env.DB, ["google_workspace"]).catch(() => []);
-      const batchSize = 15;
-      const hourBucket = Math.floor(now.getTime() / (30 * 60_000));
-      const startIdx = googleUsers.length > batchSize ? (hourBucket * batchSize) % googleUsers.length : 0;
-      const googleBatch = googleUsers.length <= batchSize
-        ? googleUsers
-        : [...googleUsers.slice(startIdx), ...googleUsers.slice(0, startIdx)].slice(0, batchSize);
-      for (const u of googleBatch) {
-        const userDeps = createEngineDeps(env, u.id);
-        await runSyncSources(userDeps, ["gmail", "drive"], { refreshLive: true, useLease: true }).catch(() => {});
-      }
+    for (const u of googleBatch) {
+      const userDeps = createEngineDeps(env, u.id);
+      await runSyncSources(userDeps, u.sources, { refreshLive: true, useLease: true });
     }
+    if (amareBatch.length || googleBatch.length) {
+      invalidateMcpReadCaches();
+      for (const u of [...amareBatch, ...googleBatch]) l1BriefByUser.delete(u.id);
+    }
+    await runInPortalNotificationTick(env.DB, now.getTime()).catch(async error => {
+      await logAudit(env.DB, "scheduler", "monitor", "digest_failed", false, 0, { error: String(error) });
+    });
 
     if (runDaily) {
       // Nightly full reconcile: refresh structured sources + rebuild FTS5 index and record lastFullReconcileAt

@@ -764,12 +764,10 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       url: string;
       check_code: string;
       severity: "critical" | "warning";
-      status: "open" | "acknowledged" | "resolved";
       title: string;
       detail: string;
       opened_ms: number;
       last_seen_ms: number;
-      ack_by: string | null;
     }>(),
     env.HEALTH_DB
       .prepare("SELECT severity, COUNT(*) as c FROM incidents WHERE brand_id = 'zenith' AND resolved_ms IS NULL GROUP BY severity")
@@ -874,13 +872,13 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
     url: inc.url,
     checkCode: inc.check_code,
     severity: inc.severity,
-    status: inc.status,
+    status: "open",
     title: inc.title,
     detail: inc.detail,
     openedMs: inc.opened_ms,
     openedPh: formatPhTime(inc.opened_ms) || "",
     lastSeenPh: formatPhTime(inc.last_seen_ms) || "",
-    ackBy: inc.ack_by,
+    ackBy: null,
   }));
 
   const pairs: MigrationPairView[] = (pairsRes.results || []).map((p) => {

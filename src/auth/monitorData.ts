@@ -1,13 +1,12 @@
 import {
   classifyAskSeverity,
   getSourceSnapshot,
-  isActiveManilaHours,
   listAllSyncStates,
   safeJsonParse,
   type AskSeverity,
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
-import { sharedPumbleChannelSql, skippedSharedSyncs } from "../shared/syncScope.js";
+import { monitorAskSql, sharedMessages, visibleMondayItems, skippedSharedSyncs, skippedSyncs, syncFreshnessMinutes } from "../shared/syncScope.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import type { PortalNotificationView } from "../shared/portalInbox.js";
 import {
@@ -501,12 +500,16 @@ export async function buildMonitorSnapshot(
   const scopeOwnerB = WORKSPACE_USER_ID;
   const ownerWhere = `((owner_user_id=?1 AND ?1<>?2) OR
     (owner_user_id=?2 AND source IN ('pumble','monday','wordpress','cms','checkout','klaviyo')))`;
-  const sharedMessages = `SELECT m.id, m.text FROM pumble_messages m
-    JOIN pumble_channels c ON c.id=m.channel_id WHERE m.deleted=0 AND ${sharedPumbleChannelSql}`;
-  const visibleMondayItems = `SELECT i.id FROM monday_items i JOIN monday_boards b ON b.id=i.board_id
-    WHERE b.kind IN ('public','share') AND b.state='active' AND i.deleted=0 AND i.archived=0`;
   const requiresTaskFields = parsedQ.onlyNoDate || parsedQ.onlyOverdue || parsedQ.onlyUnassigned || Boolean(parsedQ.status);
   const feedWhere = `${ownerWhere} AND ts >= ?3
+    AND (source<>'amare' OR NOT EXISTS (
+      SELECT 1 FROM amare_posts p WHERE p.owner_user_id=change_feed.owner_user_id
+        AND p.id=change_feed.ref_id AND p.deleted=1
+    ))
+    AND (source<>'drive' OR kind<>'file_modified' OR NOT EXISTS (
+      SELECT 1 FROM drive_files f WHERE f.owner_user_id=change_feed.owner_user_id
+        AND f.id=change_feed.ref_id AND f.trashed=1
+    ))
     AND (source<>'pumble' OR owner_user_id<>?2 OR EXISTS (${sharedMessages} AND m.id=change_feed.ref_id))
     AND (source<>'monday' OR kind NOT IN ('card_updated','comment') OR EXISTS (
       ${visibleMondayItems} AND i.id=change_feed.ref_id
@@ -549,6 +552,7 @@ export async function buildMonitorSnapshot(
   const [
     syncStates,
     missed,
+    missedPersonal,
     askRows,
     boardsRes,
     mondayRes,
@@ -567,18 +571,10 @@ export async function buildMonitorSnapshot(
   ] = await Promise.all([
     listAllSyncStates(db),
     skippedSharedSyncs(db),
+    scope === "personal" ? skippedSyncs(db, actorUserId, ["amare", "gmail", "drive"]) : [],
     db
       .prepare(
-        `SELECT a.id, owner_user_id, source, source_ref, COALESCE(msg.text, comment.body, ask_text) AS ask_text,
-                owner, due_date, status, evidence_url, cleared_reason, a.updated_at, a.created_at
-         FROM open_asks a
-         LEFT JOIN (${sharedMessages}) msg ON source='pumble' AND msg.id=substr(a.id,8)
-         LEFT JOIN monday_updates comment ON a.source='monday' AND comment.id=substr(a.id,8)
-         WHERE ${ownerWhere} AND source <> 'manual'
-           AND (a.source<>'monday' OR EXISTS (${visibleMondayItems} AND i.id=comment.item_id))
-           AND status IN ('open','answered','likely_cleared','cleared')
-           AND (source<>'pumble' OR owner_user_id<>?2 OR msg.id IS NOT NULL)
-         ORDER BY updated_at DESC, a.id DESC`,
+        `SELECT * FROM (${monitorAskSql}) WHERE ${ownerWhere} ORDER BY updated_at DESC, id DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
       .all<{
@@ -658,7 +654,7 @@ export async function buildMonitorSnapshot(
       : Promise.resolve(null),
     scope === "personal" && actorUserId !== WORKSPACE_USER_ID
       ? db
-          .prepare("SELECT id, kind, title, body, link, read_at, created_at FROM portal_notifications WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 20")
+          .prepare("SELECT id, kind, title, body, link, read_at, created_at FROM portal_notifications WHERE user_id = ?1 AND kind IN ('digest','recovery') ORDER BY created_at DESC LIMIT 20")
           .bind(actorUserId)
           .all<{ id: string; kind: string; title: string; body: string; link: string | null; read_at: string | null; created_at: string }>()
           .catch(() => ({ results: [] as Array<{ id: string; kind: string; title: string; body: string; link: string | null; read_at: string | null; created_at: string }> }))
@@ -746,13 +742,9 @@ export async function buildMonitorSnapshot(
   }
 
   const stateByKey = new Map(syncStates.map((s) => [s.source, s]));
-  const skipped: ReadonlySet<string> = missed;
+  const skipped = new Set<string>([...missed, ...missedPersonal]);
   const snapshots = new Map([
     ["checkout", chkDiff], ["wordpress", wpDiff], ["cms", cmsSnap], ["klaviyo", klavSnap],
-  ]);
-  const activeHours = isActiveManilaHours(new Date(nowMs));
-  const intervals = new Map([
-    ["checkout", 240], ["pumble", activeHours ? 5 : 15], ["amare", activeHours ? 5 : 15],
   ]);
   const visibleSources = SOURCE_DEFS.filter(def => scope === "personal" || !def.perTeammate);
   const sources = visibleSources.map<MonitorSourceHealth>((def) => {
@@ -763,14 +755,13 @@ export async function buildMonitorSnapshot(
     const lastRun = Date.parse(row?.lastSyncAt ?? "");
     const captured = snapshot ? Date.parse(snapshot.updatedAt) : lastRun;
     const syncTime = Math.min(lastRun, captured);
-    const validTime = Number.isFinite(syncTime) && Math.max(lastRun, captured) <= nowMs + 60_000;
+    const validTime = Number.isFinite(syncTime) && Math.max(lastRun, captured) <= nowMs;
     const ageMinutes = validTime ? Math.max(0, Math.floor((nowMs - syncTime) / 60_000)) : null;
     const lastSyncPh = validTime ? formatPhTime(syncTime) : null;
     const newestPh = row?.newestAt ? formatPhTime(row.newestAt) : null;
     let status: MonitorSourceHealth["status"] = "missing";
     let lastError = row?.lastError || null;
-    const interval = intervals.get(def.source) ?? (activeHours ? 30 : 60);
-    const currentUntilMs = validTime ? syncTime + (interval + 2) * 60_000 : null;
+    const currentUntilMs = validTime ? syncTime + syncFreshnessMinutes(def.source, nowMs) * 60_000 : null;
     const overdue = currentUntilMs === null || nowMs > currentUntilMs;
     if (row) {
       if (row.status === "blocked" || row.status === "error") status = row.status;
@@ -783,6 +774,10 @@ export async function buildMonitorSnapshot(
         status = "partial";
         lastError = "The saved data is missing or incomplete.";
       } else if (overdue) status = "stale";
+      else if (def.source === "pumble" && Number(row.summary.olderPending) > 0) {
+        status = "partial";
+        lastError = `Checking missing replies in ${row.summary.olderPending} older threads.`;
+      }
       else status = "complete";
     }
     return {
@@ -1326,7 +1321,7 @@ export async function buildMonitorSnapshot(
 
   const notifications: PortalNotificationView[] = (notificationsRes.results || []).map((n) => ({
     id: n.id,
-    kind: (["digest", "due_reminder", "escalation", "recovery"].includes(n.kind) ? n.kind : "digest") as PortalNotificationView["kind"],
+    kind: n.kind as PortalNotificationView["kind"],
     title: n.title,
     body: n.body,
     link: n.link,

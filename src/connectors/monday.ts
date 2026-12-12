@@ -1185,13 +1185,19 @@ export class MondayConnector {
           const next: string[] = [];
           for (const id of pending) {
             const item = byId.get(id);
-            if (!item || !Array.isArray(item.updates) || item.updates.some(update => !update?.id)) {
+            if (!item || !Array.isArray(item.updates) || item.updates.some(update =>
+              !update?.id || !Array.isArray(update.replies) || update.replies.some((reply: { id?: string }) => !reply?.id))) {
               errors.push(`Incomplete comments on card ${id}`);
               continue;
             }
             const previous = items.get(id)?.updates as Array<{ id: string }> | undefined;
             const known = new Set(previous?.map(update => String(update.id)));
-            if (item.updates.some(update => known.has(String(update.id)))) {
+            if (item.updates.some(update => {
+              const uid = String(update.id);
+              if (known.has(uid)) return true;
+              known.add(uid);
+              return false;
+            })) {
               errors.push(`Repeated comment page on card ${id}`);
               continue;
             }
@@ -1209,11 +1215,12 @@ export class MondayConnector {
     }
     const now = new Date().toISOString();
     const stmts: D1PreparedStatement[] = [];
-    const saved: Array<{ id: string; itemId: string; itemName: string; boardId: string; authorName: string; body: string; createdAt: string }> = [];
-    const threadRoots = new Map<string, string>();
+    const saved: Array<{ id: string; parentId: string | null; itemId: string; itemName: string; boardId: string; authorName: string; body: string; createdAt: string }> = [];
+    const completeItems = new Set(completeIds);
 
     for (const it of items.values()) {
       const itemId = String(it.id || "");
+      if (!completeItems.has(itemId)) continue;
       const itemName = String(it.name || "");
       const boardId = String((it.board as { id?: string } | undefined)?.id || "");
       const updates = Array.isArray(it.updates) ? (it.updates as Array<Record<string, unknown>>) : [];
@@ -1223,8 +1230,7 @@ export class MondayConnector {
         const authorName = String((u.creator as { name?: string } | undefined)?.name || "");
         const createdAt = normalizeIsoUtc(String(u.created_at || now)) || now;
         if (uid && body) {
-          threadRoots.set(uid, uid);
-          saved.push({ id: uid, itemId, itemName, boardId, authorName, body: body.slice(0, 2000), createdAt });
+          saved.push({ id: uid, parentId: null, itemId, itemName, boardId, authorName, body: body.slice(0, 2000), createdAt });
         }
         const replies = Array.isArray(u.replies) ? (u.replies as Array<Record<string, unknown>>) : [];
         for (const r of replies) {
@@ -1233,8 +1239,7 @@ export class MondayConnector {
           const rauthor = String((r.creator as { name?: string } | undefined)?.name || "");
           const rcreated = normalizeIsoUtc(String(r.created_at || createdAt)) || createdAt;
           if (rid && rbody) {
-            if (uid) threadRoots.set(rid, uid);
-            saved.push({ id: rid, itemId, itemName, boardId, authorName: rauthor, body: rbody.slice(0, 2000), createdAt: rcreated });
+            saved.push({ id: rid, parentId: uid, itemId, itemName, boardId, authorName: rauthor, body: rbody.slice(0, 2000), createdAt: rcreated });
           }
         }
       }
@@ -1244,12 +1249,12 @@ export class MondayConnector {
       stmts.push(
         this.db
           .prepare(
-            `INSERT INTO monday_updates (id, item_id, item_name, board_id, author_name, body, created_at, captured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET body = excluded.body, author_name = excluded.author_name,
+            `INSERT INTO monday_updates (id, item_id, item_name, board_id, author_name, body, created_at, captured_at, parent_update_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET parent_update_id=excluded.parent_update_id, item_id=excluded.item_id, body = excluded.body, author_name = excluded.author_name,
                item_name = excluded.item_name, board_id = excluded.board_id, captured_at = excluded.captured_at`,
           )
-          .bind(u.id, u.itemId, u.itemName, u.boardId, u.authorName, u.body, u.createdAt, now),
+          .bind(u.id, u.itemId, u.itemName, u.boardId, u.authorName, u.body, u.createdAt, now, u.parentId),
       );
     }
     // Only a complete set of pages can prove that a comment disappeared.
@@ -1290,7 +1295,7 @@ export class MondayConnector {
       ).catch(() => {});
     }
     const recentOnly = saved.filter((u) => u.createdAt >= sinceIso).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { itemsChecked: items.size, updatesSaved: saved.length, errors, recentUpdates: recentOnly.slice(0, 25), threadRoots };
+    return { itemsChecked: items.size, updatesSaved: saved.length, errors, recentUpdates: recentOnly.slice(0, 25), completeIds };
   }
 
   async updatesSince(sinceIso: string, limit: number | null = 50) {

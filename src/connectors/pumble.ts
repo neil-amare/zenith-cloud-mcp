@@ -1,5 +1,5 @@
 import { humanHeaders, humanPause } from "../shared/human.js";
-import { deleteFtsDocKeys, normalizeIsoUtc, resolvePumbleMentions, upsertFtsDocs } from "../shared/intelligence.js";
+import { deleteFtsDocKeys, normalizeIsoUtc, resolvePumbleMentions, safeJsonParse, upsertFtsDocs } from "../shared/intelligence.js";
 import { extractLinks, scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { sharedPumbleChannelSql } from "../shared/syncScope.js";
@@ -677,10 +677,15 @@ export class PumbleConnector {
         .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = 'pumble'")
         .first<{ cursor_meta_json: string | null }>(),
     ]);
-    const prevCursorMeta = stateRow?.cursor_meta_json
-      ? (JSON.parse(stateRow.cursor_meta_json) as { channelCompleteWatermarks?: Record<string, number> })
-      : {};
+    const prevCursorMeta = safeJsonParse<{
+      channelCompleteWatermarks?: Record<string, number>;
+      channelCursors?: Record<string, string>;
+      repairAfter?: string;
+    }>(
+      stateRow?.cursor_meta_json, {},
+    ).value;
     const prevCompleteWatermarks: Record<string, number> = { ...(prevCursorMeta.channelCompleteWatermarks || {}) };
+    const channelCursors = { ...prevCursorMeta.channelCursors };
     const existingChannelMaxTs = new Map<string, number>();
     for (const r of wmRows.results) {
       existingChannelMaxTs.set(r.channel_id, Number(r.max_ts || 0));
@@ -758,16 +763,25 @@ export class PumbleConnector {
       return ts;
     };
 
+    const readReplies = async (channelId: string, rootId: string) => {
+      subrequests++;
+      const response = await this.apiRequest(`/workspaces/${ws}/channels/${channelId}/messages/${rootId}/repliesV1`);
+      const data = response.data as { messages?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+      const replies = Array.isArray(data) ? data : data?.messages;
+      if (!Array.isArray(replies) || replies.some(reply => !reply?.id)) throw new Error("Incomplete Pumble thread");
+      return replies.filter(reply => String(reply.id) !== rootId);
+    };
+
     const maxPagesPerChannel = 6;
     for (const ch of wanted) {
       // Only trust recorded complete per-channel watermarks when stored messages actually exist for this channel
       const storedMaxTs = existingChannelMaxTs.get(ch.id) || 0;
       const prevComplete = storedMaxTs > 0 ? (prevCompleteWatermarks[ch.id] ?? 0) : 0;
-      const prevWatermark = prevComplete;
+      const resume = storedMaxTs > 0 ? channelCursors[ch.id] : undefined;
       // Thread replies and edits can leave the channel timestamp unchanged.
       const pending = pendingThreads.get(ch.id) ?? new Map<string, number>();
       const checkedRecently = Date.now() - (lastChecked.get(ch.id) || 0) < 15 * 60_000;
-      if (!pending.size && checkedRecently && prevComplete > 0 && ch.remoteLastMsgTs > 0 &&
+      if (!resume && !pending.size && checkedRecently && prevComplete > 0 && ch.remoteLastMsgTs > 0 &&
           ch.remoteLastMsgTs < recentSince && ch.remoteLastMsgTs <= prevComplete) {
         channelWatermarks[ch.id] = {
           name: ch.name,
@@ -781,7 +795,7 @@ export class PumbleConnector {
         continue;
       }
       // Re-read a 15-minute overlap before the channel watermark so late-indexed or edited messages aren't missed
-      const overlapWatermark = prevWatermark > 15 * 60_000 ? prevWatermark - 15 * 60_000 : 0;
+      const overlapWatermark = prevComplete ? prevComplete - 15 * 60_000 : recentSince;
       let chNewest = storedMaxTs;
       let fetched = 0;
       let pages = 0;
@@ -806,7 +820,7 @@ export class PumbleConnector {
       }
 
       try {
-        let cursor: string | undefined;
+        let cursor = resume;
         for (let page = 0; page < maxPagesPerChannel; page++) {
           if (subrequests >= maxSubrequests) {
             anyPartial = true;
@@ -817,11 +831,13 @@ export class PumbleConnector {
           subrequests++;
           const resp = await this.apiRequest(`/workspaces/${ws}/channels/${ch.id}/messages?${qs}`);
           const raw = resp.data as { messages?: Array<Record<string, unknown>>; hasMoreBefore?: boolean } | Array<Record<string, unknown>>;
-          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.messages) ? raw.messages : [];
+          const list = Array.isArray(raw) ? raw : raw?.messages;
+          if (!Array.isArray(list) || list.some(message => !message?.id)) throw new Error("Incomplete Pumble messages");
           const hasMoreBefore = Array.isArray(raw) ? false : Boolean(raw?.hasMoreBefore);
           pages++;
           totalPagesFetched++;
           if (list.length === 0) {
+            if (hasMoreBefore) throw new Error("Missing Pumble message page");
             reachedWatermarkOrEnd = true;
             break;
           }
@@ -845,15 +861,16 @@ export class PumbleConnector {
             const previous = recentThreads.get(rootId);
             if (replyCount === 0) {
               pending.delete(rootId);
-              if (previous?.stored) verifiedReplies.set(rootId, []);
-            } else if ((ts >= recentSince || lastReplyAt >= recentSince || ts > prevWatermark) &&
+              if (previous?.stored || ts < recentSince) verifiedReplies.set(rootId, []);
+            } else if ((ts >= recentSince || lastReplyAt >= recentSince || ts > prevComplete) &&
                 (pending.has(rootId) || previous?.stored !== replyCount || lastReplyAt > (previous?.latest || 0))) {
               pending.set(rootId, lastReplyAt);
             }
           }
 
           // Stop paging once we have crossed back past the previous channel watermark (after at least 1 page so active threads on page 1 are checked)
-          if (!hasMoreBefore || !oldestIdInPage || oldestIdInPage === cursor) {
+          if (hasMoreBefore && (!oldestIdInPage || oldestIdInPage === cursor)) throw new Error("Pumble pagination stopped advancing");
+          if (!hasMoreBefore) {
             reachedWatermarkOrEnd = true;
             break;
           }
@@ -864,6 +881,8 @@ export class PumbleConnector {
           }
           cursor = oldestIdInPage;
         }
+        if (reachedWatermarkOrEnd) delete channelCursors[ch.id];
+        else if (cursor) channelCursors[ch.id] = cursor;
 
         // Fetch replies for threads whose reply count or lastReplyAt advanced (most recent threads first)
         const threadsToFetch = [...pending].map(([rootId, lastReplyAt]) => ({ rootId, lastReplyAt }))
@@ -879,22 +898,19 @@ export class PumbleConnector {
             break;
           }
           try {
-            subrequests++;
-            const rResp = await this.apiRequest(`/workspaces/${ws}/channels/${ch.id}/messages/${t.rootId}/repliesV1`);
-            const rRaw = rResp.data as { messages?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
-            const rList = Array.isArray(rRaw) ? rRaw : Array.isArray(rRaw?.messages) ? rRaw.messages : [];
+            const rList = await readReplies(ch.id, t.rootId);
             const expected = expectedReplies.get(t.rootId) ?? recentThreads.get(t.rootId)?.reply_count ?? 0;
             const replies = new Set(rList.filter(r => r.id && !r.deleted && r.id !== t.rootId).map(r => String(r.id)));
-            if (replies.size !== expected || (!Array.isArray(rRaw) && !Array.isArray(rRaw?.messages))) {
+            if (replies.size !== expected) {
               anyPartial = true;
               chHadError = true;
               channelErrors.push({ channelId: ch.id, name: ch.name, error: `thread ${t.rootId}: ${replies.size} of ${expected} replies` });
+              continue;
             } else if (expectedReplies.has(t.rootId)) {
               verifiedReplies.set(t.rootId, [...replies]);
             }
             threadsFetched++;
             for (const rm of rList) {
-              if (String(rm.id) === t.rootId) continue;
               const rts = pushMessage(ch.id, rm, t.rootId);
               if (rts > chNewest) chNewest = rts;
               fetched++;
@@ -912,17 +928,15 @@ export class PumbleConnector {
         channelErrors.push({ channelId: ch.id, name: ch.name, error: e instanceof Error ? e.message : String(e) });
       }
 
-      const initialBackfillCaughtUp =
-        prevComplete === 0 && !chHadError && pages >= maxPagesPerChannel && fetched > 0 && chNewest >= ch.remoteLastMsgTs;
-      const chComplete =
-        !chHadError &&
-        (reachedWatermarkOrEnd || initialBackfillCaughtUp) &&
-        (ch.remoteLastMsgTs === 0 || chNewest >= ch.remoteLastMsgTs);
+      // A resumed scan covers the previous head. Pick up newer traffic from there on the next tick.
+      const coveredThrough = resume ? storedMaxTs : chNewest;
+      const covered = !chHadError && reachedWatermarkOrEnd;
+      const chComplete = covered && coveredThrough >= ch.remoteLastMsgTs;
       if (!chComplete) {
         anyPartial = true;
       }
-      if (chComplete && chNewest > 0) {
-        prevCompleteWatermarks[ch.id] = chNewest;
+      if (covered && coveredThrough > 0) {
+        prevCompleteWatermarks[ch.id] = coveredThrough;
       }
       channelWatermarks[ch.id] = {
         name: ch.name,
@@ -933,6 +947,43 @@ export class PumbleConnector {
         threadsFetched,
         complete: chComplete,
       };
+    }
+
+    // Repair older gaps after current traffic. Rotate past failures and never infer a deletion from an old count.
+    let repairAfter = prevCursorMeta.repairAfter || "";
+    const older = await this.db.prepare(`
+      SELECT m.id, m.channel_id, m.reply_count, m.last_reply_at, count(*) OVER () AS backlog
+      FROM pumble_messages m LEFT JOIN pumble_messages r
+        ON r.thread_root_id=m.id AND r.channel_id=m.channel_id AND r.deleted=0
+      WHERE m.deleted=0 AND m.thread_root_id IS NULL AND m.reply_count>0
+        AND m.ts<?1 AND coalesce(m.last_reply_at,0)<?1
+        AND m.channel_id IN (SELECT value FROM json_each(?2))
+      GROUP BY m.id
+      HAVING count(r.id)<m.reply_count OR coalesce(max(r.ts),0)<coalesce(m.last_reply_at,0)
+      ORDER BY m.id<=?3, m.id LIMIT 5`)
+      .bind(recentSince, JSON.stringify(wanted.map(ch => ch.id)), repairAfter)
+      .all<{ id: string; channel_id: string; reply_count: number; last_reply_at: number | null; backlog: number }>();
+    let olderPending = older.results[0]?.backlog ?? 0;
+    let olderChecked = 0;
+    for (const root of older.results) {
+      if (subrequests >= maxSubrequests) break;
+      repairAfter = root.id;
+      if (verifiedReplies.has(root.id)) {
+        olderPending--;
+        continue;
+      }
+      olderChecked++;
+      try {
+        const replies = await readReplies(root.channel_id, root.id);
+        const active = replies.filter(reply => !reply.deleted);
+        if (new Set(active.map(reply => String(reply.id))).size < root.reply_count) continue;
+        const latest = active.reduce((max, reply) => Math.max(max, Number(reply.timestampMilli || reply.timestamp || reply.createdAt || 0)), 0);
+        if (!latest || latest < (root.last_reply_at || 0)) continue;
+        for (const reply of replies) pushMessage(root.channel_id, reply, root.id);
+        olderPending--;
+      } catch {
+        // The gap stays in storage and comes up again after the other roots.
+      }
     }
 
     // Only a reply list matching the server's count can establish a deletion.
@@ -971,9 +1022,13 @@ export class PumbleConnector {
       channelsSynced: wanted.length,
       pagesFetched: totalPagesFetched,
       subrequests,
+      repairAfter,
+      olderPending,
+      olderChecked,
       channelErrors,
       channelWatermarks,
       channelCompleteWatermarks: prevCompleteWatermarks,
+      channelCursors,
       ...counts,
     };
   }

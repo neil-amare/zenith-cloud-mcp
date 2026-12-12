@@ -1,6 +1,6 @@
 import { scopedSyncStateKey } from "./syncScope.js";
 import { insertPortalNotification } from "./portalInbox.js";
-import type { AmareWorkConnector } from "../connectors/amareWork.js";
+import type { AmareSyncProgress, AmareWorkConnector } from "../connectors/amareWork.js";
 import type { CheckoutConnector } from "../connectors/checkout.js";
 import type { ComposioConnector } from "../connectors/composio.js";
 import type { GoogleDirectConnector } from "../connectors/googleDirect.js";
@@ -10,7 +10,7 @@ import type { PumbleConnector } from "../connectors/pumble.js";
 import type { WordPressConnector } from "../connectors/wordpress.js";
 import type { ZenithCmsConnector } from "../connectors/zenithCms.js";
 import {
-  autoDetectClearedAsks,
+  reconcileAmareAsks,
   clampWatermarkIso,
   deleteFtsDocKeys,
   diffCheckoutState,
@@ -279,6 +279,11 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
     remoteNewestTs?: number;
     pagesFetched?: number;
     channelCompleteWatermarks?: Record<string, number>;
+    channelCursors?: Record<string, string>;
+    repairAfter?: string;
+    olderPending?: number;
+    olderChecked?: number;
+    subrequests?: number;
     channelWatermarks?: Record<string, unknown>;
     channelErrors?: Array<{ channelId: string; name: string; error: string }>;
     liveError?: string;
@@ -340,6 +345,8 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
         ...(status === "complete" && storeNewestTs > 0 ? { newestTs: storeNewestTs, remoteNewestTs } : {}),
         ...(remoteNewestTs > 0 ? { remoteNewestTs } : {}),
         ...(liveObj?.channelCompleteWatermarks ? { channelCompleteWatermarks: liveObj.channelCompleteWatermarks } : {}),
+        ...(liveObj?.channelCursors ? { channelCursors: liveObj.channelCursors } : {}),
+        ...(liveObj?.repairAfter ? { repairAfter: liveObj.repairAfter } : {}),
       },
       expectedCount: st.store.messages,
       fetchedCount: st.store.messages,
@@ -352,6 +359,9 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
         feedInserted: inserted,
         autoClearedAsks: autoCleared,
         channelErrors: liveObj?.channelErrors?.length ?? 0,
+        olderPending: liveObj?.olderPending,
+        olderChecked: liveObj?.olderChecked,
+        subrequests: liveObj?.subrequests,
         ...(liveObj?.channelWatermarks ? { channelWatermarks: liveObj.channelWatermarks } : {}),
       },
       lastError: errDetail,
@@ -378,19 +388,19 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
     .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
     .bind(amareStateKey)
     .first<{ cursor_meta_json: string | null }>();
-  const prevMeta = safeJsonParse<{ newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
+  const prevMeta = safeJsonParse<{ newestAt?: string; pendingNewest?: string; progress?: AmareSyncProgress }>(prevRow?.cursor_meta_json, {}).value;
   const rawPrevMs = prevMeta.newestAt ? Date.parse(prevMeta.newestAt) : 0;
   const overlapIso = rawPrevMs > OVERLAP_MS ? new Date(rawPrevMs - OVERLAP_MS).toISOString() : new Date(Date.now() - 48 * 3600_000).toISOString();
 
   const ka = refreshLive ? await deps.amare.keepalive().catch((e) => ({ webAlive: false, oauthAlive: false, fullSignInBy: null, daysUntilFullSignIn: null, error: String(e) })) : null;
   let syncError: string | null = null;
   const synced = refreshLive
-    ? await deps.amare.syncRecentMessages(overlapIso, 24).catch((e) => {
+    ? await deps.amare.syncRecentMessages(overlapIso, 24, prevMeta.progress).catch((e) => {
         syncError = e instanceof Error ? e.message : String(e);
         return null;
       })
     : null;
-  const posts = synced ? synced.newPosts : await deps.amare.postsSince(overlapIso, 50);
+  const posts = synced ? synced.recentPosts : await deps.amare.postsSince(overlapIso, 50);
   const webAlive = ka ? Boolean(ka.webAlive) : Boolean(synced);
   const oauthAlive = Boolean(ka?.oauthAlive);
   const convErrs = synced?.convErrors?.length ?? 0;
@@ -423,7 +433,7 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
       createdAt: normalizeIsoUtc(String(r.createdAt || r.created_at || "")) || new Date().toISOString(),
     };
   });
-  const newestAt = normalizeIsoUtc(synced?.newestAt || normalized[0]?.createdAt || prevMeta.newestAt || null);
+  const newestAt = maxIsoTimestamp(prevMeta.pendingNewest, synced?.newestAt || normalized[0]?.createdAt || prevMeta.newestAt);
 
   const inserted = await recordChangeFeed(
     deps.db,
@@ -454,18 +464,20 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
     );
   }
   const amareOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
-  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs, amareOwnerUid);
+  const autoCleared = await reconcileAmareAsks(deps.db, amareOwnerUid);
 
   if (refreshLive) {
     await updateSyncState(deps.db, scopedSyncStateKey("amare", amareOwnerUid), {
       status,
-      newestAt,
+      newestAt: status === "complete" ? maxIsoTimestamp(prevMeta.newestAt, newestAt) : null,
       cursorMeta: {
+        progress: synced?.progress || {},
+        pendingNewest: status === "complete" ? null : newestAt,
         ...(ka?.fullSignInBy ? { fullSignInBy: ka.fullSignInBy } : {}),
         ...(ka?.daysUntilFullSignIn !== null && ka?.daysUntilFullSignIn !== undefined ? { daysUntilFullSignIn: ka.daysUntilFullSignIn } : {}),
       },
-      expectedCount: synced?.conversations ?? null,
-      fetchedCount: synced ? synced.conversations - convErrs : null,
+      expectedCount: synced?.conversationsDue ?? null,
+      fetchedCount: synced?.conversationsCovered ?? null,
       pagesFetched: synced?.conversationsChecked ?? 0,
       summary: {
         webAlive,
@@ -475,12 +487,12 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
         postsSaved: synced?.postsSaved ?? 0,
         unreadConversations: synced?.unreadConversations ?? 0,
         convErrors: convErrs,
-        newPosts: normalized.length,
+        newPosts: synced?.newPosts.length ?? normalized.length,
         feedInserted: inserted,
         autoClearedAsks: autoCleared,
       },
       lastError,
-      preserveCursorOnError: true,
+      preserveCursorOnError: !synced,
     });
   }
   return {
@@ -490,11 +502,11 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
     fullSignInBy: ka?.fullSignInBy ?? null,
     daysUntilFullSignIn: ka?.daysUntilFullSignIn ?? null,
     newestAt,
-    newCount: normalized.length,
+    newCount: synced?.newPosts.length ?? normalized.length,
     feedInserted: inserted,
     autoClearedAsks: autoCleared,
     convErrors: synced?.convErrors ?? [],
-    newPosts: normalized.slice(0, 20),
+    newPosts: normalized.slice(0, Math.min(20, synced?.newPosts.length ?? normalized.length)),
   };
 }
 
@@ -583,7 +595,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   ];
   const inserted = await recordChangeFeed(deps.db, events);
 
-  const threadRoots = updSync && "threadRoots" in updSync ? updSync.threadRoots : null;
+  const completeIds = updSync && "completeIds" in updSync ? updSync.completeIds : [];
   const askInputs = newUpdates.map((u) => ({
     id: u.id,
     source: "monday",
@@ -594,7 +606,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   }));
   const asks = extractAskCandidates(askInputs);
   if (asks.length > 0) await upsertOpenAsks(deps.db, asks);
-  const autoCleared = threadRoots ? await reconcileMondayAsks(deps.db, threadRoots) : 0;
+  const autoCleared = await reconcileMondayAsks(deps.db, completeIds);
 
   const liveObj = live as {
     liveError?: string;
@@ -708,10 +720,10 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
     .bind(stateKey)
     .first<{ cursor_meta_json: string | null }>();
-  const prevMeta = safeJsonParse<{ newestAt?: string; historyIds?: Record<string, string>; perAccountNewest?: Record<string, string>; pendingPageTokens?: Record<string, { token: string; query: string }> }>(prevRow?.cursor_meta_json, {}).value;
+  const prevMeta = safeJsonParse<{ newestAt?: string; historyIds?: Record<string, string>; perAccountNewest?: Record<string, string>; pendingPageTokens?: Record<string, { token: string; query: string; newestAt?: string }> }>(prevRow?.cursor_meta_json, {}).value;
   const historyIds: Record<string, string> = { ...(prevMeta.historyIds || {}) };
   const perAccountNewest: Record<string, string> = { ...(prevMeta.perAccountNewest || {}) };
-  const pendingPageTokens: Record<string, { token: string; query: string }> = { ...(prevMeta.pendingPageTokens || {}) };
+  const pendingPageTokens: Record<string, { token: string; query: string; newestAt?: string }> = { ...(prevMeta.pendingPageTokens || {}) };
 
   if (!refreshLive) {
     const row = await deps.db
@@ -732,6 +744,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     const prof = await deps.googleDirect.getProfile();
     const acctEmail = prof.emailAddress || ownerUid;
     const allMsgs: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }> = [];
+    let newestAt = maxIsoTimestamp(safePrevIso, directPending?.newestAt) || "";
     let pageToken: string | undefined = directPending?.token;
     let pagesFetched = 0;
     let hitPageCap = false;
@@ -740,21 +753,20 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
       const page = await deps.googleDirect.fetchGmailMessages(queryStr, 50, pageToken);
       pagesFetched++;
       allMsgs.push(...page.messages);
+      for (const m of page.messages) newestAt = maxIsoTimestamp(newestAt, m.ts) || newestAt;
       if (!page.nextPageToken) {
         delete pendingPageTokens[`direct:${ownerUid}`];
         break;
       }
+      if (page.nextPageToken === pageToken) throw new Error("Gmail pagination stopped advancing");
       pageToken = page.nextPageToken;
       if (pagesFetched >= pageCap) {
         hitPageCap = true;
-        pendingPageTokens[`direct:${ownerUid}`] = { token: pageToken, query: queryStr };
+        pendingPageTokens[`direct:${ownerUid}`] = { token: pageToken, query: queryStr, newestAt };
       }
     }
     const stmts: D1PreparedStatement[] = [];
-    let newestAt = safePrevIso || "";
     for (const m of allMsgs) {
-      const next = maxIsoTimestamp(newestAt, m.ts);
-      if (next) newestAt = next;
       stmts.push(
         deps.db
           .prepare(
@@ -823,7 +835,6 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     };
   }
 
-  const accts = await deps.composio.listConnectedAccounts("gmail");
   if (ownerUid !== WORKSPACE_USER_ID) {
     await updateSyncState(deps.db, stateKey, {
       status: "blocked",
@@ -832,6 +843,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     });
     return { status: "blocked" as const, reason: "Connect Google Workspace on /connections" };
   }
+  const accts = await deps.composio.listConnectedAccounts("gmail");
   const activeRaw = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "gmail");
   if (activeRaw.length === 0) {
     await updateSyncState(deps.db, "gmail", { status: "blocked", lastError: "No active Composio Gmail account", preserveCursorOnError: true });
@@ -898,7 +910,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
       let pageToken: string | undefined = pending?.token;
       let pages = 0;
       let count = 0;
-      let acctNewest = acctPrevIso || "";
+      let acctNewest = maxIsoTimestamp(acctPrevIso, pending?.newestAt) || "";
       if (acct.historyId) historyIds[acctKey] = acct.historyId;
       try {
         for (let p = 0; p < maxPages; p++) {
@@ -910,9 +922,12 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
           })) as { data?: { messages?: Array<Record<string, unknown>>; nextPageToken?: string } };
           pages++;
           totalPages++;
-          for (const m of resp?.data?.messages || []) {
+          if (!Array.isArray(resp?.data?.messages)) throw new Error("Incomplete Gmail response");
+          if (pageToken && resp.data.nextPageToken === pageToken) throw new Error("Gmail pagination stopped advancing");
+          for (const m of resp.data.messages) {
             const id = String(m.messageId || m.id || "");
-            if (!id || seen.has(id)) continue;
+            if (!id) throw new Error("Missing Gmail message ID");
+            if (seen.has(id)) continue;
             const previewBody = String((m.preview as { body?: string } | undefined)?.body || "");
             if (previewBody.includes("reacted via Gmail")) continue;
             seen.add(id);
@@ -938,7 +953,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
         }
         if (pageToken) {
           // Save resume token and do NOT advance this account's watermark until backlog drains (SE-01)
-          pendingPageTokens[acctKey] = { token: pageToken, query: acctQuery };
+          pendingPageTokens[acctKey] = { token: pageToken, query: acctQuery, newestAt: acctNewest };
           anyPartial = true;
         } else {
           delete pendingPageTokens[acctKey];
@@ -1028,6 +1043,66 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
   };
 }
 
+interface DriveEventFile {
+  id: string;
+  name: string;
+  modifiedAt: string;
+  accountEmail: string;
+}
+
+interface DriveFile {
+  id?: string;
+  name?: string;
+  modifiedTime?: string;
+  mimeType?: string;
+  driveId?: string;
+  webViewLink?: string;
+  trashed?: boolean;
+}
+
+interface DriveUpdate extends DriveEventFile {
+  mimeType: string;
+  driveId: string | null;
+  webViewLink: string | null;
+  trashed: false;
+}
+
+async function recordDriveEvents(
+  db: D1Database,
+  driveOwnerUid: string,
+  upserts: DriveUpdate[],
+  removedIds: DriveEventFile[],
+) {
+  const feedEvents: ChangeFeedEvent[] = [
+    ...upserts.map((f) => ({
+      ts: f.modifiedAt,
+      ownerUserId: driveOwnerUid,
+      source: "drive",
+      kind: "file_modified",
+      refId: f.id,
+      container: f.accountEmail,
+      actor: "",
+      title: f.name,
+      summary: f.mimeType,
+      link: f.webViewLink,
+      dedupeKey: `drive:${driveOwnerUid}:${f.id}:${f.modifiedAt}`,
+    })),
+    ...removedIds.map((r) => ({
+      ts: r.modifiedAt,
+      ownerUserId: driveOwnerUid,
+      source: "drive",
+      kind: "file_removed",
+      refId: r.id,
+      container: r.accountEmail,
+      actor: "",
+      title: r.name,
+      summary: "File trashed or removed",
+      dedupeKey: `drive:removed:${driveOwnerUid}:${r.id}:${r.modifiedAt}`,
+    })),
+  ];
+  return recordChangeFeed(db, feedEvents);
+}
+
 export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", refreshLive = true) {
   const driveOwner = deps.ownerUserId || WORKSPACE_USER_ID;
   const driveState = scopedSyncStateKey("drive", driveOwner);
@@ -1035,7 +1110,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
     .bind(driveState)
     .first<{ cursor_meta_json: string | null }>();
-  const prevMeta = safeJsonParse<{ changeTokens?: Record<string, string>; seedTokens?: Record<string, string>; newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
+  const prevMeta = safeJsonParse<{ changeTokens?: Record<string, string>; seedTokens?: Record<string, string>; seedSince?: string; seedQueries?: Record<string, string>; newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
   const changeTokens: Record<string, string> = { ...(prevMeta.changeTokens || {}) };
   const seedTokens: Record<string, string> = { ...(prevMeta.seedTokens || {}) };
 
@@ -1047,318 +1122,138 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     return { status: "complete" as const, mode: "cache_only", totalFiles: row?.c ?? 0, removedCount: 0, newestAt: clampWatermarkIso(row?.max_ts || prevMeta.newestAt || null), newCount: 0 };
   }
 
-  // Prefer direct official Google OAuth for Drive when connected for this user
-  if (deps.googleDirect && (await deps.googleDirect.hasDriveAccess().catch(() => false))) {
-    const driveOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
-    const driveStateKey = scopedSyncStateKey("drive", driveOwnerUid);
-    const now = new Date().toISOString();
-    const tokKey = `direct:${driveOwnerUid}`;
-    const existingTok = changeTokens[tokKey];
-    const existingSeedTok = seedTokens[tokKey];
-    const upserts: Array<{ id: string; accountEmail: string; name: string; mimeType: string; driveId: string | null; modifiedAt: string; webViewLink: string | null; trashed: boolean }> = [];
-    const removedIds: Array<{ id: string; accountEmail: string; name: string; modifiedAt: string }> = [];
-    let newestAt = normalizeIsoUtc(prevMeta.newestAt || null) || "";
-    let pagesFetched = 0;
-    let hitPageCap = false;
-    const email = (await deps.googleDirect.getProfile().catch(() => ({ emailAddress: driveOwnerUid }))).emailAddress || driveOwnerUid;
-    if (existingTok && !existingSeedTok) {
-      let curTok: string | undefined = existingTok;
-      for (let p = 0; p < 5 && curTok; p++) {
-        const qs = new URLSearchParams({
-          pageToken: curTok,
-          includeItemsFromAllDrives: "true",
-          supportsAllDrives: "true",
-          includeRemoved: "true",
-          pageSize: "500",
-          fields: "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,driveId,webViewLink,trashed))",
-        });
-        const resp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/changes?${qs}`)) as {
-          newStartPageToken?: string;
-          nextPageToken?: string;
-          changes?: Array<{ fileId?: string; removed?: boolean; file?: { id?: string; name?: string; mimeType?: string; modifiedTime?: string; driveId?: string; webViewLink?: string; trashed?: boolean } }>;
-        };
-        pagesFetched++;
-        for (const ch of resp.changes || []) {
-          const f = ch.file;
-          const fileId = String(f?.id || ch.fileId || "");
-          if (!fileId) continue;
-          const mod = normalizeIsoUtc(f?.modifiedTime || null) || now;
-          if (mod > newestAt) newestAt = mod;
-          if (ch.removed || f?.trashed) {
-            removedIds.push({ id: fileId, accountEmail: email, name: String(f?.name || fileId), modifiedAt: mod });
-          } else if (f) {
-            upserts.push({ id: fileId, accountEmail: email, name: String(f.name || fileId), mimeType: String(f.mimeType || ""), driveId: f.driveId || null, modifiedAt: mod, webViewLink: f.webViewLink || null, trashed: false });
-          }
-        }
-        if (resp.newStartPageToken) {
-          changeTokens[tokKey] = resp.newStartPageToken;
-          curTok = undefined;
-          break;
-        }
-        if (resp.nextPageToken) {
-          changeTokens[tokKey] = resp.nextPageToken;
-          curTok = resp.nextPageToken;
-          if (p === 4) hitPageCap = true;
-        } else {
-          curTok = undefined;
-        }
-      }
-    } else {
-      if (!existingTok) {
-        const tokResp = (await deps.googleDirect.api("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true")) as { startPageToken?: string };
-        if (tokResp.startPageToken) changeTokens[tokKey] = tokResp.startPageToken;
-      }
-      let seedTok: string | undefined = existingSeedTok;
-      for (let p = 0; p < 5; p++) {
-        const listResp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
-          q: `modifiedTime > '${new Date(Date.now() - 14 * 86400_000).toISOString()}' and trashed = false`,
-          pageSize: "500",
-          includeItemsFromAllDrives: "true",
-          supportsAllDrives: "true",
-          corpora: "allDrives",
-          fields: "nextPageToken,files(id,name,mimeType,modifiedTime,driveId,webViewLink)",
-          ...(seedTok ? { pageToken: seedTok } : {}),
-        })}`)) as { files?: Array<Record<string, unknown>>; nextPageToken?: string };
-        pagesFetched++;
-        for (const f of listResp.files || []) {
-          const mod = normalizeIsoUtc(String(f.modifiedTime || "")) || now;
-          if (mod > newestAt) newestAt = mod;
-          upserts.push({ id: String(f.id || ""), accountEmail: email, name: String(f.name || ""), mimeType: String(f.mimeType || ""), driveId: f.driveId ? String(f.driveId) : null, modifiedAt: mod, webViewLink: f.webViewLink ? String(f.webViewLink) : null, trashed: false });
-        }
-        if (!listResp.nextPageToken) {
-          delete seedTokens[tokKey];
-          break;
-        }
-        seedTok = listResp.nextPageToken;
-        if (p === 4) {
-          hitPageCap = true;
-          seedTokens[tokKey] = seedTok;
-        }
-      }
-    }
-    const stmts: D1PreparedStatement[] = [];
-    for (const f of upserts) {
-      if (!f.id) continue;
-      stmts.push(
-        deps.db
-          .prepare(
-            `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = 0, captured_at = excluded.captured_at`,
-          )
-          .bind(f.id, driveOwnerUid, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
-      );
-    }
-    for (const r of removedIds) {
-      stmts.push(
-        deps.db
-          .prepare(
-            `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
-             VALUES (?1, ?2, ?3, ?4, '', NULL, ?5, NULL, 1, ?6)
-             ON CONFLICT(owner_user_id, id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
-          )
-          .bind(r.id, driveOwnerUid, r.accountEmail, r.name, r.modifiedAt, now),
-      );
-    }
-    for (let i = 0; i < stmts.length; i += 60) {
-      await deps.db.batch(stmts.slice(i, i + 60));
-    }
-    if (removedIds.length > 0) {
-      await Promise.all([
-        deleteFtsDocKeys(deps.db, removedIds.flatMap((r) => [`drive:${driveOwnerUid}:${r.id}`, `drive:${r.id}`])).catch(() => {}),
-        recordTombstones(
-          deps.db,
-          removedIds.map((r) => ({ source: "drive", entityType: "file", entityId: `${driveOwnerUid}:${r.id}`, reason: "trashed_or_removed" })),
-        ).catch(() => {}),
-      ]);
-    }
-    if (upserts.length > 0) {
-      await upsertFtsDocs(
-        deps.db,
-        upserts.map((f) => ({ docKey: `drive:${driveOwnerUid}:${f.id}`, ownerUserId: driveOwnerUid, source: "drive", refId: f.id, container: f.accountEmail, author: "", ts: f.modifiedAt, title: f.name, body: `${f.name} ${f.mimeType} ${f.webViewLink || ""}`, link: f.webViewLink })),
-      ).catch(() => {});
-    }
-    const inserted = await recordChangeFeed(
-      deps.db,
-      upserts.slice(0, 100).map((f) => ({ ts: f.modifiedAt, ownerUserId: driveOwnerUid, source: "drive", kind: "file_modified", refId: f.id, container: f.accountEmail, actor: "", title: f.name, summary: f.mimeType, link: f.webViewLink, dedupeKey: `drive:${driveOwnerUid}:${f.id}:${f.modifiedAt}` })),
-    );
-    const directStatus = hitPageCap ? ("partial" as const) : ("complete" as const);
-    await updateSyncState(deps.db, driveStateKey, {
-      status: directStatus,
-      newestAt: newestAt || null,
-      cursorMeta: { changeTokens, seedTokens },
-      fetchedCount: upserts.length,
-      pagesFetched,
-      summary: { mode: "google_direct_oauth", accountsChecked: 1, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted, hitPageCap },
-      lastError: hitPageCap ? "Drive direct sync hit page cap" : null,
-    });
-    return { status: directStatus, mode: "google_direct_oauth", accountsChecked: 1, totalFiles: upserts.length, removedCount: removedIds.length, newestAt: newestAt || null, newCount: inserted };
-  }
-
-  const accts = await deps.composio.listConnectedAccounts("googledrive");
-  const driveOwnerUidFallback = deps.ownerUserId || WORKSPACE_USER_ID;
-  if (driveOwnerUidFallback !== WORKSPACE_USER_ID) {
-    await updateSyncState(deps.db, scopedSyncStateKey("drive", driveOwnerUidFallback), {
+  const direct = deps.googleDirect && await deps.googleDirect.hasDriveAccess().catch(() => false)
+    ? deps.googleDirect : null;
+  if (!direct && driveOwner !== WORKSPACE_USER_ID) {
+    await updateSyncState(deps.db, driveState, {
       status: "blocked",
       lastError: "Connect your own Google account on /connections to sync your private Drive.",
       preserveCursorOnError: true,
     });
     return { status: "blocked" as const, reason: "Connect Google Workspace on /connections" };
   }
-  const active = accts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "googledrive");
-  if (active.length === 0) {
-    await updateSyncState(deps.db, "drive", { status: "blocked", lastError: "No active Composio Google Drive account", preserveCursorOnError: true });
+  const accounts = direct
+    ? [{ id: `direct:${driveOwner}`, email: (await direct.getProfile().catch(() => null))?.emailAddress || driveOwner }]
+    : (await deps.composio.listConnectedAccounts("googledrive")).accounts
+        .filter(a => a.status === "ACTIVE" && a.toolkit === "googledrive")
+        .map(a => ({ id: String(a.id), email: String(a.userId) }));
+  if (accounts.length === 0) {
+    await updateSyncState(deps.db, driveState, { status: "blocked", lastError: "No active Composio Google Drive account", preserveCursorOnError: true });
     return { status: "blocked" as const, reason: "No active Composio Google Drive account" };
   }
 
   const now = new Date().toISOString();
-  const upserts: Array<{ id: string; accountEmail: string; name: string; mimeType: string; driveId: string | null; modifiedAt: string; webViewLink: string | null; trashed: boolean }> = [];
-  const removedIds: Array<{ id: string; accountEmail: string; name: string; modifiedAt: string }> = [];
-  const perAccount: Array<Record<string, unknown>> = [];
-  let anyPartial = false;
-  let totalPages = 0;
-  let newestAt = normalizeIsoUtc(prevMeta.newestAt || null) || "";
+  const seedQueries = { ...prevMeta.seedQueries };
   const safeKw = keyword.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-
-  await Promise.all(
-    active.map(async (acct) => {
-      const acctId = String(acct.id);
-      const email = String(acct.userId);
-      const token = changeTokens[acctId];
-      try {
-        if (token) {
-          let curTok: string | undefined = token;
-          let pages = 0;
-          let matched = 0;
-          let removed = 0;
-          let hitPageCap = false;
-          const maxChangePages = 8;
-          while (curTok && pages < maxChangePages) {
-            const qs = new URLSearchParams({
-              pageToken: curTok,
-              includeItemsFromAllDrives: "true",
-              supportsAllDrives: "true",
-              includeRemoved: "true",
-              pageSize: "200",
-              fields: "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,driveId,webViewLink,trashed))",
-            });
-            const resp = (await deps.composio.proxyExecute({
-              connectedAccountId: acctId,
-              endpoint: `https://www.googleapis.com/drive/v3/changes?${qs.toString()}`,
-              method: "GET",
-            })) as {
-              data?: {
-                newStartPageToken?: string;
-                nextPageToken?: string;
-                changes?: Array<{
-                  fileId?: string;
-                  removed?: boolean;
-                  file?: { id?: string; name?: string; mimeType?: string; modifiedTime?: string; driveId?: string; webViewLink?: string; trashed?: boolean };
-                }>;
-              };
-            };
-            pages++;
-            totalPages++;
-            for (const ch of resp?.data?.changes || []) {
-              const f = ch.file;
-              const fileId = String(f?.id || ch.fileId || "");
-              if (!fileId) continue;
-              const isDeleted = Boolean(ch.removed || f?.trashed);
-              const mod = normalizeIsoUtc(f?.modifiedTime || null) || now;
-              if (mod > newestAt) newestAt = mod;
-              if (isDeleted) {
-                removed++;
-                removedIds.push({ id: fileId, accountEmail: email, name: String(f?.name || fileId), modifiedAt: mod });
-                continue;
-              }
-              if (!f) continue;
-              matched++;
-              upserts.push({
-                id: fileId,
-                accountEmail: email,
-                name: String(f.name || fileId),
-                mimeType: String(f.mimeType || ""),
-                driveId: f.driveId || null,
-                modifiedAt: mod,
-                webViewLink: f.webViewLink || null,
-                trashed: false,
-              });
-            }
-            if (resp?.data?.newStartPageToken) {
-              changeTokens[acctId] = resp.data.newStartPageToken;
-              curTok = undefined;
-              break;
-            }
-            if (resp?.data?.nextPageToken) {
-              // Persist progress even if we hit maxChangePages so the next run continues forward
-              changeTokens[acctId] = resp.data.nextPageToken;
-              curTok = resp.data.nextPageToken;
-              if (pages >= maxChangePages) {
-                hitPageCap = true;
-                anyPartial = true;
-              }
-            } else {
-              break;
-            }
-          }
-          perAccount.push({ accountId: acctId, email, mode: "changes_api", pages, matched, removed, hitPageCap });
-        } else {
-          const tokResp = (await deps.composio.proxyExecute({
-            connectedAccountId: acctId,
-            endpoint: "https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true",
-            method: "GET",
-          })) as { data?: { startPageToken?: string } };
-          if (tokResp?.data?.startPageToken) changeTokens[acctId] = tokResp.data.startPageToken;
-          let seedPageTok: string | undefined;
-          let seeded = 0;
-          let seedPages = 0;
-          const maxSeedPages = 5;
-          while (seedPages < maxSeedPages) {
-            const listResp = (await deps.composio.proxyExecute({
-              connectedAccountId: acctId,
-              endpoint: `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
-                q: `(name contains '${safeKw}' or fullText contains '${safeKw}' or modifiedTime > '${new Date(Date.now() - 14 * 86400_000).toISOString()}') and trashed = false`,
-                pageSize: "200",
-                includeItemsFromAllDrives: "true",
-                supportsAllDrives: "true",
-                corpora: "allDrives",
-                fields: "nextPageToken,files(id,name,mimeType,modifiedTime,driveId,webViewLink)",
-                ...(seedPageTok ? { pageToken: seedPageTok } : {}),
-              }).toString()}`,
-              method: "GET",
-            })) as { data?: { files?: Array<Record<string, unknown>>; nextPageToken?: string } };
-            seedPages++;
-            totalPages++;
-            const files = listResp?.data?.files || [];
-            seeded += files.length;
-            for (const f of files) {
-              const mod = normalizeIsoUtc(String(f.modifiedTime || "")) || now;
-              if (mod > newestAt) newestAt = mod;
-              upserts.push({
-                id: String(f.id || ""),
-                accountEmail: email,
-                name: String(f.name || ""),
-                mimeType: String(f.mimeType || ""),
-                driveId: f.driveId ? String(f.driveId) : null,
-                modifiedAt: mod,
-                webViewLink: f.webViewLink ? String(f.webViewLink) : null,
-                trashed: false,
-              });
-            }
-            seedPageTok = listResp?.data?.nextPageToken;
-            if (!seedPageTok) break;
-          }
-          if (seedPageTok) anyPartial = true;
-          perAccount.push({ accountId: acctId, email, mode: "initial_seed_14d", pages: seedPages, filesSeeded: seeded, hasMore: Boolean(seedPageTok), tokenSaved: Boolean(changeTokens[acctId]) });
+  const pageSize = direct ? "500" : "200";
+  const perAccount: Array<Record<string, unknown>> = [];
+  const upserts: DriveUpdate[] = [];
+  const removedIds: DriveEventFile[] = [];
+  let totalPages = 0;
+  let anyPartial = false;
+  let newestAt = clampWatermarkIso(prevMeta.newestAt);
+  await Promise.all(accounts.map(async ({ id: accountId, email }) => {
+    const read = async (endpoint: string) => {
+      if (direct) return direct.api(endpoint);
+      const response = await deps.composio.proxyExecute({ connectedAccountId: accountId, endpoint, method: "GET" });
+      return (response as { data?: unknown })?.data;
+    };
+    const changes = new Map<string, DriveUpdate | DriveEventFile>();
+    const record = (file: DriveFile | undefined, fileId?: string, removed = false, time?: string) => {
+      const id = file?.id || fileId;
+      if (!id || (!file && !removed)) throw new Error("Incomplete Drive change");
+      const trashed = removed || file?.trashed;
+      const modifiedAt = normalizeIsoUtc((trashed ? time : null) || file?.modifiedTime || time) || now;
+      const base = { id, accountEmail: email, name: file?.name || id, modifiedAt };
+      changes.set(id, trashed ? base : {
+        ...base, mimeType: file?.mimeType || "", driveId: file?.driveId || null,
+        webViewLink: file?.webViewLink || null, trashed: false,
+      });
+    };
+    try {
+      let token = changeTokens[accountId];
+      let seedToken = seedTokens[accountId];
+      const seeding = !token || Boolean(seedToken);
+      let pages = 0;
+      let more = true;
+      if (seeding) {
+        if (!token) {
+          const start = await read("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true") as { startPageToken?: string };
+          if (!start?.startPageToken) throw new Error("Missing Drive start token");
+          token = start.startPageToken;
+          seedToken = "";
         }
-      } catch (e) {
-        anyPartial = true;
-        perAccount.push({ accountId: acctId, email, error: String(e) });
+        const since = (seedToken && prevMeta.seedSince) || new Date(Date.now() - 14 * 86400_000).toISOString();
+        const recent = `modifiedTime > '${since}'`;
+        const query = (seedToken && seedQueries[accountId]) ||
+          (direct ? `${recent} and trashed = false` : `(name contains '${safeKw}' or fullText contains '${safeKw}' or ${recent}) and trashed = false`);
+        while (more && pages < 5) {
+          const qs = new URLSearchParams({
+            q: query, pageSize, includeItemsFromAllDrives: "true", supportsAllDrives: "true", corpora: "allDrives",
+            fields: "incompleteSearch,nextPageToken,files(id,name,mimeType,modifiedTime,driveId,webViewLink)",
+            ...(seedToken ? { pageToken: seedToken } : {}),
+          });
+          const page = await read(`https://www.googleapis.com/drive/v3/files?${qs}`) as {
+            files?: DriveFile[]; nextPageToken?: string; incompleteSearch?: boolean;
+          };
+          if (page?.incompleteSearch || !Array.isArray(page?.files)) throw new Error("Incomplete Drive file listing");
+          if (page.nextPageToken && page.nextPageToken === seedToken) throw new Error("Drive listing stopped advancing");
+          for (const file of page.files) record(file);
+          pages++;
+          seedToken = page.nextPageToken || "";
+          more = Boolean(seedToken);
+        }
+        if (seedToken) {
+          seedTokens[accountId] = seedToken;
+          seedQueries[accountId] = query;
+        } else {
+          delete seedTokens[accountId];
+          delete seedQueries[accountId];
+        }
+      } else {
+        const maxPages = direct ? 5 : 8;
+        while (more && pages < maxPages) {
+          const qs = new URLSearchParams({
+            pageToken: token, pageSize, includeItemsFromAllDrives: "true", supportsAllDrives: "true", includeRemoved: "true",
+            fields: "newStartPageToken,nextPageToken,changes(fileId,time,removed,file(id,name,mimeType,modifiedTime,driveId,webViewLink,trashed))",
+          });
+          const page = await read(`https://www.googleapis.com/drive/v3/changes?${qs}`) as {
+            newStartPageToken?: string; nextPageToken?: string;
+            changes?: Array<{ fileId?: string; time?: string; removed?: boolean; file?: DriveFile }>;
+          };
+          if (!Array.isArray(page?.changes)) throw new Error("Incomplete Drive changes");
+          for (const change of page.changes) record(change.file, change.fileId, change.removed, change.time);
+          pages++;
+          more = !page.newStartPageToken;
+          const next = page.newStartPageToken || page.nextPageToken;
+          if (!next || (more && next === token)) throw new Error("Drive changes did not return a new cursor");
+          token = next;
+        }
       }
-    }),
-  );
+      // Apply only the final change for each file, including restores after a removal.
+      let removed = 0;
+      for (const file of changes.values()) {
+        newestAt = maxIsoTimestamp(newestAt, file.modifiedAt);
+        if ("mimeType" in file) upserts.push(file);
+        else {
+          removedIds.push(file);
+          removed++;
+        }
+      }
+      changeTokens[accountId] = token;
+      totalPages += pages;
+      if (more) anyPartial = true;
+      perAccount.push(seeding
+        ? { accountId, email, mode: "initial_seed_14d", pages, filesSeeded: changes.size, hasMore: more, tokenSaved: true }
+        : { accountId, email, mode: "changes_api", pages, matched: changes.size - removed, removed, hitPageCap: more });
+    } catch (error) {
+      if (direct) throw error;
+      anyPartial = true;
+      perAccount.push({ accountId, email, error: String(error) });
+    }
+  }));
 
-  const driveOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
+  const driveOwnerUid = driveOwner;
   const stmts: D1PreparedStatement[] = [];
   for (const f of upserts) {
     if (!f.id) continue;
@@ -1367,7 +1262,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         .prepare(
           `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-           ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
+           ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, name = excluded.name, mime_type = excluded.mime_type, drive_id = excluded.drive_id, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
         )
         .bind(f.id, driveOwnerUid, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
     );
@@ -1414,49 +1309,24 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         })),
     ).catch(() => {});
   }
-  const feedEvents: ChangeFeedEvent[] = [
-    ...upserts.slice(0, 120).map((f) => ({
-      ts: f.modifiedAt,
-      ownerUserId: driveOwnerUid,
-      source: "drive",
-      kind: "file_modified",
-      refId: f.id,
-      container: f.accountEmail,
-      actor: "",
-      title: f.name,
-      summary: f.mimeType,
-      link: f.webViewLink,
-      dedupeKey: `drive:${driveOwnerUid}:${f.id}:${f.modifiedAt}`,
-    })),
-    ...removedIds.slice(0, 80).map((r) => ({
-      ts: r.modifiedAt,
-      ownerUserId: driveOwnerUid,
-      source: "drive",
-      kind: "file_removed",
-      refId: r.id,
-      container: r.accountEmail,
-      actor: "",
-      title: r.name,
-      summary: "File trashed or removed",
-      dedupeKey: `drive:removed:${driveOwnerUid}:${r.id}:${r.modifiedAt}`,
-    })),
-  ];
-  const inserted = await recordChangeFeed(deps.db, feedEvents);
+  const inserted = await recordDriveEvents(deps.db, driveOwnerUid, upserts, removedIds);
 
   const status = anyPartial ? "partial" : "complete";
   await updateSyncState(deps.db, driveState, {
     status,
     newestAt: newestAt || null,
-    cursorMeta: { changeTokens },
+    cursorMeta: { changeTokens, seedTokens, seedQueries, seedSince: null },
     fetchedCount: upserts.length,
     pagesFetched: totalPages,
-    summary: { accountsChecked: active.length, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted, perAccount },
+    summary: { ...(direct ? { mode: "google_direct_oauth", hitPageCap: anyPartial } : {}), accountsChecked: accounts.length, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted, perAccount },
     lastError: anyPartial ? "one or more Drive accounts hit page cap or errored" : null,
     preserveCursorOnError: false,
   });
   return {
     status,
-    accountsChecked: active.length,
+    ...(direct ? { mode: "google_direct_oauth" } : {}),
+    accountsChecked: accounts.length,
+    feedInserted: inserted,
     totalFiles: upserts.length,
     removedCount: removedIds.length,
     pagesFetched: totalPages,

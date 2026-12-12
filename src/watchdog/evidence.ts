@@ -279,10 +279,7 @@ export async function incidentPage(
 ) {
   const rows = await db
     .prepare(
-      `SELECT i.*,
-    (SELECT actor FROM incident_events WHERE incident_id=i.incident_id AND action='claim' ORDER BY id DESC LIMIT 1) owner,
-    (SELECT MAX(recorded_ms) FROM incident_events WHERE incident_id=i.incident_id AND action='escalate') escalated,
-    COUNT(*) OVER() total
+      `SELECT i.*, COUNT(*) OVER() total
     FROM incidents i WHERE brand_id='zenith' AND (resolved_ms IS NOT NULL)=?1 AND (?2 IS NULL OR severity=?2)
     ORDER BY resolved_ms DESC, severity, last_seen_ms DESC, incident_id LIMIT 50 OFFSET ?3`,
     )
@@ -293,14 +290,10 @@ export async function incidentPage(
       url: string;
       check_code: string;
       severity: "critical" | "warning";
-      status: WatchdogIncidentView["status"];
       title: string;
       detail: string;
       opened_ms: number;
       last_seen_ms: number;
-      ack_by: string | null;
-      owner: string | null;
-      escalated: number | null;
       resolved_ms: number | null;
       total: number;
     }>();
@@ -310,15 +303,13 @@ export async function incidentPage(
     url: row.url,
     checkCode: row.check_code,
     severity: row.severity,
-    status: row.status,
+    status: row.resolved_ms === null ? "open" : "resolved",
     title: row.title,
     detail: row.detail,
     openedMs: row.opened_ms,
     openedPh: formatPhTime(row.opened_ms) || "",
     lastSeenPh: formatPhTime(row.last_seen_ms) || "",
-    ackBy: row.ack_by,
-    owner: row.owner,
-    escalatedPh: formatPhTime(row.escalated),
+    ackBy: null,
     resolvedPh: formatPhTime(row.resolved_ms),
   }));
   return { incidents, total: rows.results[0]?.total ?? 0 };

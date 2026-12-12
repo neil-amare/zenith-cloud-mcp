@@ -2218,13 +2218,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
 
           {scope === "personal" && (snap.notifications || []).length > 0 && (
             <div className="mt-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
-              <span className="text-xs font-semibold text-zinc-900">In-portal digests and reminders</span>
+              <span className="text-xs font-semibold text-zinc-900">Digests and sync updates</span>
               <ul className="mt-2 divide-y divide-zinc-100">
                 {snap.notifications.slice(0, 6).map((n) => (
                   <li key={n.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-xs">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant={n.kind === "escalation" ? "warning" : n.kind === "recovery" ? "success" : "secondary"} className="text-[10.5px]">{n.kind.replace("_", " ")}</Badge>
+                        <Badge variant={n.kind === "recovery" ? "success" : "secondary"} className="text-[10.5px]">{n.kind}</Badge>
                         <span className="font-medium text-zinc-900">{n.title}</span>
                         <span className="text-zinc-500">{n.createdPh}</span>
                       </div>

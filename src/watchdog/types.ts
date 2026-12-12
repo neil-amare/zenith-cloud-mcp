@@ -1,6 +1,6 @@
 export type ProbeVerdict = "pass" | "warn" | "fail" | "blocked" | "unknown";
 export type IncidentSeverity = "critical" | "warning";
-export type IncidentStatus = "open" | "acknowledged" | "resolved";
+export type IncidentStatus = "open" | "resolved";
 export type MigrationStage = "cms_only" | "discovered" | "mapped" | "parity_failed" | "ready" | "cut_over" | "verified";
 export type ParityState = "match" | "mismatch" | "not_applicable" | "unverified";
 

@@ -261,21 +261,20 @@ const LIVE_SOURCES: ReadonlyArray<{ source: string; name: string; icon: IconId; 
 /** Public freshness rows. Per-teammate sources collapse their per-user rows (`gmail:<uid>`) into the freshest one. */
 export function liveSources(states: SyncStateLite[], nowMs: number): LiveSourceView[] {
   return LIVE_SOURCES.map((def) => {
-    const rows = states.filter((s) => s.source === def.source || (def.perTeammate && s.source.startsWith(`${def.source}:`)));
-    const freshest = rows.reduce<SyncStateLite | undefined>(
-      (best, s) => (!best || Date.parse(s.lastSyncAt || "") > Date.parse(best.lastSyncAt || "") ? s : best),
-      undefined,
-    );
+    const personal = def.perTeammate ? states.filter(s => s.source.startsWith(`${def.source}:`)) : [];
+    const rows = personal.length ? personal : states.filter(s => s.source === def.source);
+    const freshest = rows.reduce<SyncStateLite | undefined>((best, row) => {
+      const time = Date.parse(row.lastSyncAt || "");
+      if (!Number.isFinite(time) || time > nowMs) return best;
+      return !best || time > Date.parse(best.lastSyncAt || "") ? row : best;
+    }, undefined);
     const ph = freshest?.lastSyncAt ? formatPhTime(freshest.lastSyncAt) : null;
-    const ageMin = freshest?.lastSyncAt && Number.isFinite(Date.parse(freshest.lastSyncAt))
-      ? Math.max(0, Math.round((nowMs - Date.parse(freshest.lastSyncAt)) / 60_000))
-      : null;
-    const isLive = Boolean(freshest && syncIsCurrent({ source: def.source, status: freshest.status, ageMinutes: ageMin }));
+    const isLive = freshest && syncIsCurrent({ ...freshest, source: def.source, nowMs, ageMinutes: null });
     return {
       source: def.source,
       name: def.name,
       icon: def.icon,
-      status: !freshest ? "missing" : isLive ? "complete" : "partial",
+      status: !rows.length ? "missing" : isLive ? "complete" : "partial",
       fetched: def.perTeammate ? null : freshest?.fetchedCount ?? null,
       expected: def.perTeammate ? null : freshest?.expectedCount ?? null,
       perTeammate: Boolean(def.perTeammate),
