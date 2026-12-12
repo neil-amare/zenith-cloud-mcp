@@ -349,6 +349,12 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(parsed.onlyNoDate).toBe(true);
     expect(parsed.text).toBe("lp-1");
 
+    const quoted = parseNaturalMonitorQuery('owner:"Mika Santos" status:"In Progress" overdue');
+    expect(quoted.owner).toBe("mika santos");
+    expect(quoted.status).toBe("in progress");
+    expect(quoted.onlyOverdue).toBe(true);
+    expect(quoted.text).toBe("");
+
     const grouped = buildTopicGroups([
       { itemKey: "ask:1", kind: "ask", source: "pumble", title: "Can we publish lp-1 today?", container: "#campaigns", owner: "Ana", status: "open", atPh: "", link: null, isPrivate: false },
       { itemKey: "camp:1", kind: "campaign", source: "cms", title: "Campaign lp-1", explicitSlug: "lp-1", owner: "CMS", status: "Running", atPh: "", link: "https://promo.tryzenith.ph/lp-1/", isPrivate: false },
@@ -401,6 +407,26 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const sharedSnap = await buildMonitorSnapshot(db, "u1", { scope: "shared", nowMs: now });
     expect(sharedSnap.prefs.lang).toBe("en");
     expect(sharedSnap.prefs.digestOptIn).toBe(false);
+    expect(sharedSnap.identityStatus.note).toBeNull();
+
+    // Unknown Monday ID on a task must NOT match by name when user has no confirmed Monday link; report as unconfirmed instead
+    const cols = JSON.stringify([{ id: "status", title: "Status", type: "status" }, { id: "owner", title: "Owner", type: "people" }, { id: "due", title: "Due Date", type: "date" }]);
+    sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES ('b_u', 'Board U', 'active', 'public', ?, ?)").run(cols, nowIso);
+    sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, updated_at, columns_json, captured_at) VALUES ('t_unconf', 'b_u', 'Needs confirm', 'G', ?, ?, ?)").run(
+      nowIso,
+      JSON.stringify({ status: "In Progress", owner: "Test User", due: "2026-12-10", __peopleByCol: { owner: ["99999"] } }),
+      nowIso,
+    );
+    const unconfSnap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: now });
+    expect(unconfSnap.tasks).toHaveLength(0);
+    expect(unconfSnap.identityStatus.mondayLinked).toBe(false);
+    expect(unconfSnap.identityStatus.unconfirmedTasksCount).toBe(1);
+    expect(unconfSnap.identityStatus.note).toContain("unconfirmed Monday ID");
+
+    // Quoted status + overdue filter works on tasks and recap
+    const filtered = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", query: 'status:"In Progress" overdue', nowMs: now });
+    expect(filtered.tasks.map((t) => t.id)).toEqual(["t_unconf"]);
+    expect(filtered.safeRecap.text).toContain("Needs confirm");
   });
 
   it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {

@@ -1,3 +1,4 @@
+import { siteCheckRequest } from "./siteChecks.js";
 import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
 import { revokeIdentityLink, upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
 import {
@@ -778,6 +779,16 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         .bind(itemKey, String(body?.topicId || "").trim().slice(0, 100), body?.split ? 1 : 0, user.email, now)
         .run();
       return Response.json({ ok: true, itemKey, split: Boolean(body?.split) });
+    }
+
+    if (url.pathname === "/api/site-evidence") {
+      if (request.method !== "GET" && isCrossOriginPost(request, this.env.ISSUER)) return Response.json({error:"Invalid origin"}, {status:403});
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({error:"Sign in again"}, {status:401});
+      if (!this.env.WATCHDOG) return Response.json({error:"Website checks unavailable"}, {status:503});
+      const response = await siteCheckRequest(request, this.env.WATCHDOG, this.env.BROWSER, user);
+      if (request.method === "POST") await logAudit(this.env.DB, user.email, "watchdog","site_evidence",response.ok,0,{status:response.status});
+      return response;
     }
 
     if (url.pathname === "/monitor/site-health/verify" && request.method === "POST") {
@@ -1828,13 +1839,17 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const expMs = Date.now() + (tok.expires_in ?? 3600) * 1000;
       // Verify actual Google account email from Gmail profile before saving
       let verifiedEmail = pending.email;
+      let providerVerified = false;
       try {
         const profRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
           headers: { Authorization: `Bearer ${tok.access_token}`, Accept: "application/json" },
         });
         if (profRes.ok) {
           const prof = (await profRes.json()) as { emailAddress?: string };
-          if (prof.emailAddress) verifiedEmail = prof.emailAddress;
+          if (prof.emailAddress) {
+            verifiedEmail = prof.emailAddress;
+            providerVerified = true;
+          }
         }
       } catch {}
       await putCredential(
@@ -1853,14 +1868,16 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         new Date(expMs).toISOString(),
         pending.userId,
       );
-      await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail });
-      await upsertVerifiedIdentityLink(this.env.DB, {
-        userId: pending.userId,
-        service: "google",
-        externalId: verifiedEmail,
-        externalEmail: verifiedEmail,
-        verifiedBy: "provider_api",
-      });
+      await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail, providerVerified });
+      if (providerVerified) {
+        await upsertVerifiedIdentityLink(this.env.DB, {
+          userId: pending.userId,
+          service: "google",
+          externalId: verifiedEmail,
+          externalEmail: verifiedEmail,
+          verifiedBy: "provider_api",
+        });
+      }
       return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace as ${verifiedEmail}`)}`, 302);
     }
 

@@ -1,8 +1,14 @@
 import { z } from "zod";
-import type { SiteHealthSummary } from "../../watchdog/types.js";
+import type { BrowserReport, PageEvidence, ReviewDecision, WatchdogIncidentView, SiteHealthSummary } from "../../watchdog/types.js";
 import type { ToolRegistrar } from "./registrar.js";
 
 export interface WatchdogRpc {
+  pageEvidence(target: string): Promise<PageEvidence | null>;
+  checkoutRoute(target: string, index: number): Promise<{url:string; checkout:string} | null>;
+  saveBrowserCheck(target: string, report: BrowserReport): Promise<{ok:boolean}>;
+  migrationReview(id: string, decision: ReviewDecision, evidence: string, actor: string, previousId: number): Promise<{ok:boolean}>;
+  listIncidents(resolved: boolean, offset: number, severity?: "critical" | "warning"): Promise<{incidents:WatchdogIncidentView[]; total:number}>;
+  incidentAction(id: string, action: "claim" | "escalate", actor: string): Promise<{ok:boolean}>;
   getSiteHealth(opts?: { forceRebuild?: boolean }): Promise<SiteHealthSummary>;
   checkTargetNow(targetIdOrUrl: string): Promise<{ ok: boolean; target?: unknown; result?: unknown; error?: string }>;
   runPrioritySweep(limit?: number): Promise<{ inventory: { targetsUpserted: number; pairsUpserted: number }; checked: number; summary: SiteHealthSummary }>;
@@ -48,6 +54,7 @@ export function registerSiteHealthTools(
           totalPairs: sum.migrations.totalPairs,
           pairedCount: sum.migrations.pairedCount,
           cmsOnlyCount: sum.migrations.cmsOnlyCount,
+          readyCount: sum.migrations.readyCount,
           readyOrVerified: sum.migrations.readyOrVerified,
           cutOver: sum.migrations.cutOver,
         },
@@ -100,7 +107,7 @@ export function registerSiteHealthTools(
     "watchdog",
     "Get live WordPress-to-Zenith CMS migration parity across paired landing pages, including TTFB speed comparison, tracking parity, checkout parity, and readiness stage.",
     {
-      stage: z.enum(["discovered", "mapped", "parity_failed", "ready", "cut_over", "verified"]).optional(),
+      stage: z.enum(["cms_only", "discovered", "mapped", "parity_failed", "ready", "cut_over", "verified"]).optional(),
     },
     async ({ stage }) => {
       const sum = await requireWatchdog().getSiteHealth();
@@ -108,7 +115,8 @@ export function registerSiteHealthTools(
       return {
         generatedAtPH: sum.generatedAtPh,
         totalPairs: sum.migrations.totalPairs,
-        readyOrVerified: sum.migrations.readyOrVerified,
+        readyCount: sum.migrations.readyCount,
+          readyOrVerified: sum.migrations.readyOrVerified,
         cutOver: sum.migrations.cutOver,
         performance: sum.performance,
         pairs,
@@ -118,27 +126,32 @@ export function registerSiteHealthTools(
   );
 
   reg(
+    "zenith_page_evidence",
+    "watchdog",
+    "Show seven days of server response samples by Manila date and cache status, browser checkout evidence and migration decisions for a monitored target.",
+    { target: z.string().min(1).describe("Target ID from zenith_site_health, for example cms:lp-1") },
+    async ({ target }) => (await requireWatchdog().pageEvidence(target)) ?? {error: "Page has no recorded checks"},
+    true,
+  );
+
+  reg(
     "zenith_incidents",
     "watchdog",
     "List active production site health incidents (broken pages, checkout link mismatches, missing tracking, slow TTFB) detected by Zenith Watchdog.",
     {
       severity: z.enum(["critical", "warning"]).optional(),
+      resolved: z.boolean().optional(),
+      offset: z.number().int().min(0).optional(),
     },
-    async ({ severity }) => {
-      const sum = await requireWatchdog().getSiteHealth();
-      const list = severity ? sum.incidents.filter((i) => i.severity === severity) : sum.incidents;
-      const totalCount =
-        severity === "critical"
-          ? sum.counts.criticalIncidents
-          : severity === "warning"
-            ? Math.max(0, sum.counts.openIncidents - sum.counts.criticalIncidents)
-            : sum.counts.openIncidents;
+    async ({ severity, resolved, offset }) => {
+      const start = offset ?? 0;
+      const page = await requireWatchdog().listIncidents(Boolean(resolved), start, severity);
       return {
-        generatedAtPH: sum.generatedAtPh,
-        count: totalCount,
-        shown: list.length,
-        truncated: totalCount > list.length,
-        incidents: list,
+        generatedAtPH: (await requireWatchdog().getSiteHealth()).generatedAtPh,
+        count: page.total,
+        shown: page.incidents.length,
+        truncated: start + page.incidents.length < page.total,
+        incidents: page.incidents,
       };
     },
     true,

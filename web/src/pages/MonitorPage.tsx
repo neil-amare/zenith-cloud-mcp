@@ -2425,7 +2425,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const initTabRaw = initParams.get("tab") || "asks";
   const initTab: MonitorTab = (VALID_TABS as readonly string[]).includes(initTabRaw) ? (initTabRaw as MonitorTab) : "asks";
   const initCatRaw = initParams.get("cat") || "all";
-  const initCat: CategoryFilter = initCatRaw !== "all" && VALID_CATS.has(initCatRaw) ? (initCatRaw as MonitorCategory) : "all";
+  const roleDefaultCat = (rv: string | undefined): CategoryFilter => {
+    if (rv === "marketing") return "campaigns";
+    if (rv === "design") return "landing_pages";
+    if (rv === "engineering") return "engineering";
+    return "all";
+  };
+  const initCat: CategoryFilter = initCatRaw !== "all" && VALID_CATS.has(initCatRaw) ? (initCatRaw as MonitorCategory) : roleDefaultCat(data.snapshot.prefs?.roleView);
   const initQ = data.snapshot.query || initParams.get("q") || "";
 
   const [snap, setSnap] = React.useState<MonitorSnapshot>(data.snapshot);
@@ -2550,6 +2556,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
         setDigestOptIn(next.prefs.digestOptIn);
         setQuietStartPh(next.prefs.quietStartPh);
         setQuietEndPh(next.prefs.quietEndPh);
+        if (category === "all" && next.prefs.roleView !== "all") {
+          setCategory(roleDefaultCat(next.prefs.roleView));
+        }
       }
       setLastCheckedMs(Date.now());
       setRefreshError(null);
@@ -2996,6 +3005,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   {snap.todayPh && <Badge variant="outline">Since Manila midnight</Badge>}
                 </div>
                 <p className="text-[13.5px] leading-6 text-zinc-700">{snap.todaySummary}</p>
+                {snap.scope === "personal" && snap.identityStatus?.note && (
+                  <p className="text-xs text-amber-800">
+                    {snap.identityStatus.note}{" "}
+                    <a href="/connections" className="underline hover:text-amber-950">Open Connections</a>
+                  </p>
+                )}
                 {snap.scope === "shared" && snap.counts.privateHiddenCount > 0 && (
                   <p className="text-xs text-zinc-600">
                     {snap.counts.privateHiddenCount} private item{snap.counts.privateHiddenCount === 1 ? "" : "s"} hidden from this shared view. Switch to My work to review them.

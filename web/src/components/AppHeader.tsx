@@ -17,7 +17,7 @@ import {
 import { copyText } from "@/lib/copy";
 import { cn } from "@/lib/utils";
 
-type ActivePage = "setup" | "monitor" | "site-health" | "page-speed" | "benchmarks" | "connections";
+type ActivePage = "setup" | "monitor" | "site-health" | "page-speed" | "migration" | "benchmarks" | "connections";
 
 const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
 
@@ -170,6 +170,11 @@ function GuestMenu({ active }: { active: ActivePage }) {
 
 export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: ActivePage; user: PortalUser | null; mcpUrl: string }) {
   const isZenith = brand.toLowerCase() === "zenith";
+  const isMigrationView =
+    active === "page-speed" &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("view") === "migration";
+  const effectiveActive: ActivePage | "migration" = isMigrationView ? "migration" : active;
   return (
     <header className="sticky top-0 z-40 border-b border-zinc-200/80 bg-white/90 backdrop-blur-md supports-[backdrop-filter]:bg-white/75">
       <div className="shell flex h-14 min-w-0 items-center justify-between gap-3">
@@ -187,7 +192,7 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
 
         <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5">
           {NAV.map(({ href, page, label }) => (
-            <NavLink key={page} href={href} active={page === "migration" ? false : active === page} className="hidden lg:inline-flex">
+            <NavLink key={page} href={href} active={effectiveActive === page} className="hidden lg:inline-flex">
               {label}
             </NavLink>
           ))}
@@ -199,15 +204,18 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
               <NavLink href="/site-health" active={active === "site-health"} className="lg:hidden">
                 Website
               </NavLink>
-              <NavLink href="/page-speed" active={active === "page-speed"} className="hidden sm:inline-flex lg:hidden">
+              <NavLink href="/page-speed" active={effectiveActive === "page-speed"} className="hidden sm:inline-flex lg:hidden">
                 Speed
+              </NavLink>
+              <NavLink href="/page-speed?view=migration" active={effectiveActive === "migration"} className="hidden sm:inline-flex lg:hidden">
+                Migration
               </NavLink>
               <NavLink href="/connections" active={active === "connections"} className="hidden md:inline-flex">
                 Connected apps
               </NavLink>
               <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
               <form id="logoutForm" method="POST" action="/logout" hidden />
-              <AccountMenu user={user} active={active} mcpUrl={mcpUrl} />
+              <AccountMenu user={user} active={effectiveActive} mcpUrl={mcpUrl} />
             </>
           ) : (
             <>
@@ -218,7 +226,7 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
               <Button asChild size="sm" className={cn("ml-1.5", FOCUS)}>
                 <a href="/signup">Create account</a>
               </Button>
-              <GuestMenu active={active} />
+              <GuestMenu active={effectiveActive} />
             </>
           )}
         </nav>

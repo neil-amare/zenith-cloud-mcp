@@ -251,6 +251,13 @@ export interface MonitorSnapshot {
   ownerWorkload: MonitorOwnerLoad[];
   topicGroups: MonitorTopicGroup[];
   prefs: MonitorUserPrefs;
+  identityStatus: {
+    mondayLinked: boolean;
+    pumbleLinked: boolean;
+    googleLinked: boolean;
+    unconfirmedTasksCount: number;
+    note: string | null;
+  };
   quietHoursActive: boolean;
   safeRecap: { audience: string; includedPrivateCount: number; text: string };
   savedViews: MonitorSavedView[];
@@ -425,7 +432,7 @@ function matchesVerifiedMention(identity: VerifiedActorIdentity, text: string | 
     if (email && lower.includes(email)) return true;
   }
   for (const full of identity.exactFullNames) {
-    if (full && lower.includes(`@${full}`)) return true;
+    if (full && !identity.ambiguousFullNames.has(full) && lower.includes(`@${full}`)) return true;
   }
   return false;
 }
@@ -916,6 +923,7 @@ export async function buildMonitorSnapshot(
       } as MonitorTaskView,
     };
   });
+  let unconfirmedTasksCount = 0;
   const scopedParsedTasks = scope === "personal"
     ? rawParsedTasks.filter(({ assigneeIds, workspaceId, view }) => {
         const wsIds = workspaceId ? identity.mondayByWorkspace.get(workspaceId) : undefined;
@@ -925,15 +933,17 @@ export async function buildMonitorSnapshot(
           ? new Set<string>([...(wsIds || []), ...(defaultIds || [])])
           : identity.mondayExternalIds;
         if (assigneeIds.length > 0) {
-          // When stable Monday assignee IDs exist, never let display-name matching override a conflicting ID
+          // When stable Monday assignee IDs exist, NEVER fall back to display name
           if (actorMonIds.size > 0) {
             return assigneeIds.some((id) => actorMonIds.has(id));
           }
-          // If board workspace is known and actor only has links in OTHER workspaces, do not fall through to name match
-          if (workspaceId && identity.mondayExternalIds.size > 0) return false;
-          // Actor has no confirmed Monday ID yet: reject if all assignee IDs belong to other confirmed accounts
-          if (assigneeIds.every((id) => identity.otherConfirmedMondayIds.has(id))) return false;
+          // Source has a stable ID but this user has no confirmed Monday ID in this workspace
+          if (matchesVerifiedNameOrEmail(identity, view.owner) && !assigneeIds.every((id) => identity.otherConfirmedMondayIds.has(id))) {
+            unconfirmedTasksCount++;
+          }
+          return false;
         }
+        // Legacy rows without stable IDs: allow exact email always, or unique unambiguous full name
         return matchesVerifiedNameOrEmail(identity, view.owner);
       })
     : rawParsedTasks;
@@ -1265,6 +1275,21 @@ export async function buildMonitorSnapshot(
     activeCampaigns: campaigns,
   });
   const quietHoursActive = isWithinQuietHoursPh(nowMs, prefs.quietStartPh, prefs.quietEndPh);
+  const hasGoogleLink = (identityLinksRes.results || []).some((l) => l.user_id === actorUserId && l.service === "google");
+  const identityStatus = scope === "personal"
+    ? {
+        mondayLinked: identity.mondayExternalIds.size > 0,
+        pumbleLinked: identity.pumbleExternalIds.size > 0,
+        googleLinked: hasGoogleLink,
+        unconfirmedTasksCount,
+        note:
+          identity.mondayExternalIds.size === 0
+            ? (unconfirmedTasksCount > 0
+                ? `${unconfirmedTasksCount} Monday task${unconfirmedTasksCount === 1 ? "" : "s"} match your name but carry an unconfirmed Monday ID. Connect Monday on /connections to confirm your ID.`
+                : "Your Monday account ID is not confirmed yet. Connect Monday on /connections so assigned tasks match by verified ID.")
+            : null,
+      }
+    : { mondayLinked: false, pumbleLinked: false, googleLinked: false, unconfirmedTasksCount: 0, note: null };
 
   return {
     generatedAt: new Date(nowMs).toISOString(),
@@ -1315,6 +1340,7 @@ export async function buildMonitorSnapshot(
     ownerWorkload,
     topicGroups,
     prefs,
+    identityStatus,
     quietHoursActive,
     safeRecap,
     savedViews,

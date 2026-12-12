@@ -48,6 +48,9 @@ export interface WatchdogIncidentView {
   openedPh: string;
   lastSeenPh: string;
   ackBy: string | null;
+  owner?: string | null;
+  escalatedPh?: string | null;
+  resolvedPh?: string | null;
 }
 
 export interface WatchdogTargetHealthView {
@@ -70,6 +73,9 @@ export interface WatchdogTargetHealthView {
   trackingEvidence?: "markup_tags" | "none" | "not_applicable";
   checkedPh: string | null;
   checkedLabel: string | null;
+  stale?: boolean;
+  duePh?: string | null;
+  inventoryChecked?: boolean;
   checks: ProbeCheckItem[];
 }
 
@@ -97,6 +103,8 @@ export interface MigrationPairView {
   trackingParity: boolean;
   checkoutParity: boolean;
   notes: string;
+  review?: ReviewRecord;
+  reviewEligible?: boolean;
 }
 
 export interface SiteHealthSummary {
@@ -139,4 +147,53 @@ export interface SiteHealthSummary {
     cutOver: number;
     pairs: MigrationPairView[];
   };
+}
+
+export type ReviewDecision = "hold" | "approved" | "switched" | "verified";
+export interface ReviewRecord {
+  decision: ReviewDecision;
+  reviewer: string;
+  evidence: string;
+  reviewedPh: string;
+  id: number;
+}
+
+export interface SpeedSample {
+  dayPh: string;
+  count: number;
+  medianMs: number;
+  cache: string;
+}
+
+export interface CheckoutExpectation {
+  offer: string;
+  quantity: number;
+  price: number;
+  currency: "PHP";
+}
+
+export interface BrowserReport {
+  checkedPh: string;
+  device: "mobile" | "desktop";
+  pageMs: number;
+  checkoutPath: string;
+  linkKey: string;
+  status: number | null;
+  formVisible: boolean;
+  expected: CheckoutExpectation;
+  offerVisible: boolean;
+  priceVisible: boolean;
+  quantityVisible: boolean;
+  trackingRequest: boolean;
+  redirected: boolean;
+}
+
+export interface PageEvidence {
+  url: string;
+  days: SpeedSample[];
+  samples: number;
+  excluded: number;
+  checkoutPaths: string[];
+  browser: BrowserReport[];
+  reviews: ReviewRecord[];
 }

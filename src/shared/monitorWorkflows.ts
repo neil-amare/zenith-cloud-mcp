@@ -61,12 +61,12 @@ export function parseNaturalMonitorQuery(raw: string): ParsedMonitorQuery {
     tokensApplied.push(`source:${source}`);
     return " ";
   });
-  rest = rest.replace(/\b(?:owner|assignee):("[^"]+"|[^\s]+)\b/gi, (_, val: string) => {
+  rest = rest.replace(/(?:^|\s)(?:owner|assignee):("[^"]+"|[^\s]+)(?=\s|$)/gi, (_, val: string) => {
     owner = val.replace(/^"|"$/g, "").trim().toLowerCase();
     tokensApplied.push(`owner:${owner}`);
     return " ";
   });
-  rest = rest.replace(/\bstatus:("[^"]+"|[^\s]+)\b/gi, (_, val: string) => {
+  rest = rest.replace(/(?:^|\s)status:("[^"]+"|[^\s]+)(?=\s|$)/gi, (_, val: string) => {
     status = val.replace(/^"|"$/g, "").trim().toLowerCase();
     tokensApplied.push(`status:${status}`);
     return " ";

@@ -330,6 +330,7 @@ function monitor(empty: boolean): PortalData {
         ],
     topicGroups: [],
     prefs: { roleView: "all", lang: "en", digestOptIn: false, digestChannel: "none", quietStartPh: "21:00", quietEndPh: "08:00" },
+    identityStatus: { mondayLinked: true, pumbleLinked: true, googleLinked: false, unconfirmedTasksCount: 0, note: null },
     quietHoursActive: false,
     safeRecap: { audience: "Shared team (meeting-safe)", includedPrivateCount: 0, text: "Zenith Team Shift Recap" },
     savedViews: [],

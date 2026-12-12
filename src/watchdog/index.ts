@@ -1,3 +1,5 @@
+import { applyReview, checkoutSource, incidentPage, latestReviews, readPageEvidence, recordReview } from "./evidence.js";
+import type { BrowserReport, ReviewDecision } from "./types.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
 import { safeJsonParse, shortStableHash } from "../shared/intelligence.js";
@@ -275,7 +277,11 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
              url = excluded.url,
              priority = excluded.priority,
              interval_s = excluded.interval_s,
-             next_due_ms = MIN(targets.next_due_ms, excluded.updated_ms + excluded.interval_s * 1000),
+             next_due_ms = CASE WHEN excluded.interval_s < targets.interval_s OR excluded.url <> targets.url
+               THEN MIN(targets.next_due_ms, excluded.updated_ms)
+               ELSE MIN(targets.next_due_ms, COALESCE(
+                 (SELECT checked_ms FROM target_health WHERE target_id=targets.target_id) + excluded.interval_s * 1000,
+                 excluded.updated_ms)) END,
              campaign_slug = excluded.campaign_slug,
              enabled = 1,
              updated_ms = excluded.updated_ms`,
@@ -370,7 +376,7 @@ async function recordProbeOutcome(
   const consPass = isPass ? (prev?.consecutive_passes || 0) + 1 : 0;
   const brokenCheckoutCount = out.checks.filter((c) => c.code === "checkout_link_mismatch" || c.code === "missing_checkout_cta").length;
   const trackingCheck = out.checks.find((c) => c.code === "tracking_tags");
-  const trackingOk = trackingCheck ? trackingCheck.verdict === "pass" : true;
+  const trackingOk = target.kind !== "landing_page" || trackingCheck?.verdict === "pass";
   const nextDueMs = nowMs + target.interval_s * 1000;
 
   const stmts: D1PreparedStatement[] = [
@@ -540,8 +546,8 @@ export function evaluateMigrationPair(args: {
         const path = u.pathname.replace(/\/+$/, "").toLowerCase();
         bases.add(`${host}${path}`);
         const entries = [...u.searchParams.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
-        const qs = entries.length ? `?${entries.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
-        exact.add(`${host}${path}${qs}`);
+        const qs = new URLSearchParams(entries).toString();
+        exact.add(`${u.origin}${u.pathname.replace(/\/+$/, "")}?${qs}`);
       } catch {
         const clean = raw.trim().toLowerCase();
         if (clean) {
@@ -619,6 +625,8 @@ export function evaluateMigrationPair(args: {
       speedNote = "Excluded: stale or missing check timestamp";
     } else if (wp.verdict !== "pass" || cms.verdict !== "pass") {
       speedNote = "Excluded: one side did not pass";
+    } else if (!wp.finalUrl || !cms.finalUrl) {
+      speedNote = "Excluded: missing destination";
     } else if (cmsRedirected || wpRedirected) {
       speedNote = cmsRedirected ? `Excluded: CMS redirected to ${cmsFinalUrl}` : `Excluded: WordPress redirected to ${wp.finalUrl}`;
     } else if (!knownCaches.has(wpCache) || !knownCaches.has(cmsCache)) {
@@ -736,7 +744,7 @@ async function refreshMigrationMetrics(env: WatchdogEnv): Promise<void> {
 
 export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSummary> {
   const nowMs = Date.now();
-  const [targetsRes, healthRes, incRes, incCountsRes, pairsRes] = await Promise.all([
+  const [targetsRes, healthRes, incRes, incCountsRes, pairsRes, reviews] = await Promise.all([
     env.HEALTH_DB.prepare("SELECT * FROM targets WHERE brand_id = 'zenith' AND enabled = 1 ORDER BY priority ASC, slug ASC").all<WatchdogTargetRow>(),
     env.HEALTH_DB.prepare("SELECT * FROM target_health").all<{
       target_id: string;
@@ -780,6 +788,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       checkout_parity: number;
       notes: string;
     }>(),
+    latestReviews(env.HEALTH_DB),
   ]);
 
   const healthById = new Map((healthRes.results || []).map((h) => [h.target_id, h]));
@@ -803,7 +812,8 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
     const h = healthById.get(t.target_id);
     const verdict: ProbeVerdict = h?.verdict || "unknown";
     const staleLimitMs = Math.max(t.interval_s * 2 * 1000, 15 * 60_000);
-    if (h && nowMs - h.checked_ms > staleLimitMs) staleTargets++;
+    const stale = Boolean(h && nowMs - h.checked_ms > staleLimitMs);
+    if (stale) staleTargets++;
     if (!h) unchecked++;
     else if (verdict === "pass") passing++;
     else if (verdict === "warn") warning++;
@@ -813,7 +823,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
 
     if (h) {
       if (h.checked_ms > newestCheckedMs) newestCheckedMs = h.checked_ms;
-      if (h.ttfb_ms > 0) {
+      if (h.ttfb_ms > 0 && t.kind === "landing_page" && h.verdict === "pass" && !stale) {
         if (t.source === "cms") cmsTtfbs.push(h.ttfb_ms);
         else if (t.source === "wordpress") wpTtfbs.push(h.ttfb_ms);
       }
@@ -844,7 +854,10 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       redirected,
       checkoutLinksCount: h?.checkout_links_count ?? 0,
       brokenCheckoutCount: h?.broken_checkout_count ?? 0,
-      trackingOk: h ? h.tracking_ok === 1 : true,
+      stale,
+      duePh: formatPhTime(t.next_due_ms),
+      inventoryChecked: sumParsed.checks?.some(c => c.code === "checkout_links_ok") ?? false,
+      trackingOk: h?.tracking_ok === 1,
       trackingEvidence: t.kind !== "landing_page" ? "not_applicable" : h && h.tracking_ok === 1 ? "markup_tags" : "none",
       checkedPh: h ? formatPhTime(h.checked_ms) : null,
       checkedLabel: h ? formatRelativeAge(h.checked_ms, nowMs) : null,
@@ -885,7 +898,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       wp: wpH ? { ...wpH, finalUrl: wpSum?.finalUrl, checkoutLinks: wpSum?.checkoutLinks } : undefined,
       cms: cmsH ? { ...cmsH, finalUrl: cmsSum?.finalUrl, checkoutLinks: cmsSum?.checkoutLinks } : undefined,
     });
-    return {
+    return applyReview({
       pairId: p.pair_id,
       slug: p.slug,
       wpUrl: p.wp_url,
@@ -905,10 +918,15 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       checkoutState: ev.checkoutState,
       trackingState: ev.trackingState,
       stage: ev.stage,
+      reviewEligible: wpH?.verdict === "pass" && cmsH?.verdict === "pass" &&
+        wpH.checkout_links_count > 0 && cmsH.checkout_links_count > 0 &&
+        ev.checkoutState === "match" && ev.trackingState === "match" &&
+        !ev.cmsRedirected && Boolean(wpSum?.finalUrl && cmsSum?.finalUrl) &&
+        wpSum?.finalUrl?.replace(/\/+$/, "") === p.wp_url.replace(/\/+$/, ""),
       trackingParity: ev.trackingState === "match",
       checkoutParity: ev.checkoutState === "match",
-      notes: ev.notes || p.notes,
-    };
+      notes: ev.notes,
+    }, reviews.get(p.pair_id), nowMs);
   });
 
   // Exact unrounded paired comparison using ONLY comparable pairs (zero redirects, same cache class, <= 600s apart)
@@ -930,7 +948,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
   const summary: SiteHealthSummary = {
     generatedAt: new Date(nowMs).toISOString(),
     generatedAtPh: formatPhTime(nowMs) || "",
-    stale: newestCheckedMs === 0 || staleTargets > 0,
+    stale: newestCheckedMs === 0 || staleTargets > 0 || unchecked > 0,
     counts: {
       totalTargets: targets.length,
       checkedTargets: targets.length - unchecked,
@@ -963,7 +981,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       cmsOnlyCount: pairs.filter((p) => !p.wpUrl).length,
       readyCount: pairs.filter((p) => p.stage === "ready").length,
       readyOrVerified: pairs.filter((p) => p.stage === "ready" || p.stage === "verified" || p.stage === "cut_over").length,
-      cutOver: pairs.filter((p) => p.stage === "cut_over").length,
+      cutOver: pairs.filter((p) => p.stage === "cut_over" || p.stage === "verified").length,
       pairs,
     },
   };
@@ -1029,7 +1047,7 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
     for (const msg of batch.messages) {
       try {
         const target = await this.env.HEALTH_DB
-          .prepare("SELECT * FROM targets WHERE target_id = ?1")
+          .prepare("SELECT * FROM targets WHERE target_id = ?1 AND enabled=1")
           .bind(msg.body.targetId)
           .first<WatchdogTargetRow>();
         if (!target) {
@@ -1072,13 +1090,13 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
   // On-demand immediate live probe of a single target or URL (called by Verify Now button or MCP tool)
   async checkTargetNow(targetIdOrUrl: string): Promise<{ ok: boolean; target?: WatchdogTargetRow; result?: LiveProbeOutput; error?: string }> {
     let target = await this.env.HEALTH_DB
-      .prepare("SELECT * FROM targets WHERE target_id = ?1 OR url = ?1 OR slug = ?1 LIMIT 1")
+      .prepare("SELECT * FROM targets WHERE enabled=1 AND (target_id = ?1 OR url = ?1 OR slug = ?1) LIMIT 1")
       .bind(targetIdOrUrl.trim())
       .first<WatchdogTargetRow>();
     if (!target) {
       await syncInventoryFromSyncDb(this.env).catch(() => {});
       target = await this.env.HEALTH_DB
-        .prepare("SELECT * FROM targets WHERE target_id = ?1 OR url = ?1 OR slug = ?1 LIMIT 1")
+        .prepare("SELECT * FROM targets WHERE enabled=1 AND (target_id = ?1 OR url = ?1 OR slug = ?1) LIMIT 1")
         .bind(targetIdOrUrl.trim())
         .first<WatchdogTargetRow>();
     }
@@ -1132,6 +1150,47 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
     await refreshMigrationMetrics(this.env).catch(() => {});
     const summary = await buildSiteHealthSummary(this.env);
     return { inventory, checked: list.length, summary };
+  }
+
+  async pageEvidence(target: string) {
+    return readPageEvidence(this.env.HEALTH_DB, target);
+  }
+
+  async checkoutRoute(target: string, index: number) {
+    const source = await checkoutSource(this.env.HEALTH_DB, target);
+    if (!source || !Number.isInteger(index) || Date.now() - source.checkedMs > 7200000) return null;
+    const link = source.links[index];
+    if (!link) return null;
+    const known = await loadKnownCheckoutPaths(this.env.SYNC_DB);
+    if (!known.has(link.pathname.toLowerCase().replace(/\/+$/, ""))) return null;
+    return {url: source.url, checkout: link.href};
+  }
+
+  async saveBrowserCheck(target: string, report: BrowserReport) {
+    await this.env.HEALTH_DB.prepare("INSERT INTO browser_checks(target_id,checked_ms,device,report_json) VALUES (?1,?2,?3,?4)")
+      .bind(target, Date.now(), report.device, JSON.stringify(report)).run();
+    return {ok:true};
+  }
+
+  async migrationReview(id: string, decision: ReviewDecision, evidence: string, actor: string, previousId: number) {
+    const summary = await this.getSiteHealth({ forceRebuild: true });
+    const pair = summary.migrations.pairs.find(p => p.pairId === id);
+    if (!pair) return {ok:false};
+    const ok = await recordReview(this.env.HEALTH_DB, pair, decision, evidence, actor, previousId);
+    if (ok) await buildSiteHealthSummary(this.env);
+    return {ok};
+  }
+
+  async listIncidents(resolved: boolean, offset: number, severity?: "warning" | "critical") {
+    return incidentPage(this.env.HEALTH_DB, resolved, offset, severity);
+  }
+
+  async incidentAction(id: string, action: "claim" | "escalate", actor: string) {
+    const result = await this.env.HEALTH_DB.prepare(`INSERT INTO incident_events(incident_id, action, actor, recorded_ms)
+      SELECT incident_id, ?1, ?2, ?3 FROM incidents WHERE incident_id=?4 AND resolved_ms IS NULL
+      AND COALESCE((SELECT actor FROM incident_events WHERE incident_id=?4 AND action=?1 ORDER BY id DESC LIMIT 1),'')<>?2`)
+      .bind(action, actor, Date.now(), id).run();
+    return {ok: result.meta.changes === 1};
   }
 
   async acknowledgeIncident(incidentId: string, actorEmail: string): Promise<{ ok: boolean }> {
