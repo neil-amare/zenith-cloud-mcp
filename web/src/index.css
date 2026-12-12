@@ -1,0 +1,137 @@
+@import "tailwindcss" source("../");
+
+@theme inline {
+  --font-sans: "Geist", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-gold: var(--gold);
+  --color-gold-light: var(--gold-light);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.5rem;
+  --background: #fafafa;
+  --foreground: #09090b;
+  --card: #ffffff;
+  --card-foreground: #09090b;
+  --popover: #ffffff;
+  --popover-foreground: #09090b;
+  --primary: #09090b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #09090b;
+  --destructive: #dc2626;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #c5930e;
+  --gold: #c5930e;
+  --gold-light: #e8c34a;
+  color-scheme: light;
+}
+
+@layer base {
+  *,
+  ::after,
+  ::before {
+    border-color: var(--color-border);
+  }
+  html {
+    background: var(--background);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-background font-sans text-sm text-foreground;
+    min-height: 100dvh;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--gold) 22%, transparent);
+  }
+  code,
+  kbd {
+    @apply font-mono;
+  }
+}
+
+@layer components {
+  .shell {
+    @apply mx-auto w-full max-w-[920px] px-4 sm:px-6;
+  }
+  .kbd {
+    @apply inline-flex h-5 min-w-5 items-center justify-center rounded-[4px] border border-b-2 border-zinc-200 bg-white px-1 font-mono text-[11px] leading-none text-zinc-700;
+  }
+  .code-inline {
+    @apply rounded-[4px] bg-zinc-100 px-1.5 py-px font-mono text-[12px] break-all text-zinc-800;
+  }
+}
+
+/* Radix enter and exit motion. Translate utilities use the `translate` property, so these transforms compose with them. */
+@keyframes z-fade-in {
+  from { opacity: 0; }
+}
+@keyframes z-fade-out {
+  to { opacity: 0; }
+}
+@keyframes z-dialog-in {
+  from { opacity: 0; transform: scale(0.97); }
+}
+@keyframes z-dialog-out {
+  to { opacity: 0; transform: scale(0.97); }
+}
+@keyframes z-pop-in {
+  from { opacity: 0; transform: scale(0.96); }
+}
+@keyframes z-pop-out {
+  to { opacity: 0; transform: scale(0.96); }
+}
+@keyframes z-collapse-down {
+  from { height: 0; opacity: 0; }
+  to { height: var(--radix-collapsible-content-height); opacity: 1; }
+}
+@keyframes z-collapse-up {
+  from { height: var(--radix-collapsible-content-height); opacity: 1; }
+  to { height: 0; opacity: 0; }
+}
+
+.anim-fade[data-state="open"] { animation: z-fade-in 150ms ease-out; }
+.anim-fade[data-state="closed"] { animation: z-fade-out 120ms ease-in; }
+.anim-dialog[data-state="open"] { animation: z-dialog-in 160ms cubic-bezier(0.16, 1, 0.3, 1); }
+.anim-dialog[data-state="closed"] { animation: z-dialog-out 110ms ease-in; }
+.anim-pop[data-state="open"],
+.anim-pop[data-state="delayed-open"],
+.anim-pop[data-state="instant-open"] { animation: z-pop-in 120ms cubic-bezier(0.16, 1, 0.3, 1); }
+.anim-pop[data-state="closed"] { animation: z-pop-out 90ms ease-in; }
+.anim-collapsible[data-state="open"] { animation: z-collapse-down 180ms cubic-bezier(0.16, 1, 0.3, 1); }
+.anim-collapsible[data-state="closed"] { animation: z-collapse-up 140ms ease-in; }
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-fade, .anim-dialog, .anim-pop, .anim-collapsible { animation: none !important; }
+}

@@ -1,0 +1,185 @@
+// Bootstrap contract between the auth Worker (src/auth/html.ts) and the React portal (web/src).
+// The Worker serializes one PortalData object into #zenith-portal-data. The portal renders it.
+
+import type { ServiceId } from "../shared/vault.js";
+
+export const BENCH = {
+  briefWarmMs: "35 ms",
+  briefColdMs: "125 ms",
+  searchWarmMs: "38 ms",
+  tokensPerBrief: "2,218",
+  legacyTokens: "40,000+",
+  legacySeconds: "90+ sec",
+  checkoutPages: "282",
+  checkoutOffers: "144",
+  checkoutSplitTests: "3",
+  cmsPages: "96",
+  cmsActive: "4",
+  klaviyoCampaigns: "226",
+  klaviyoFlows: "20",
+  klaviyoLists: "13",
+  klaviyoSegments: "45",
+  mondayItems: "729",
+  wpPages: "103",
+} as const;
+
+export type IconId = ServiceId | "chatgpt" | "claude" | "terminal";
+
+export type VaultScope = "personal" | "workspace";
+export type ConnectionsTab = "personal" | "workspace" | "team";
+
+export interface PortalUser {
+  name: string;
+  email: string;
+  initials: string;
+  role: "admin" | "member";
+}
+
+export interface ServiceCatalogEntry {
+  id: ServiceId;
+  name: string;
+  blurb: string;
+  syncSrc?: string;
+  personalOnly?: boolean;
+}
+
+/** Connections page rows, in display order. */
+export const SERVICE_CATALOG: readonly ServiceCatalogEntry[] = [
+  { id: "zenith_cms", name: "Zenith CMS", syncSrc: "cms", blurb: "Official 1-click OAuth sign-in using your normal Zenith Studio editor account." },
+  { id: "amare_work_web", name: "Amare Work", syncSrc: "amare", blurb: "Hosted SMS login with automatic 30-day OAuth renewal." },
+  { id: "monday", name: "Monday.com", syncSrc: "monday", blurb: "Sign in with your normal Monday email and password, or use the 1-click bookmark if you sign in with Google." },
+  { id: "pumble", name: "Pumble", syncSrc: "pumble", blurb: "No workspace owner permissions needed. Sync your own signed-in Pumble tab with one bookmark click." },
+  { id: "google_workspace", name: "Google Workspace", syncSrc: "gmail", personalOnly: true, blurb: "Direct Google OAuth 2.0 for your private Gmail and Google Drive. No third-party middleware." },
+  { id: "wordpress", name: "WordPress", syncSrc: "wordpress", blurb: `Shared reads cover all ${BENCH.wpPages} published pages. Save your personal Application Password to publish edits under your name.` },
+  { id: "checkout", name: "Amare Checkout", syncSrc: "checkout", blurb: `Shared reads cover all ${BENCH.checkoutPages} pages, ${BENCH.checkoutOffers} offers, and ${BENCH.checkoutSplitTests} split tests. Connect your own login only if you edit offers or prices.` },
+  { id: "klaviyo_amare", name: "Klaviyo", syncSrc: "klaviyo", blurb: `Shared reads cover all ${BENCH.klaviyoCampaigns} campaigns, ${BENCH.klaviyoFlows} flows, ${BENCH.klaviyoLists} lists, and ${BENCH.klaviyoSegments} segments. Save a Private API Key for edits.` },
+  { id: "github_amare", name: "GitHub", blurb: "Personal fine-grained token for repo, PR, and workflow tools." },
+];
+
+export interface TimeLabel {
+  /** Short relative label, e.g. "12 min ago". */
+  label: string;
+  /** Exact Philippine time, e.g. "Dec 12, 2026 3:44 AM PHT (GMT+8)". */
+  ph: string;
+}
+
+export interface ServiceView {
+  id: ServiceId;
+  name: string;
+  blurb: string;
+  state: "connected" | "shared" | "missing";
+  /** e.g. "neil.d@amaregroup.ph via OAuth" */
+  identity: string;
+  expiry: (TimeLabel & { warn: boolean }) | null;
+  sync: (TimeLabel & { prefix: string; failedStatus: string | null }) | null;
+  /** True when the saved credential lives in the vault scope being edited. */
+  ownScope: boolean;
+  canDisconnect: boolean;
+  prefill: { username?: string; email?: string };
+}
+
+export interface TokenView {
+  id: string;
+  label: string;
+  prefix: string;
+  createdDate: string;
+  lastUsed: TimeLabel | null;
+}
+
+export interface TeamMemberView {
+  id: string;
+  name: string;
+  email: string;
+  initials: string;
+  role: "admin" | "member";
+  status: "active" | "disabled";
+  isSelf: boolean;
+}
+
+export interface RevealView {
+  kind: "token" | "reset_link" | "invite_link";
+  label: string;
+  value: string;
+}
+
+interface PageBase {
+  brand: string;
+}
+
+export interface LoginData extends PageBase {
+  page: "login";
+  next: string;
+  firstDomain: string;
+  email: string;
+  error: string | null;
+  info: string | null;
+}
+
+export interface SignupData extends PageBase {
+  page: "signup";
+  next: string;
+  firstDomain: string;
+  requireInvite: boolean;
+  invitedMode: boolean;
+  inviteToken: string | null;
+  email: string;
+  name: string;
+  error: string | null;
+}
+
+export interface ResetData extends PageBase {
+  page: "reset";
+  token: string;
+  email: string;
+  expiresPh: string | null;
+  error: string | null;
+}
+
+export interface ResetExpiredData extends PageBase {
+  page: "reset-expired";
+  adminContact: string;
+}
+
+export interface ConsentData extends PageBase {
+  page: "consent";
+  user: PortalUser;
+  handle: string;
+  clientName: string;
+  clientIcon: IconId | null;
+  redirectHost: string;
+  allScopes: string[];
+  chosenScopes: string[];
+}
+
+export interface SetupData extends PageBase {
+  page: "setup";
+  issuer: string;
+  mcpUrl: string;
+  user: PortalUser | null;
+  googleOAuthReady: boolean;
+}
+
+export interface ConnectionsData extends PageBase {
+  page: "connections";
+  issuer: string;
+  mcpUrl: string;
+  wpUrl: string;
+  awUrl: string;
+  pumbleWorkspaceId: string;
+  user: PortalUser & { id: string };
+  activeTab: ConnectionsTab;
+  editingScope: VaultScope;
+  googleOAuthReady: boolean;
+  smsPending: boolean;
+  bookmarklets: { pumble: string; monday: string };
+  services: ServiceView[];
+  tokens: TokenView[];
+  team: TeamMemberView[] | null;
+  reveal: RevealView | null;
+  flash: string | null;
+  error: string | null;
+}
+
+export type PortalData = LoginData | SignupData | ResetData | ResetExpiredData | ConsentData | SetupData | ConnectionsData;
+
+export const PORTAL_DATA_ELEMENT_ID = "zenith-portal-data";

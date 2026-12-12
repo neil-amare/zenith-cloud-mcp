@@ -34,5 +34,10 @@
   ],
   "browser": {
     "binding": "BROWSER"
+  },
+  "assets": {
+    "directory": "./dist/web",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/setup", "/login", "/signup", "/logout", "/connections", "/connections/*", "/connect/*", "/tokens/*", "/admin/*", "/authorize", "/authorize/*", "/oauth/*", "/reset-password", "/api/*", "/install.mjs", "/health", "/favicon.svg", "/favicon.ico", "/logo.svg", "/.well-known/*"]
   }
 }
