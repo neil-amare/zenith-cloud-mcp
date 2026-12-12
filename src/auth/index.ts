@@ -37,7 +37,16 @@ import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareW
 import { MondayConnector } from "../connectors/monday.js";
 import { CheckoutConnector } from "../connectors/checkout.js";
 import { renderInstallerScript } from "./installerScript.js";
-import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderResetPasswordPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
+import {
+  renderConnectionsPage,
+  renderConsentPage,
+  renderLoginPage,
+  renderResetPasswordPage,
+  renderSetupWizardPage,
+  renderSignupPage,
+  ZENITH_ICON_SVG,
+  ZENITH_WORDMARK_SVG,
+} from "./html.js";
 
 const SERVICE_LABELS: Record<string, string> = {
   zenith_cms: "Zenith CMS",
@@ -195,6 +204,18 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     if (url.pathname === "/health") {
       return Response.json({ ok: true, service: "zenith-cloud-mcp-auth", multiUser: true, issuer: this.env.ISSUER });
+    }
+
+    if ((url.pathname === "/favicon.svg" || url.pathname === "/favicon.ico") && request.method === "GET") {
+      return new Response(ZENITH_ICON_SVG, {
+        headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=86400" },
+      });
+    }
+
+    if (url.pathname === "/logo.svg" && request.method === "GET") {
+      return new Response(ZENITH_WORDMARK_SVG, {
+        headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "public, max-age=86400" },
+      });
     }
 
     // Hosted 1-line installer script (zero repo clone needed for coding agents)

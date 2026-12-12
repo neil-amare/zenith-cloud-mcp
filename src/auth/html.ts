@@ -33,50 +33,72 @@ function esc(v: unknown): string {
 
 type IconId = ServiceId | "chatgpt" | "claude" | "terminal";
 
-const ICON_GLYPHS: Partial<Record<IconId, { bg: string; svg: string }>> = {
+const ICON_GLYPHS: Partial<Record<IconId, { bg: string; viewBox?: string; scale?: number; svg: string }>> = {
   zenith_cms: {
-    bg: "#111111",
-    svg: '<path d="M7.5 8h9l-9 8h9" fill="none" stroke="#F5C518" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+    bg: "#14141B",
+    viewBox: "0 0 32 32",
+    scale: 0.86,
+    svg: '<path d="M6.8 9.2h14.6v2.8l-9.6 10.8h9.8v2.8H6.8v-2.8l9.6-10.8H6.8z" fill="#FFFFFF"/><circle cx="24.6" cy="7.2" r="2.8" fill="#E8C34A"/>',
   },
   amare_work_web: {
-    bg: "#EEF2FF",
-    svg: '<path d="M6 5h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-6l-4 3.5V16H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" fill="#4F46E5"/><path d="M8 9.5h8M8 12.5h5" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>',
+    bg: "#FFFFFF",
+    viewBox: "1 1 30 30",
+    scale: 0.72,
+    svg: '<path fill="#F24141" fill-rule="evenodd" d="M1 1H31V19.5L20.5 31H1ZM26.5 5Q22 10 18 12.5L1.5 31H20.5V13.5L27.5 5Z"/>',
   },
   monday: {
     bg: "#FFFFFF",
-    svg: '<rect x="3.6" y="7" width="4.2" height="11" rx="2.1" transform="rotate(32 5.7 12.5)" fill="#FF3D57"/><rect x="10" y="7" width="4.2" height="11" rx="2.1" transform="rotate(32 12.1 12.5)" fill="#FFCB00"/><circle cx="18.6" cy="15.6" r="2.4" fill="#00CA72"/>',
+    viewBox: "0 0 32 32",
+    scale: 0.78,
+    svg: '<path d="M5.6 23.6a2.6 2.6 0 0 1-2.2-3.9l5.3-8.8a2.6 2.6 0 1 1 4.4 2.7l-5.3 8.8a2.6 2.6 0 0 1-2.2 1.2z" fill="#FF3D57"/><path d="M14.2 23.6a2.6 2.6 0 0 1-2.2-3.9l5.3-8.8a2.6 2.6 0 1 1 4.4 2.7l-5.3 8.8a2.6 2.6 0 0 1-2.2 1.2z" fill="#FFCB00"/><circle cx="24.4" cy="20.9" r="2.7" fill="#00CA72"/>',
   },
   pumble: {
-    bg: "#E6F4FF",
-    svg: '<path d="M12 4c4.4 0 8 3.1 8 7s-3.6 7-8 7c-1 0-2-.2-2.9-.5L5 19l1.1-3.5C4.8 14.2 4 12.7 4 11c0-3.9 3.6-7 8-7z" fill="#1D8CF8"/><circle cx="8.7" cy="11" r="1.2" fill="#fff"/><circle cx="12" cy="11" r="1.2" fill="#fff"/><circle cx="15.3" cy="11" r="1.2" fill="#fff"/>',
+    bg: "#673AB7",
+    viewBox: "0 0 300 300",
+    scale: 0.92,
+    svg: '<path d="M63 227C63 220.925 67.9249 216 74 216H140C146.075 216 151 220.925 151 227C151 233.075 146.075 238 140 238H74C67.9249 238 63 233.075 63 227Z" fill="#FFFFFF"/><path fill-rule="evenodd" clip-rule="evenodd" d="M117.738 63C87.5068 63 63 87.4005 63 117.5V150.2C63 162.24 72.8028 172 84.8951 172H183.262C213.493 172 238 147.6 238 117.5C238 87.4005 213.493 63 183.262 63H117.738ZM117.657 84.7757C99.5181 84.7757 84.814 99.416 84.814 117.476V139.276C84.814 145.296 89.7154 150.176 95.7615 150.176H183.221C201.36 150.176 216.064 135.535 216.064 117.476C216.064 99.416 201.36 84.7757 183.221 84.7757H117.657Z" fill="#FFFFFF"/>',
   },
   google_workspace: {
     bg: "#FFFFFF",
-    svg: '<g fill="none" stroke-width="3.2"><circle cx="12" cy="12" r="7" stroke="#4285F4" stroke-dasharray="11 33" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="7" stroke="#34A853" stroke-dasharray="11 33" transform="rotate(45 12 12)"/><circle cx="12" cy="12" r="7" stroke="#FBBC05" stroke-dasharray="11 33" transform="rotate(135 12 12)"/><circle cx="12" cy="12" r="7" stroke="#EA4335" stroke-dasharray="11 33" transform="rotate(225 12 12)"/></g>',
+    viewBox: "0 0 48 48",
+    scale: 0.64,
+    svg: '<path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>',
   },
   wordpress: {
     bg: "#FFFFFF",
-    svg: '<circle cx="12" cy="12" r="8" fill="none" stroke="#21759B" stroke-width="1.8"/><path d="M7.6 9.2l2.3 6.6 2.1-5.3 2.1 5.3 2.3-6.6" fill="none" stroke="#21759B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    viewBox: "0 0 24 24",
+    scale: 0.64,
+    svg: '<path fill="#21759B" d="M21.469 6.825c.84 1.537 1.318 3.3 1.318 5.175 0 3.979-2.156 7.456-5.363 9.325l3.295-9.527c.615-1.54.82-2.771.82-3.864 0-.405-.026-.78-.07-1.11m-7.981.105c.647-.03 1.232-.105 1.232-.105.582-.075.514-.93-.067-.899 0 0-1.755.135-2.88.135-1.064 0-2.85-.15-2.85-.15-.585-.03-.661.855-.075.885 0 0 .54.061 1.125.09l1.68 4.605-2.37 7.08L5.354 6.9c.649-.03 1.234-.1 1.234-.1.585-.075.516-.93-.065-.896 0 0-1.746.138-2.874.138-.2 0-.438-.008-.69-.015C4.911 3.15 8.235 1.215 12 1.215c2.809 0 5.365 1.072 7.286 2.833-.046-.003-.091-.009-.141-.009-1.06 0-1.812.923-1.812 1.914 0 .89.513 1.643 1.06 2.531.411.72.89 1.643.89 2.977 0 .915-.354 1.994-.821 3.479l-1.075 3.585-3.9-11.61.001.014zM12 22.784c-1.059 0-2.081-.153-3.048-.437l3.237-9.406 3.315 9.087c.024.053.05.101.078.149-1.12.393-2.325.609-3.582.609M1.211 12c0-1.564.336-3.05.935-4.39L7.29 21.709C3.694 19.96 1.212 16.271 1.211 12M12 0C5.385 0 0 5.385 0 12s5.385 12 12 12 12-5.385 12-12S18.615 0 12 0"/>',
   },
   checkout: {
-    bg: "#ECFDF5",
-    svg: '<path d="M6 8.5h12l-1 10.5H7L6 8.5z" fill="#059669"/><path d="M9 8.5V7.5a3 3 0 0 1 6 0v1" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round"/><path d="M9.5 13.5l1.8 1.8 3.4-3.4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+    bg: "#FEF2F2",
+    viewBox: "1 1 30 30",
+    scale: 0.72,
+    svg: '<path fill="#F24141" fill-rule="evenodd" d="M1 1H31V19.5L20.5 31H1ZM26.5 5Q22 10 18 12.5L1.5 31H20.5V13.5L27.5 5Z"/>',
   },
   klaviyo_amare: {
-    bg: "#111111",
-    svg: '<path d="M5.5 6.5h13l-3.6 4.7 3.6 4.8h-13z" fill="#FFFFFF"/>',
+    bg: "#232325",
+    viewBox: "0 0 24 24",
+    scale: 0.68,
+    svg: '<path fill="#FFFFFF" d="M21 18.5H3V5.5h18l-3.85 6.5L21 18.5z"/>',
   },
   github_amare: {
-    bg: "#111111",
-    svg: '<g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round"><circle cx="7.5" cy="6.5" r="2"/><circle cx="7.5" cy="17.5" r="2"/><circle cx="16.5" cy="8.5" r="2"/><path d="M7.5 8.5v7M16.5 10.5c0 3.6-5.6 2.6-8.4 5.4"/></g>',
+    bg: "#181717",
+    viewBox: "0 0 24 24",
+    scale: 0.64,
+    svg: '<path fill="#FFFFFF" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/>',
   },
   chatgpt: {
     bg: "#111111",
-    svg: '<g fill="none" stroke="#fff" stroke-width="1.6"><ellipse cx="12" cy="12" rx="7.2" ry="3.3"/><ellipse cx="12" cy="12" rx="7.2" ry="3.3" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="7.2" ry="3.3" transform="rotate(120 12 12)"/></g>',
+    viewBox: "0 0 24 24",
+    scale: 0.62,
+    svg: '<path fill="#FFFFFF" d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>',
   },
   claude: {
     bg: "#FBF1EC",
-    svg: '<g stroke="#D97757" stroke-width="2.2" stroke-linecap="round"><path d="M12 4.5v15M4.5 12h15M6.7 6.7l10.6 10.6M17.3 6.7L6.7 17.3"/></g>',
+    viewBox: "0 0 24 24",
+    scale: 0.64,
+    svg: '<path fill="#D97757" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/>',
   },
   terminal: {
     bg: "#F4F4F5",
@@ -90,11 +112,28 @@ function iconTile(id: IconId | null, size = 32, fallbackLabel = ""): string {
     const letter = (fallbackLabel || "?").trim().charAt(0).toUpperCase() || "?";
     return `<span class="tile" style="width:${size}px;height:${size}px;background:#F4F4F5" aria-hidden="true"><span class="tile-letter" style="font-size:${Math.round(size * 0.42)}px">${esc(letter)}</span></span>`;
   }
-  return `<span class="tile" style="width:${size}px;height:${size}px;background:${g.bg}" aria-hidden="true"><svg viewBox="0 0 24 24" width="${Math.round(size * 0.66)}" height="${Math.round(size * 0.66)}">${g.svg}</svg></span>`;
+  const vb = g.viewBox || "0 0 24 24";
+  const dim = Math.round(size * (g.scale ?? 0.66));
+  return `<span class="tile" style="width:${size}px;height:${size}px;background:${g.bg}" aria-hidden="true"><svg viewBox="${vb}" width="${dim}" height="${dim}">${g.svg}</svg></span>`;
+}
+
+export const ZENITH_WORDMARK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 182 50" fill="none"><path d="M0 49.4211V42.8258L15.0221 24.3323H0.356997V17.8701H24.5622V23.9755L9.1831 42.8258H24.8728V49.4211H0Z" fill="#14141b"/><path d="M34.2778 49.4211V17.8701H55.4959V24.3323H41.6335V30.2582H54.7396V36.3636H41.6335V42.9145H56.2987V49.4211H34.2778Z" fill="#14141b"/><path d="M87.0993 17.8701L87.2788 38.4585H87.1436L74.4854 17.8701H65.7924V49.4191H73.1925L73.013 28.7884H73.1481L83.7108 45.943L85.0521 48.1246L93.3275 41.6846L94.4994 42.4488V17.8701H87.0993Z" fill="#14141b"/><path d="M105.465 17.8701V37.5129L108.39 34.184L113.132 38.2549V17.8701H105.465Z" fill="#14141b"/><path d="M137.603 24.3767V49.4211H129.981V24.3767H121.066V17.8701H146.518V24.3767H137.603Z" fill="#14141b"/><path d="M174.378 49.4211V36.2305H162.075V49.4211H154.453V17.8701H162.075V29.8126H174.378V17.8701H182V49.4211H174.378Z" fill="#14141b"/><path d="M129.899 49.4187H126.139L113.132 38.2545L108.39 34.1836L105.465 37.5125L98.7107 45.2026L94.4994 42.4484L93.3275 41.6842L85.0521 48.1243L85.8508 49.4187H79.2413L83.7108 45.9426L93.3275 38.4581L94.4994 39.2223L98.7107 41.9786L105.465 34.2864L108.39 30.9575L113.132 35.0284L129.899 49.4187Z" fill="#e8c34a"/><path d="M126.139 49.4187H85.8508L85.0521 48.1243L93.3275 41.6842L94.4994 42.4484L98.7107 45.2026L105.465 37.5125L108.39 34.1836L113.132 38.2545L126.139 49.4187Z" fill="#C5930E"/><path d="M115.782 6.90329C115.782 10.4842 112.88 13.3857 109.298 13.3857C105.716 13.3857 102.813 10.4822 102.813 6.90329C102.813 3.32436 105.718 0.420898 109.298 0.420898C112.878 0.420898 115.782 3.32235 115.782 6.90329Z" fill="#C5930E"/></svg>`;
+
+export const ZENITH_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#14141B"/><path d="M7.8 10.6h13.8v2.8l-9.2 10.4h9.4v2.8H7.8v-2.8L17 13.4H7.8z" fill="#FFFFFF"/><circle cx="24.4" cy="7.6" r="2.6" fill="#E8C34A"/></svg>`;
+
+function zenithWordmark(height = 22): string {
+  const width = Math.round((height * 182) / 50);
+  return ZENITH_WORDMARK_SVG.replace(
+    'viewBox="0 0 182 50"',
+    `class="zwordmark" width="${width}" height="${height}" viewBox="0 0 182 50" aria-hidden="true"`,
+  );
 }
 
 function zenithMark(size = 28): string {
-  return `<svg class="zmark" viewBox="0 0 32 32" width="${size}" height="${size}" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#111111"/><path d="M10 11h12L10 21h12" fill="none" stroke="#F5C518" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="25" cy="7" r="2" fill="#F5C518"/></svg>`;
+  return ZENITH_ICON_SVG.replace(
+    'viewBox="0 0 32 32"',
+    `class="zmark" width="${size}" height="${size}" viewBox="0 0 32 32" aria-hidden="true"`,
+  );
 }
 
 const ICONS = {
@@ -138,6 +177,7 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>${esc(title)}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" referrerpolicy="no-referrer">
@@ -208,7 +248,10 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
     .user-chip { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-right: 6px; }
     .avatar { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: var(--gold-tint); color: var(--gold-ink); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; border: 1px solid var(--gold-line); flex-shrink: 0; }
     .avatar-lg { width: 34px; height: 34px; font-size: 12.5px; }
-    .zmark { display: block; }
+    .zmark { display: block; flex-shrink: 0; }
+    .zwordmark { display: block; flex-shrink: 0; }
+    .brand-divider { width: 1px; height: 18px; background: var(--line-strong); display: inline-block; flex-shrink: 0; }
+    .auth-emblem-wordmark { display: flex; justify-content: center; align-items: center; margin-bottom: 20px; }
 
     /* Type */
     .t-display { font-size: clamp(36px, 4.8vw, 54px); line-height: 1.06; letter-spacing: -0.045em; font-weight: 600; margin: 0; color: var(--ink); }
@@ -622,9 +665,13 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
 }
 
 function masthead(brand: string, active: "setup" | "connections", user?: UserRecord | null): string {
+  const isZenith = brand.toLowerCase() === "zenith";
+  const lockup = isZenith
+    ? `${zenithWordmark(22)}<span class="brand-divider" aria-hidden="true"></span><span class="brand-sub">Cloud MCP</span>`
+    : `${zenithMark(28)}<span>${esc(brand)} <span class="brand-sub">Cloud MCP</span></span>`;
   return `<header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="/setup">${zenithMark(28)}<span>${esc(brand)} <span class="brand-sub">Cloud MCP</span></span></a>
+      <a class="brand" href="/setup" aria-label="${esc(brand)} Cloud MCP">${lockup}</a>
       <nav class="nav" aria-label="Primary">
         <a class="nav-link" href="/setup" ${active === "setup" ? 'aria-current="page"' : ""}>Overview</a>
         <a class="nav-link nav-link-opt" href="/setup#benchmarks">Benchmarks</a>
@@ -643,20 +690,28 @@ function masthead(brand: string, active: "setup" | "connections", user?: UserRec
 }
 
 function siteFooter(brand: string): string {
+  const isZenith = brand.toLowerCase() === "zenith";
+  const lockup = isZenith
+    ? `${zenithWordmark(16)}<span class="brand-divider" style="height:13px" aria-hidden="true"></span><span class="brand-sub">Cloud MCP</span>`
+    : `${zenithMark(20)}<span>${esc(brand)} <span class="brand-sub">Cloud MCP</span></span>`;
   return `<footer class="footer">
-    <span class="brand">${zenithMark(20)}<span>${esc(brand)} <span class="brand-sub">Cloud MCP</span></span></span>
+    <span class="brand">${lockup}</span>
     <span>All timestamps shown in Philippine time (Asia/Manila, GMT+8)</span>
   </footer>`;
 }
 
 function authLayout(opts: { brand: string; title: string; sub?: string; card: string; after?: string; topRight?: string; wide?: boolean; emblem?: string }): string {
+  const isZenith = opts.brand.toLowerCase() === "zenith";
+  const defaultEmblem = isZenith
+    ? `<a class="auth-emblem-wordmark" href="/setup" aria-label="${esc(opts.brand)} Cloud MCP home">${zenithWordmark(30)}</a>`
+    : `<a class="auth-emblem" href="/setup" aria-label="${esc(opts.brand)} Cloud MCP home">${zenithMark(44)}</a>`;
   return `<div class="auth-bg" aria-hidden="true"></div>
   <header class="auth-top">
     <a href="/setup"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13 8H3M7 4L3 8l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(opts.brand)} Cloud MCP</a>
     ${opts.topRight || ""}
   </header>
   <main id="main" class="auth-main ${opts.wide ? "auth-main-wide" : ""}">
-    ${opts.emblem ?? `<a class="auth-emblem" href="/setup" aria-label="${esc(opts.brand)} Cloud MCP home">${zenithMark(44)}</a>`}
+    ${opts.emblem ?? defaultEmblem}
     <h1 class="auth-title">${opts.title}</h1>
     ${opts.sub ? `<p class="auth-sub">${opts.sub}</p>` : ""}
     <div class="auth-card">${opts.card}</div>
