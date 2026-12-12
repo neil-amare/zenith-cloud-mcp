@@ -324,8 +324,8 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
     .tile-pair .tile + .tile { margin-left: -4px; box-shadow: 0 0 0 2px var(--surface); }
 
     /* Panels and tables */
-    .panel { background: var(--surface); border: 1px solid var(--line-ctrl); border-radius: 10px; }
-    .table-wrap { overflow-x: auto; }
+    .panel { background: var(--surface); border: 1px solid var(--line-ctrl); border-radius: 10px; overflow: hidden; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     th, td { text-align: left; padding: 10px 16px; height: 44px; line-height: 20px; border-bottom: 1px solid var(--line-row); vertical-align: middle; }
     th { height: 36px; padding-top: 8px; padding-bottom: 8px; font-size: 12px; font-weight: 500; color: var(--dim); white-space: nowrap; border-bottom-color: var(--line); }
