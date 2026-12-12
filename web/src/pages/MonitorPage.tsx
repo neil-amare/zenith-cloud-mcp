@@ -212,8 +212,13 @@ function niceCeil(n: number): number {
 function useNow(intervalMs: number): number {
   const [now, setNow] = React.useState(() => Date.now());
   React.useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(id);
+    const tick = () => setNow(Date.now());
+    const id = window.setInterval(tick, intervalMs);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [intervalMs]);
   return now;
 }
@@ -221,6 +226,7 @@ function useNow(intervalMs: number): number {
 /** Plain-language version of a raw sync error. The raw text stays available under Details. */
 function friendlySyncError(raw: string | null, status: MonitorSourceHealth["status"]): string {
   const r = raw || "";
+  if (status === "stale" && r) return r;
   if (status === "blocked" || /\b(401|403)\b|unauthori|forbidden|expired|invalid[_ ]?(grant|token)|sign[ -]?in|log[ -]?in|re-?auth|credential|password|session/i.test(r)) {
     return "Needs someone to sign in again. Tell Neil.";
   }
@@ -332,7 +338,7 @@ function SourceStatusPill({ status, perTeammate }: { status: MonitorSourceHealth
     return (
       <Badge variant="success">
         <StatusDot tone="success" />
-        Live
+        Current
       </Badge>
     );
   }
@@ -835,33 +841,15 @@ function AttentionBar({ alerts, onOpenHealth }: { alerts: MonitorAlertView[]; on
 
 /* ---------- asks ---------- */
 
-function AskCard({
-  ask,
-  isNew,
-  todayKey,
-  busy,
-  onItemState,
-  onAskStatus,
-  onAskMeta,
-}: {
-  ask: MonitorAskView;
-  isNew: boolean;
-  todayKey: string;
-  busy?: boolean;
-  onItemState?: (ask: MonitorAskView, patch: { reviewed?: boolean; followed?: boolean; snoozedUntil?: string | null }) => void;
-  onAskStatus?: (ask: MonitorAskView, nextStatus: "answered" | "open") => void;
-  onAskMeta?: (ask: MonitorAskView, action: "take" | "assign" | "remind") => void;
-}) {
+function AskCard({ ask, todayKey }: { ask: MonitorAskView; todayKey: string }) {
   const isOpen = ask.status === "open";
   const severity = (ask as MonitorAskView & { severity?: string }).severity;
   const due = dateKeyOf(ask.dueDate);
   const overdue = Boolean(isOpen && due && due < todayKey);
-  const isSnoozed = Boolean(ask.snoozedUntil && Date.parse(ask.snoozedUntil) > Date.now());
   return (
-    <li className={cn("group/ask grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2.5 px-4 py-3.5 transition-colors hover:bg-zinc-50/60", (ask.reviewed || isSnoozed) && "opacity-75")}>
+    <li className="group/ask grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2.5 px-4 py-3.5 transition-colors hover:bg-zinc-50/60">
       <div className="relative mt-0.5">
         <BrandTile id={SOURCE_ICON_MAP[ask.source] || "pumble"} size={30} fallbackLabel={ask.source} />
-        {isNew && !ask.reviewed && <span aria-label="Unreviewed" className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />}
       </div>
       <div className="min-w-0 space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-zinc-600">
@@ -872,6 +860,7 @@ function AskCard({
           <PhTooltip label={ask.updatedLabel} ph={ask.updatedPh} />
         </div>
         <p className={cn("text-[13.5px] leading-5 break-words [overflow-wrap:anywhere]", isOpen ? "text-zinc-800" : "text-zinc-500")}>{ask.text}</p>
+        {!isOpen && ask.clearedReason && <p className="break-words text-xs text-zinc-600">{ask.clearedReason}</p>}
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {isOpen && (severity === "critical" || severity === "high") && (
             <Badge variant={severity === "critical" ? "destructive" : "warning"} className="px-1.5 py-0 text-[11px]">
@@ -897,17 +886,12 @@ function AskCard({
           )}
           {ask.relation && ask.relation !== "team" && ask.relation !== "private" && (
             <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">
-              {ask.relation === "assigned_to_me" ? "Assigned to you" : ask.relation === "mentioned" ? "Mentioned you" : ask.relation === "following" ? "Following" : "Asked by you"}
+              {ask.relation === "mentioned" ? "Mentioned you" : "Asked by you"}
             </Badge>
           )}
-          {ask.assigneeEmail && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Owner: {ask.assigneeEmail}</Badge>}
-          {ask.backupEmail && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Backup: {ask.backupEmail}</Badge>}
-          {ask.reminderAt && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Reminder set</Badge>}
-          {ask.reviewed && <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">Reviewed</Badge>}
-          {isSnoozed && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Snoozed</Badge>}
           {!isOpen && (
             <Badge variant="success" className="px-1.5 py-0 text-[11px] font-normal">
-              {ask.status === "cleared" ? "Cleared" : ask.status === "likely_cleared" ? "Likely answered" : "Answered"}
+              {ask.status === "likely_cleared" ? "Likely answered" : "Answered"}
             </Badge>
           )}
           {ask.evidenceUrl && (
@@ -922,77 +906,6 @@ function AskCard({
             </a>
           )}
         </div>
-        {ask.handoffNote && <p className="text-xs text-zinc-600">Handoff: {ask.handoffNote}</p>}
-        {(onItemState || onAskStatus || onAskMeta) && (
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-1">
-            {onItemState && (
-              <>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onItemState(ask, { reviewed: !ask.reviewed })}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  {ask.reviewed ? "Unmark reviewed" : "Mark reviewed"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onItemState(ask, { followed: !ask.followed })}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  {ask.followed ? "Following" : "Follow"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onItemState(ask, { snoozedUntil: isSnoozed ? null : new Date(Date.now() + 24 * 3600_000).toISOString() })}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  {isSnoozed ? "Unsnooze" : "Snooze 24h"}
-                </button>
-              </>
-            )}
-            {onAskStatus && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onAskStatus(ask, isOpen ? "answered" : "open")}
-                className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-              >
-                {isOpen ? "Confirm answered" : "Still waiting"}
-              </button>
-            )}
-            {onAskMeta && isOpen && (
-              <>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onAskMeta(ask, "take")}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  Take
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onAskMeta(ask, "assign")}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  Assign / Backup
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onAskMeta(ask, "remind")}
-                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
-                >
-                  Remind 2h
-                </button>
-              </>
-            )}
-          </div>
-        )}
       </div>
     </li>
   );
@@ -1501,8 +1414,8 @@ function FeedView({
 
 /* ---------- campaigns ---------- */
 
-function CampaignCard({ c, nowMs }: { c: MonitorCampaignView; nowMs: number }) {
-  const active = c.kind === "active";
+function CampaignCard({ c, nowMs, current }: { c: MonitorCampaignView; nowMs: number; current: boolean }) {
+  const active = current && c.kind === "active";
   const countdown = active ? formatRelativeUntil(c.endAtIso, nowMs) : null;
   const start = c.startAtIso ? Date.parse(c.startAtIso) : Number.NaN;
   const end = c.endAtIso ? Date.parse(c.endAtIso) : Number.NaN;
@@ -1514,7 +1427,7 @@ function CampaignCard({ c, nowMs }: { c: MonitorCampaignView; nowMs: number }) {
       <div className="flex min-w-0 items-center justify-between gap-2">
         <Badge variant={active ? "success" : "warning"}>
           <StatusDot tone={active ? "success" : "warning"} />
-          {active ? "Running" : "Scheduled, not published"}
+          {!current ? "Last known status" : active ? "Running" : "Scheduled, not published"}
         </Badge>
         {countdown && (
           <Badge variant={endingSoon ? "warning" : "outline"} className="tabular-nums">
@@ -1756,7 +1669,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
   const [answeredOpen, setAnsweredOpen] = React.useState(false);
   const [showAllAnswered, setShowAllAnswered] = React.useState(false);
-  const [busyAskId, setBusyAskId] = React.useState<string | null>(null);
   const [savingView, setSavingView] = React.useState(false);
   const [recapOpen, setRecapOpen] = React.useState(false);
   const [prefsOpen, setPrefsOpen] = React.useState(false);
@@ -1767,7 +1679,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [quietStartPh, setQuietStartPh] = React.useState<string>(data.snapshot.prefs?.quietStartPh || "21:00");
   const [quietEndPh, setQuietEndPh] = React.useState<string>(data.snapshot.prefs?.quietEndPh || "08:00");
   const [lastCheckedMs, setLastCheckedMs] = React.useState<number>(() => Date.parse(data.snapshot.generatedAt));
-  const nowMs = useNow(30_000);
+  const nowMs = useNow(10_000);
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -1805,6 +1717,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    const timeout = window.setTimeout(() => ctrl.abort(), 15_000);
     setRefreshing(true);
     try {
       const hrs = selectedHours;
@@ -1826,6 +1739,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       const res = await fetch(`${endpoint}?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
       if (seq !== reqSeqRef.current) return;
       if (res.status === 304) {
+        if (!headers["If-None-Match"]) throw new Error("Missing saved snapshot");
         setLastCheckedMs(Date.now());
         setRefreshError(null);
         return;
@@ -1834,18 +1748,21 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       const next = (await res.json()) as MonitorSnapshot;
       if (seq !== reqSeqRef.current) return;
       if (next.scope !== scope) throw new Error("The view changed. Reload this page.");
+      const age = Date.now() - Date.parse(next.generatedAt);
+      if (!Number.isFinite(age) || age > 90_000 || age < -60_000) throw new Error("Invalid snapshot time");
       if (tasksOffset && tasksOffset >= next.counts.tasksMatched) setTasksOffset(0);
       if (eventsOffset && eventsOffset >= next.counts.eventsInWindow) setEventsOffset(0);
       const tag = res.headers.get("ETag");
       etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
       setSnap(next);
-      setLastCheckedMs(Date.now());
+      setLastCheckedMs(Date.parse(next.generatedAt));
       setRefreshError(null);
     } catch (e) {
-      if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
-      const msg = e instanceof Error ? e.message : "Could not refresh";
+      if (seq !== reqSeqRef.current) return;
+      const msg = ctrl.signal.aborted ? "Request timed out" : e instanceof Error ? e.message : "Could not refresh";
       setRefreshError(msg);
     } finally {
+      window.clearTimeout(timeout);
       if (seq === reqSeqRef.current) setRefreshing(false);
     }
   }, [category, endpoint, eventsOffset, query, scope, selectedHours, taskFilter, tasksOffset, todayOnly]);
@@ -1871,17 +1788,29 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     const restore = (event: PageTransitionEvent) => {
       if (event.persisted) tick();
     };
+    const offline = () => setRefreshError("Offline");
     window.addEventListener("pageshow", restore);
+    window.addEventListener("online", tick);
+    window.addEventListener("offline", offline);
     document.addEventListener("visibilitychange", tick);
     return () => {
       window.clearTimeout(pending);
       window.clearInterval(interval);
       window.removeEventListener("pageshow", restore);
+      window.removeEventListener("online", tick);
+      window.removeEventListener("offline", offline);
       document.removeEventListener("visibilitychange", tick);
       abortRef.current?.abort();
       reqSeqRef.current++;
     };
   }, [fetchFresh, data.snapshot, category, taskFilter, tasksOffset, eventsOffset, query, selectedHours, todayOnly]);
+
+  React.useEffect(() => {
+    if (!refreshError || refreshing || refreshError.startsWith("Your session ended")) return;
+    if (!navigator.onLine || document.visibilityState !== "visible") return;
+    const retry = window.setTimeout(() => void fetchFresh(), 10_000);
+    return () => window.clearTimeout(retry);
+  }, [fetchFresh, refreshError, refreshing]);
 
   const reloadAfterAction = React.useCallback(async () => {
     etagRef.current = null;
@@ -1894,41 +1823,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     setTasksOffset(0);
     setEventsOffset(0);
   };
-
-  const handleItemState = React.useCallback(async (
-    ask: MonitorAskView,
-    patch: { reviewed?: boolean; followed?: boolean; snoozedUntil?: string | null },
-  ) => {
-    setBusyAskId(ask.id);
-    try {
-      await postMonitorAction("/my-work/item-state", { itemKey: `ask:${ask.id}`, ...patch });
-      await reloadAfterAction();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not save item state");
-    } finally {
-      setBusyAskId(null);
-    }
-  }, [reloadAfterAction]);
-
-  const handleAskStatus = React.useCallback(async (ask: MonitorAskView, nextStatus: "answered" | "open") => {
-    setBusyAskId(ask.id);
-    try {
-      await postMonitorAction("/my-work/asks/update", { askId: ask.id, status: nextStatus });
-      await reloadAfterAction();
-      toast.success(nextStatus === "answered" ? "Marked answered" : "Marked still waiting", {
-        action: {
-          label: "Undo",
-          onClick: () => {
-            void postMonitorAction("/my-work/asks/update", { askId: ask.id, status: ask.status }).then(() => reloadAfterAction());
-          },
-        },
-      });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not update ask");
-    } finally {
-      setBusyAskId(null);
-    }
-  }, [reloadAfterAction]);
 
   const handleSaveCurrentView = React.useCallback(async () => {
     const label = window.prompt("Name this saved view (for your account only)");
@@ -1958,35 +1852,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       toast.error(e instanceof Error ? e.message : "Could not remove view");
     }
   }, [reloadAfterAction]);
-
-  const handleAskMeta = React.useCallback(async (ask: MonitorAskView, action: "take" | "assign" | "remind") => {
-    setBusyAskId(ask.id);
-    try {
-      if (action === "take") {
-        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, assigneeEmail: data.user.email });
-        toast.success("Assigned to you");
-      } else if (action === "assign") {
-        const assignee = window.prompt("Assignee email (leave blank to keep current)", ask.assigneeEmail || data.user.email);
-        if (assignee === null) { setBusyAskId(null); return; }
-        const backup = window.prompt("Backup owner email (optional)", ask.backupEmail || "");
-        if (backup === null) { setBusyAskId(null); return; }
-        const note = window.prompt("Handoff note (optional)", ask.handoffNote || "");
-        if (note === null) { setBusyAskId(null); return; }
-        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, assigneeEmail: assignee, backupEmail: backup, handoffNote: note });
-        toast.success("Saved owner and handoff details");
-      } else {
-        const reminderAt = new Date(Date.now() + 2 * 3600_000).toISOString();
-        const escalateAt = new Date(Date.now() + 6 * 3600_000).toISOString();
-        await postMonitorAction("/my-work/asks/meta", { askId: ask.id, reminderAt, escalateAt });
-        toast.success("Reminder set for 2 hours, backup escalation at 6 hours");
-      }
-      await reloadAfterAction();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not save ask owner");
-    } finally {
-      setBusyAskId(null);
-    }
-  }, [data.user.email, reloadAfterAction]);
 
   const handleSavePrefs = React.useCallback(async (next?: Partial<{ roleView: "all" | "marketing" | "design" | "engineering" | "leadership"; lang: "en" | "tl"; digestOptIn: boolean; quietStartPh: string; quietEndPh: string }>) => {
     const effRole = next?.roleView ?? roleView;
@@ -2028,6 +1893,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const period = snap.todayPh ? "since midnight PH" : `in the last ${windowLabel(snap.windowHours)}`;
   const actionAlerts = snap.alerts.filter((a) => a.level !== "info");
 
+  const disconnected = Boolean(refreshError) || !Number.isFinite(lastCheckedMs) ||
+    nowMs - lastCheckedMs > 90_000 || lastCheckedMs > nowMs + 60_000;
   const sortedSources = React.useMemo(() => {
     const rank = (st: string, per: boolean) => {
       if (st === "error" || st === "blocked") return 0;
@@ -2036,24 +1903,36 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       if (st === "complete") return 3;
       return 4;
     };
-    return [...snap.sources].sort((a, b) => rank(a.status, a.perTeammate) - rank(b.status, b.perTeammate));
-  }, [snap.sources]);
+    return snap.sources.map((s): MonitorSourceHealth => {
+      if (s.ageMinutes == null) return s.status === "complete" ? { ...s, status: "stale" } : s;
+      const syncAt = s.lastSyncMs ?? Date.parse(snap.generatedAt) - s.ageMinutes * 60_000;
+      const expired = s.currentUntilMs != null && nowMs > s.currentUntilMs;
+      return {
+        ...s,
+        status: (disconnected || expired) && s.status === "complete" ? "stale" : s.status,
+        lastSyncLabel: formatRelativeSince(syncAt, nowMs),
+      };
+    }).sort((a, b) => rank(a.status, a.perTeammate) - rank(b.status, b.perTeammate));
+  }, [snap, disconnected, nowMs]);
 
-  const missing = snap.counts.totalSources - snap.counts.healthySources;
+  const currentSources = sortedSources.filter(s => s.status === "complete").length;
+  const campaignEnded = campaigns.some(c => c.endAtIso && Date.parse(c.endAtIso) <= nowMs);
+  const cmsCurrent = !campaignEnded && sortedSources.some(s => s.source === "cms" && s.status === "complete");
+  const awaitingUpdate = campaignEnded || currentSources < snap.counts.healthySources;
+  const missing = snap.counts.totalSources - currentSources;
   const healthTone = missing === 0 ? "success" : missing === 1 ? "warning" : "destructive";
   const statusMix = {
-    live: snap.sources.filter((s) => s.status === "complete").length,
+    live: currentSources,
     partial: snap.sources.filter((s) => s.status === "partial").length,
-    stale: snap.sources.filter(s => s.status === "stale").length,
+    stale: sortedSources.filter(s => s.status === "stale").length,
     down: snap.sources.filter((s) => s.status === "error" || s.status === "blocked" || (s.status === "missing" && !s.perTeammate)).length,
     optional: snap.sources.filter((s) => s.status === "missing" && s.perTeammate).length,
   };
   const visibleAnswered = showAllAnswered ? answeredAsks : answeredAsks.slice(0, 15);
-  const newAskCount = mine ? openAsks.filter(a => !a.reviewed).length : 0;
   const readyTotal = snap.counts.readyTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
   const progressTotal = snap.counts.inProgressTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
   const unknownTotal = snap.counts.unknownStatusTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + (o.unknown ?? 0), 0);
-  const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
+  const lastUpdateMs = lastCheckedMs;
   const criticalAsks = openAsks.filter(a => a.severity === "critical").length;
   const overdueCount = snap.counts.overdueTasks;
 
@@ -2068,7 +1947,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     { id: "tasks", label: "Tasks", count: snap.counts.tasksMatched },
     { id: "campaigns", label: "Campaigns", count: campaigns.length + splits.length },
     { id: "events", label: "What happened", count: snap.counts.eventsInWindow },
-    { id: "health", label: "Data status", count: `${snap.counts.healthySources}/${snap.counts.totalSources}`, alert: missing > 0 },
+    { id: "health", label: "Data status", count: `${currentSources}/${snap.counts.totalSources}`, alert: missing > 0 },
   ];
 
   return (
@@ -2089,7 +1968,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     <button type="button" onClick={() => openTab("health")} className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-md", RING)}>
                       <Badge variant={healthTone}>
                         <StatusDot tone={healthTone} />
-                        {snap.counts.healthySources} of {snap.counts.totalSources} sources live
+                        {disconnected ? "Showing saved data" : `${currentSources} of ${snap.counts.totalSources} sources current`}
                       </Badge>
                     </button>
                   </TooltipTrigger>
@@ -2098,7 +1977,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               </div>
               <h1 className="mt-2.5 text-[28px] leading-9 font-semibold tracking-[-0.035em] text-zinc-950">{mine ? "My work" : "Live Team Monitor"}</h1>
               <p className="mt-1 max-w-[62ch] text-sm leading-[22px] text-zinc-500">
-                {mine ? "Your tasks and private updates." : "Shared updates for the team. Changes come from the connected apps."} Last checked{" "}
+                {mine ? "Your tasks and private updates." : "Shared updates for the team."} Dashboard checked{" "}
                 <PhTooltip label={formatRelativeSince(lastUpdateMs, nowMs)} ph={Number.isFinite(lastUpdateMs) && lastUpdateMs > 0 ? manilaStamp(lastUpdateMs) : snap.generatedAtPh} />.
                 {refreshError && <span className="ml-1.5 text-red-600">Last refresh failed ({refreshError}).</span>}
               </p>
@@ -2128,7 +2007,10 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   </Badge>
                   {snap.todayPh && <Badge variant="outline">Since Manila midnight</Badge>}
                 </div>
-                <p className="text-[13.5px] leading-6 text-zinc-700">{snap.todaySummary}</p>
+                <p role="status" className="text-[13.5px] leading-6 text-zinc-700">
+                  {disconnected ? "Updates are delayed. Showing the last saved results while we reconnect."
+                    : awaitingUpdate ? "Waiting for updated source data." : snap.todaySummary}
+                </p>
                 {snap.scope === "personal" && snap.identityStatus?.note && (
                   <p className="text-xs text-amber-800">
                     {snap.identityStatus.note}{" "}
@@ -2137,7 +2019,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" size="xs" variant="outline" onClick={() => setRecapOpen((v) => !v)} className={RING}>
+                <Button type="button" size="xs" variant="outline" disabled={disconnected || awaitingUpdate} onClick={() => setRecapOpen((v) => !v)} className={RING}>
                   {recapOpen ? "Hide shift recap" : "Shift recap preview"}
                 </Button>
                 {mine && (
@@ -2147,7 +2029,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 )}
               </div>
             </div>
-            {recapOpen && snap.safeRecap && (
+            {!disconnected && !awaitingUpdate && recapOpen && snap.safeRecap && (
               <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-zinc-900">Meeting-safe shift recap ({snap.safeRecap.audience})</span>
@@ -2221,8 +2103,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <span className="mr-1 text-xs font-medium text-zinc-500">{mine ? "Today, mine" : "Today"}</span>
             <TodayChip
               count={snap.counts.activeCampaigns}
-              label={snap.counts.activeCampaigns === 1 ? "live campaign" : "live campaigns"}
-              tone={snap.counts.activeCampaigns > 0 ? "success" : "muted"}
+              label={cmsCurrent ? (snap.counts.activeCampaigns === 1 ? "live campaign" : "live campaigns") : "at last CMS sync"}
+              tone={cmsCurrent && snap.counts.activeCampaigns > 0 ? "success" : "muted"}
               onClick={() => openTab("campaigns")}
             />
             <TodayChip count={snap.counts.overdueItems} label="overdue tasks and asks" tone={snap.counts.overdueItems > 0 ? "destructive" : "muted"} onClick={() => openTab("calendar")} />
@@ -2240,8 +2122,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               icon={<Inbox />}
               label={mine ? "My open asks" : "Open asks"}
               value={snap.counts.openAsks.toLocaleString()}
-              pill={newAskCount > 0 ? <Badge variant="success" className="px-1.5 py-0 text-[11px]">{newAskCount} new</Badge> : undefined}
-              sub={`${snap.counts.answeredAsks} recently answered`}
+              sub={`${snap.counts.answeredAsks} answered`}
             >
               <SplitBar
                 a={snap.counts.answeredAsks}
@@ -2278,15 +2159,15 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               icon={<Rss />}
               label={`Updates ${period}`}
               value={snap.counts.eventsInWindow.toLocaleString()}
-              sub={`${snap.counts.healthySources} of ${snap.counts.totalSources} sources current`}
+              sub={`${currentSources} of ${snap.counts.totalSources} sources current`}
             >
               <Sparkline values={(snap.activityByDay || []).map((d) => d.count)} />
             </KpiCard>
             <KpiCard
               icon={<Megaphone />}
-              label="Live campaigns"
+              label={cmsCurrent ? "Live campaigns" : "Campaigns at last sync"}
               value={snap.counts.activeCampaigns.toLocaleString()}
-              pill={snap.counts.activeCampaigns > 0 ? <span aria-hidden="true" className="size-2 rounded-full bg-emerald-500 ring-4 ring-emerald-50" /> : undefined}
+              pill={cmsCurrent && snap.counts.activeCampaigns > 0 ? <span aria-hidden="true" className="size-2 rounded-full bg-emerald-500 ring-4 ring-emerald-50" /> : undefined}
               sub={`${snap.stats.cmsPublished} of ${snap.stats.cmsPages} CMS pages published`}
             >
               <div role="img" aria-label={`${snap.stats.cmsPublished} of ${snap.stats.cmsPages} CMS pages published`} className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
@@ -2337,21 +2218,10 @@ export function MonitorPage({ data }: { data: MonitorData }) {
 
           {scope === "personal" && (snap.notifications || []).length > 0 && (
             <div className="mt-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-zinc-900">In-portal digests &amp; reminders ({snap.notifications.filter((n) => !n.read).length} unread)</span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => void postMonitorAction("/my-work/notifications/read", { all: true }).then(() => reloadAfterAction())}
-                  className={RING}
-                >
-                  Mark all read
-                </Button>
-              </div>
+              <span className="text-xs font-semibold text-zinc-900">In-portal digests and reminders</span>
               <ul className="mt-2 divide-y divide-zinc-100">
                 {snap.notifications.slice(0, 6).map((n) => (
-                  <li key={n.id} className={cn("flex flex-wrap items-start justify-between gap-2 py-2 text-xs", n.read && "opacity-65")}>
+                  <li key={n.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-xs">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant={n.kind === "escalation" ? "warning" : n.kind === "recovery" ? "success" : "secondary"} className="text-[10.5px]">{n.kind.replace("_", " ")}</Badge>
@@ -2360,15 +2230,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                       </div>
                       <p className="mt-0.5 text-zinc-600">{n.body}</p>
                     </div>
-                    {!n.read && (
-                      <button
-                        type="button"
-                        onClick={() => void postMonitorAction("/my-work/notifications/read", { id: n.id }).then(() => reloadAfterAction())}
-                        className={cn("shrink-0 cursor-pointer rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-50", RING)}
-                      >
-                        Mark read
-                      </button>
-                    )}
                   </li>
                 ))}
               </ul>
@@ -2504,7 +2365,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <div className={PANEL}>
                   <PanelHeader
                     title={mine ? "Waiting on you" : "Needs attention"}
-                    description="Open questions and action items caught across team channels. They clear on their own once someone replies."
+                    description="Questions and requests from synced conversations."
                     icon={<Inbox />}
                     right={<Badge variant="outline" className="tabular-nums">{snap.counts.openAsks} open</Badge>}
                   />
@@ -2514,25 +2375,20 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                         <AskCard
                           key={a.id}
                           ask={a}
-                          isNew={mine && !a.reviewed}
                           todayKey={snap.manilaDate}
-                          busy={busyAskId === a.id}
-                          onItemState={scope === "personal" ? (it, p) => void handleItemState(it, p) : undefined}
-                          onAskStatus={mine && a.isPrivate ? (it, nextStatus) => void handleAskStatus(it, nextStatus) : undefined}
-                          onAskMeta={mine && a.isPrivate ? (it, act) => void handleAskMeta(it, act) : undefined}
                         />
                       ))}
                     </ul>
                   ) : (
                     <EmptyState
                       icon={<Sparkles />}
-                      title="All clear here"
+                      title="No open asks found"
                       body={
                         hasFilter
                           ? "No open asks match your current search or category filter."
                           : mine
-                            ? "Nothing is waiting on you right now. Open Team Monitor to see everyone's asks."
-                            : "No open asks waiting right now."
+                            ? "No matching asks in your synced conversations."
+                            : "No matching asks in synced team conversations."
                       }
                     />
                   )}
@@ -2547,8 +2403,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                             <CircleCheck className="size-3.5" />
                           </span>
                           <span className="min-w-0">
-                            <span className="block text-sm font-semibold tracking-[-0.01em] text-zinc-950">Recently answered</span>
-                            <span className="block truncate text-xs text-zinc-500">Cleared on their own once a real reply landed.</span>
+                            <span className="block text-sm font-semibold tracking-[-0.01em] text-zinc-950">Answered asks</span>
+                            <span className="block truncate text-xs text-zinc-500">Based on replies in synced conversations.</span>
                           </span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5">
@@ -2563,10 +2419,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                           <AskCard
                             key={a.id}
                             ask={a}
-                            isNew={false}
                             todayKey={snap.manilaDate}
-                            busy={busyAskId === a.id}
-                            onAskStatus={mine && a.isPrivate ? (it, nextStatus) => void handleAskStatus(it, nextStatus) : undefined}
                           />
                         ))}
                       </ul>
@@ -2667,11 +2520,11 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   {campaigns.length > 0 ? (
                     <ul className="grid min-w-0 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3">
                       {campaigns.map((c) => (
-                        <CampaignCard key={c.slug} c={c} nowMs={nowMs} />
+                        <CampaignCard key={c.slug} c={c} nowMs={nowMs} current={cmsCurrent} />
                       ))}
                     </ul>
                   ) : (
-                    <EmptyState icon={<Megaphone />} title="No live campaigns" body={hasFilter ? "No campaigns match your current filter." : "No active campaigns found in the CMS."} />
+                    <EmptyState icon={<Megaphone />} title={cmsCurrent ? "No live campaigns" : "Waiting for CMS data"} body={hasFilter ? "No campaigns match your current filter." : "No active campaigns in the last snapshot."} />
                   )}
                 </div>
                 <div className={PANEL}>

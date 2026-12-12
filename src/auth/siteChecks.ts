@@ -156,8 +156,7 @@ export async function siteCheckRequest(
   if (!data || typeof data.id !== "string" || !data.id.trim()) return respond({ error: "Select a record first" }, 400);
   const { id, action } = data;
   if (action === "claim" || action === "escalate") {
-    const result = await watchdog.incidentAction(id, action, user.email);
-    return respond(result, result.ok ? 200 : 409);
+    return respond({ error: "Incident status comes from automatic checks." }, 405);
   }
   if (user.role !== "admin") return respond({ error: "Admin access required" }, 403);
   if (decisions.has(action as ReviewDecision)) {

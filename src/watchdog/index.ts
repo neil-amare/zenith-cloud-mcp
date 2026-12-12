@@ -1184,22 +1184,4 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
   async listIncidents(resolved: boolean, offset: number, severity?: "warning" | "critical") {
     return incidentPage(this.env.HEALTH_DB, resolved, offset, severity);
   }
-
-  async incidentAction(id: string, action: "claim" | "escalate", actor: string) {
-    const result = await this.env.HEALTH_DB.prepare(`INSERT INTO incident_events(incident_id, action, actor, recorded_ms)
-      SELECT incident_id, ?1, ?2, ?3 FROM incidents WHERE incident_id=?4 AND resolved_ms IS NULL
-      AND COALESCE((SELECT actor FROM incident_events WHERE incident_id=?4 AND action=?1 ORDER BY id DESC LIMIT 1),'')<>?2`)
-      .bind(action, actor, Date.now(), id).run();
-    return {ok: result.meta.changes === 1};
-  }
-
-  async acknowledgeIncident(incidentId: string, actorEmail: string): Promise<{ ok: boolean }> {
-    const nowMs = Date.now();
-    const res = await this.env.HEALTH_DB
-      .prepare("UPDATE incidents SET status = 'acknowledged', ack_by = ?1, ack_ms = ?2 WHERE incident_id = ?3 AND resolved_ms IS NULL")
-      .bind(actorEmail, nowMs, incidentId)
-      .run();
-    await buildSiteHealthSummary(this.env).catch(() => {});
-    return { ok: Number(res.meta?.changes || 0) > 0 };
-  }
 }

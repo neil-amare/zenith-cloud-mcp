@@ -464,6 +464,8 @@ export class PumbleConnector {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                text = excluded.text,
+               author_id = COALESCE(excluded.author_id, pumble_messages.author_id),
+               thread_root_id = COALESCE(excluded.thread_root_id, pumble_messages.thread_root_id),
                author_name = COALESCE(NULLIF(excluded.author_name, ''), pumble_messages.author_name),
                reply_count = excluded.reply_count,
                last_reply_at = excluded.last_reply_at,
@@ -627,6 +629,15 @@ export class PumbleConnector {
     }
 
     const rawChannels = [...channelMap.values()];
+    if (this.userId === WORKSPACE_USER_ID) {
+      // A previously public channel can become private and drop out of the ingest below.
+      const restricted = rawChannels.filter(ch => ch.isPrivate || !["channel", "public"].includes(ch.kind));
+      if (restricted.length) {
+        await this.db.prepare(`UPDATE pumble_channels SET is_private=1
+          WHERE is_private=0 AND id IN (SELECT value FROM json_each(?1))`)
+          .bind(JSON.stringify(restricted.map(ch => ch.id))).run();
+      }
+    }
     // Load admin channel policies so shared sync never indexes 1:1 DMs or self-notes,
     // and respects explicit per-channel deny/allow overrides for private team channels.
     const policyRows = await this.db
@@ -647,13 +658,21 @@ export class PumbleConnector {
     }
 
     // Load per-channel root MAX(ts) (thread_root_id IS NULL so replies don't hide old roots, P-04) and thread meta
+    const recentSince = Date.now() - 7 * 86400_000;
     const [wmRows, threadRows, stateRow] = await Promise.all([
       this.db
-        .prepare("SELECT channel_id, MAX(ts) as max_ts FROM pumble_messages WHERE deleted = 0 AND thread_root_id IS NULL GROUP BY channel_id")
-        .all<{ channel_id: string; max_ts: number | null }>(),
+        .prepare("SELECT channel_id, MAX(ts) as max_ts, MAX(captured_at) as checked_at FROM pumble_messages WHERE deleted = 0 AND thread_root_id IS NULL GROUP BY channel_id")
+        .all<{ channel_id: string; max_ts: number | null; checked_at: string }>(),
       this.db
-        .prepare("SELECT id, last_reply_at, reply_count FROM pumble_messages WHERE deleted = 0 AND (reply_count > 0 OR last_reply_at IS NOT NULL)")
-        .all<{ id: string; last_reply_at: number | null; reply_count: number }>(),
+        .prepare(`SELECT m.id, m.channel_id, m.last_reply_at, m.reply_count,
+            count(r.id) AS stored, max(r.ts) AS latest, max(r.captured_at) AS checked_at
+          FROM pumble_messages m LEFT JOIN pumble_messages r
+            ON r.thread_root_id=m.id AND r.deleted=0 AND r.channel_id=m.channel_id
+          WHERE m.deleted=0 AND m.thread_root_id IS NULL AND m.reply_count>0
+            AND (m.ts>=?1 OR m.last_reply_at>=?1)
+          GROUP BY m.id`)
+        .bind(recentSince)
+        .all<{ id: string; channel_id: string; last_reply_at: number | null; reply_count: number; stored: number; latest: number | null; checked_at: string | null }>(),
       this.db
         .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = 'pumble'")
         .first<{ cursor_meta_json: string | null }>(),
@@ -666,9 +685,15 @@ export class PumbleConnector {
     for (const r of wmRows.results) {
       existingChannelMaxTs.set(r.channel_id, Number(r.max_ts || 0));
     }
-    const existingThreadMeta = new Map<string, { lastReplyAt: number; replyCount: number }>();
-    for (const r of threadRows.results) {
-      existingThreadMeta.set(r.id, { lastReplyAt: Number(r.last_reply_at || 0), replyCount: Number(r.reply_count || 0) });
+    const lastChecked = new Map(wmRows.results.map(row => [row.channel_id, Date.parse(row.checked_at)]));
+    const recentThreads = new Map(threadRows.results.map(row => [row.id, row]));
+    const pendingThreads = new Map<string, Map<string, number>>();
+    for (const row of recentThreads.values()) {
+      const recentlyChecked = Date.now() - Date.parse(row.checked_at || "") < 15 * 60_000;
+      if (recentlyChecked && row.stored === row.reply_count && (row.latest || 0) >= (row.last_reply_at || 0)) continue;
+      const pending = pendingThreads.get(row.channel_id) ?? new Map<string, number>();
+      pending.set(row.id, row.last_reply_at || 0);
+      pendingThreads.set(row.channel_id, pending);
     }
 
     const wanted = args.channels?.length
@@ -678,6 +703,7 @@ export class PumbleConnector {
     wanted.sort((a, b) => (b.remoteLastMsgTs || 0) - (a.remoteLastMsgTs || 0));
 
     const messages: NonNullable<PumbleIngestPayload["messages"]> = [];
+    const verifiedReplies = new Map<string, string[]>();
     const seenMsgIds = new Set<string>();
     const limit = Math.min(Math.max(args.maxMessagesPerChannel ?? 50, 10), 200);
     const channelWatermarks: Record<string, { name: string; newestTs: number; remoteLastMsgTs: number; fetched: number; pages: number; threadsFetched: number; complete: boolean }> = {};
@@ -738,8 +764,11 @@ export class PumbleConnector {
       const storedMaxTs = existingChannelMaxTs.get(ch.id) || 0;
       const prevComplete = storedMaxTs > 0 ? (prevCompleteWatermarks[ch.id] ?? 0) : 0;
       const prevWatermark = prevComplete;
-      // Skip already-caught-up channels whose remote last message timestamp is not newer than our completed watermark
-      if (prevComplete > 0 && ch.remoteLastMsgTs > 0 && ch.remoteLastMsgTs <= prevComplete) {
+      // Thread replies and edits can leave the channel timestamp unchanged.
+      const pending = pendingThreads.get(ch.id) ?? new Map<string, number>();
+      const checkedRecently = Date.now() - (lastChecked.get(ch.id) || 0) < 15 * 60_000;
+      if (!pending.size && checkedRecently && prevComplete > 0 && ch.remoteLastMsgTs > 0 &&
+          ch.remoteLastMsgTs < recentSince && ch.remoteLastMsgTs <= prevComplete) {
         channelWatermarks[ch.id] = {
           name: ch.name,
           newestTs: Math.max(prevComplete, storedMaxTs),
@@ -759,7 +788,7 @@ export class PumbleConnector {
       let threadsFetched = 0;
       let reachedWatermarkOrEnd = false;
       let chHadError = false;
-      const threadsToFetch: Array<{ rootId: string; lastReplyAt: number }> = [];
+      const expectedReplies = new Map<string, number>();
 
       if (subrequests >= maxSubrequests) {
         anyPartial = true;
@@ -810,16 +839,16 @@ export class PumbleConnector {
             const rootInfo = m.threadRootInfo as { repliesCount?: number; lastReplyTimestampMilli?: number } | undefined;
             const replyCount = Number(rootInfo?.repliesCount || 0);
             const lastReplyAt = Number(rootInfo?.lastReplyTimestampMilli || 0);
-            if (replyCount > 0) {
-              const prevT = existingThreadMeta.get(String(m.id || ""));
-              // If we already stored this thread root and neither lastReplyAt nor replyCount grew, skip re-fetching it
-              const isNewerThread =
-                !prevT ||
-                lastReplyAt > prevT.lastReplyAt ||
-                replyCount > prevT.replyCount;
-              if (isNewerThread) {
-                threadsToFetch.push({ rootId: String(m.id || ""), lastReplyAt });
-              }
+            const rootId = String(m.id || "");
+            if (!rootId || rootInfo?.repliesCount == null) continue;
+            expectedReplies.set(rootId, replyCount);
+            const previous = recentThreads.get(rootId);
+            if (replyCount === 0) {
+              pending.delete(rootId);
+              if (previous?.stored) verifiedReplies.set(rootId, []);
+            } else if ((ts >= recentSince || lastReplyAt >= recentSince || ts > prevWatermark) &&
+                (pending.has(rootId) || previous?.stored !== replyCount || lastReplyAt > (previous?.latest || 0))) {
+              pending.set(rootId, lastReplyAt);
             }
           }
 
@@ -837,7 +866,8 @@ export class PumbleConnector {
         }
 
         // Fetch replies for threads whose reply count or lastReplyAt advanced (most recent threads first)
-        threadsToFetch.sort((a, b) => b.lastReplyAt - a.lastReplyAt);
+        const threadsToFetch = [...pending].map(([rootId, lastReplyAt]) => ({ rootId, lastReplyAt }))
+          .sort((a, b) => b.lastReplyAt - a.lastReplyAt);
         if (threadsToFetch.length > 20) {
           anyPartial = true;
           reachedWatermarkOrEnd = false;
@@ -853,8 +883,18 @@ export class PumbleConnector {
             const rResp = await this.apiRequest(`/workspaces/${ws}/channels/${ch.id}/messages/${t.rootId}/repliesV1`);
             const rRaw = rResp.data as { messages?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
             const rList = Array.isArray(rRaw) ? rRaw : Array.isArray(rRaw?.messages) ? rRaw.messages : [];
+            const expected = expectedReplies.get(t.rootId) ?? recentThreads.get(t.rootId)?.reply_count ?? 0;
+            const replies = new Set(rList.filter(r => r.id && !r.deleted && r.id !== t.rootId).map(r => String(r.id)));
+            if (replies.size !== expected || (!Array.isArray(rRaw) && !Array.isArray(rRaw?.messages))) {
+              anyPartial = true;
+              chHadError = true;
+              channelErrors.push({ channelId: ch.id, name: ch.name, error: `thread ${t.rootId}: ${replies.size} of ${expected} replies` });
+            } else if (expectedReplies.has(t.rootId)) {
+              verifiedReplies.set(t.rootId, [...replies]);
+            }
             threadsFetched++;
             for (const rm of rList) {
+              if (String(rm.id) === t.rootId) continue;
               const rts = pushMessage(ch.id, rm, t.rootId);
               if (rts > chNewest) chNewest = rts;
               fetched++;
@@ -895,6 +935,17 @@ export class PumbleConnector {
       };
     }
 
+    // Only a reply list matching the server's count can establish a deletion.
+    if (verifiedReplies.size) {
+      const missing = await this.db.prepare(`SELECT m.id,m.channel_id,m.ts,m.thread_root_id
+        FROM json_each(?1) roots JOIN pumble_messages m ON m.thread_root_id=roots.key
+        WHERE m.deleted=0 AND m.id NOT IN (SELECT value FROM json_each(roots.value))`)
+        .bind(JSON.stringify(Object.fromEntries(verifiedReplies)))
+        .all<{ id: string; channel_id: string; ts: number; thread_root_id: string }>();
+      for (const row of missing.results) {
+        messages.push({ id: row.id, channelId: row.channel_id, ts: row.ts, threadRootId: row.thread_root_id, deleted: true });
+      }
+    }
     const newestTs = Object.values(channelWatermarks).reduce((acc, w) => Math.max(acc, w.newestTs), 0);
     const remoteNewestTs = channels.reduce((acc, c) => Math.max(acc, c.remoteLastMsgTs), 0);
     const complete = !anyPartial && (remoteNewestTs === 0 || newestTs >= remoteNewestTs);
@@ -1146,6 +1197,7 @@ export class PumbleConnector {
            WHERE m.deleted = 0 ${visibilityClause} AND m.ts > ?1
              AND (m.ts > ?2 OR NOT EXISTS (
                SELECT 1 FROM change_feed f WHERE f.dedupe_key = 'pumble:' || m.id
+                 AND f.summary=substr(trim(replace(replace(m.text, char(10), ' '), char(13), ' ')),1,280)
              ))
            ORDER BY m.ts DESC, m.id DESC LIMIT ?3`,
         )

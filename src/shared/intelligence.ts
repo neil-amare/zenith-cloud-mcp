@@ -1008,12 +1008,15 @@ export async function upsertOpenAsks(
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
            ON CONFLICT(id) DO UPDATE SET
              ask_text = excluded.ask_text,
+             source_ref = COALESCE(excluded.source_ref, open_asks.source_ref),
              owner = COALESCE(excluded.owner, open_asks.owner),
              due_date = COALESCE(excluded.due_date, open_asks.due_date),
              status = CASE WHEN open_asks.status IN ('cleared', 'answered', 'likely_cleared') AND excluded.status = 'open' THEN open_asks.status ELSE excluded.status END,
              evidence_url = COALESCE(excluded.evidence_url, open_asks.evidence_url),
-             updated_at = CASE WHEN open_asks.ask_text != excluded.ask_text OR open_asks.status != excluded.status THEN excluded.updated_at ELSE open_asks.updated_at END
-           WHERE open_asks.owner_user_id = excluded.owner_user_id`,
+             updated_at = CASE WHEN open_asks.ask_text != excluded.ask_text
+               OR (excluded.status <> 'open' AND open_asks.status != excluded.status)
+               THEN excluded.updated_at ELSE open_asks.updated_at END
+           WHERE open_asks.owner_user_id = excluded.owner_user_id AND open_asks.source = excluded.source`,
         )
         .bind(
           a.id,
@@ -1026,7 +1029,7 @@ export async function upsertOpenAsks(
           a.status || "open",
           a.evidenceUrl || null,
           a.ts || now,
-          now,
+          a.ts || now,
           a.status === "cleared" ? now : null,
         ),
     );
@@ -1204,24 +1207,101 @@ export function isActiveManilaHours(utcDate: Date): boolean {
   return phtHour >= 9 || phtHour < 2;
 }
 
+const NEGATIVE_RESOLUTION = /\b(no idea|not yet|not (?:fully )?(?:complete|completed|fixed|resolved|confirmed|live|cleared)|no longer approved|not sure|not approved|not ok|not okay|not done|not ready|don't approve|do not approve|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i;
+
 export function detectResolutionText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   // A question is never a confirmation or approval
   if (/\?\s*$/.test(trimmed)) return false;
-  // Any denial, hesitation, or Taglish/English negation keeps the ask open
-  if (
-    /\b(no idea|not yet|not sure|not approved|not ok|not okay|not done|not ready|don't approve|do not approve|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|wait|hold on|blocked|later|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i.test(
-      trimmed,
-    )
-  ) {
-    return false;
-  }
+  if (NEGATIVE_RESOLUTION.test(trimmed)) return false;
   // Require a substantive decision/completion phrase (never bare "Thanks!" alone)
   if (/^(thanks!?|thank you!?|ty!?|salamat!?|noted!?|okay!?|ok!?)$/i.test(trimmed)) return false;
   return /\b(done|fixed|live now|pushed|merged|cleared|resolved|confirmed|completed|all clear|removed|updated on prod|applied|yess*!?|yes\b|oo\b|sige\b|tapos na|ayos na|ok na|okay na|keep it|got it|sounds good|approved|looks good|lgtm|go ahead)\b/i.test(
     trimmed,
   );
+}
+
+interface AskReply {
+  id: string;
+  status: string;
+  cleared_at: string | null;
+  cleared_reason: string | null;
+  text: string | null;
+  author_name: string | null;
+  ts: number | null;
+}
+
+// A thread reply answers at most the most recent question before it. Replay
+// stored replies too, so edits and earlier cross-thread guesses self-correct.
+export async function reconcilePumbleAsks(db: D1Database): Promise<number> {
+  const { results } = await db.prepare(`
+    WITH questions AS (
+      SELECT a.id, a.status, a.cleared_at, a.cleared_reason, m.channel_id, m.ts,
+        COALESCE(m.thread_root_id,m.id) AS root, NULLIF(m.author_id, '') AS author_id, m.author_name,
+        lead(m.ts) OVER (PARTITION BY m.channel_id, COALESCE(m.thread_root_id,m.id)
+                         ORDER BY m.ts,m.id) AS next_question
+      FROM open_asks a JOIN pumble_messages m ON m.id=substr(a.id,8)
+      JOIN pumble_channels c ON c.id=m.channel_id
+      WHERE a.source='pumble' AND a.owner_user_id=?1 AND m.deleted=0 AND m.ts<=?2 AND ${sharedPumbleChannelSql}
+    )
+    SELECT q.id,q.status,q.cleared_at,q.cleared_reason,r.text,r.author_name,r.ts
+    FROM questions q LEFT JOIN pumble_messages r
+      ON r.channel_id=q.channel_id AND r.thread_root_id=q.root AND r.deleted=0
+      AND r.ts>q.ts AND r.ts<=?2 AND (q.next_question IS NULL OR r.ts<q.next_question)
+      AND CASE WHEN NULLIF(r.author_id,'') IS NOT NULL AND q.author_id IS NOT NULL THEN r.author_id<>q.author_id
+               ELSE NULLIF(lower(trim(r.author_name)),'')<>NULLIF(lower(trim(q.author_name)),'') END
+    ORDER BY q.id,r.ts,r.id`).bind(WORKSPACE_USER_ID, Date.now()).all<AskReply>();
+  return reconcileReplies(db, results);
+}
+
+export async function reconcileMondayAsks(db: D1Database, threadRoots: Map<string, string>) {
+  if (threadRoots.size === 0) return 0;
+  // Monday exposes parentage in each live response. Only re-evaluate threads we saw.
+  const { results } = await db.prepare(`
+    WITH messages AS (
+      SELECT u.*, t.value AS root
+      FROM json_each(?1) t JOIN monday_updates u ON u.id=t.key
+    ), questions AS (
+      SELECT a.id,a.status,a.cleared_at,a.cleared_reason,m.root,m.item_id,m.author_name,m.created_at,
+        lead(m.created_at) OVER (PARTITION BY m.item_id,m.root ORDER BY m.created_at,m.id) AS next_question
+      FROM messages m JOIN open_asks a ON a.id='monday:' || m.id
+      WHERE a.owner_user_id=?2 AND a.source='monday'
+    )
+    SELECT q.id,q.status,q.cleared_at,q.cleared_reason,r.body AS text,r.author_name,
+      round(unixepoch(r.created_at,'subsec')*1000) AS ts
+    FROM questions q LEFT JOIN messages r ON r.item_id=q.item_id AND r.root=q.root
+      AND r.created_at>q.created_at AND (q.next_question IS NULL OR r.created_at<q.next_question)
+      AND NULLIF(lower(trim(r.author_name)),'')<>NULLIF(lower(trim(q.author_name)),'')
+    ORDER BY q.id,r.created_at,r.id`)
+    .bind(JSON.stringify(Object.fromEntries(threadRoots)), WORKSPACE_USER_ID).all<AskReply>();
+  return reconcileReplies(db, results);
+}
+
+async function reconcileReplies(db: D1Database, results: AskReply[]) {
+  const answers = new Map<string, AskReply>();
+  for (const row of results) {
+    if (row.ts && row.ts > Date.now()) continue;
+    if (!answers.has(row.id) || (row.text && (detectResolutionText(row.text) || NEGATIVE_RESOLUTION.test(row.text)))) {
+      answers.set(row.id, row);
+    }
+  }
+  const writes: D1PreparedStatement[] = [];
+  let closed = 0;
+  for (const row of answers.values()) {
+    const text = row.text || "";
+    const answered = row.ts !== null && detectResolutionText(text);
+    const status = answered ? "answered" : "open";
+    const time = answered ? normalizeIsoUtc(row.ts) : null;
+    const reason = answered ? `Reply from ${row.author_name || "teammate"}: ${text.replace(/\s+/g, " ").slice(0,120)}` : null;
+    if (status === row.status && time === row.cleared_at && reason === row.cleared_reason) continue;
+    if (answered && row.status !== "answered") closed++;
+    writes.push(db.prepare(`UPDATE open_asks SET status=?1, cleared_at=?2, cleared_reason=?3,
+      updated_at=COALESCE(?2,created_at) WHERE id=?4 AND owner_user_id=?5 AND status=?6`)
+      .bind(status, time, reason, row.id, WORKSPACE_USER_ID, row.status));
+  }
+  for (let i = 0; i < writes.length; i += 60) await db.batch(writes.slice(i, i + 60));
+  return closed;
 }
 
 export async function autoDetectClearedAsks(
@@ -1235,7 +1315,7 @@ export async function autoDetectClearedAsks(
     .bind(ownerUserId)
     .all<{ id: string; source: string; source_ref: string | null; ask_text?: string | null; owner: string | null; created_at: string }>();
   const updates: D1PreparedStatement[] = [];
-  const now = new Date().toISOString();
+  const usedReplies = new Set<string>();
   const negativeReplyRe = /\b(no idea|not sure|not yet|not approved|not ok|not okay|not done|not ready|disapproved|rejected|still checking|still working|can't|cannot|haven't|didn't|idk|dunno|not me|hindi\b|di pa|di ok|di approved|wala pa|wait lang|teka|sandali|mamaya|checking pa|hold muna|bawal pa|huwag|wag muna)\b/i;
   const extractKeywords = (s: string) =>
     new Set(
@@ -1245,15 +1325,15 @@ export async function autoDetectClearedAsks(
         .split(/\s+/)
         .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "just", "please", "confirm", "check", "update", "about", "there", "their", "would", "could", "should"].includes(w)),
     );
+  openRows.results.sort((a, b) => b.created_at.localeCompare(a.created_at));
   for (const ask of openRows.results) {
     const askOwner = (ask.owner || "").trim().toLowerCase();
     const ownerFirst = askOwner.split(/[\s.@]/)[0] || "";
     const askIdTail = ask.id.includes(":") ? ask.id.slice(ask.id.lastIndexOf(":") + 1) : ask.id;
-    const isChannel = Boolean(ask.source_ref && ask.source_ref.startsWith("#"));
     const isDm = Boolean(ask.source_ref && /^dm:/i.test(ask.source_ref));
     const askKeywords = extractKeywords(ask.ask_text || "");
     const match = recentMessages.find((m) => {
-      if (m.source !== ask.source) return false;
+      if (m.source !== ask.source || (m.id && usedReplies.has(m.id))) return false;
       if (!m.ref || !ask.source_ref || m.ref !== ask.source_ref) return false;
       if (m.ts <= ask.created_at) return false;
       if (negativeReplyRe.test(m.text)) return false;
@@ -1262,7 +1342,7 @@ export async function autoDetectClearedAsks(
       const differentPersonReplied = Boolean(askOwner && replyAuthor && replyAuthor !== askOwner);
       const sameThread = Boolean(m.threadRootId && m.threadRootId === askIdTail);
       const hasResolution = detectResolutionText(m.text);
-      if (sameThread && hasResolution) return true;
+      if (m.threadRootId) return sameThread && differentPersonReplied && hasResolution;
       const lowerReply = m.text.toLowerCase();
       const mentionsAsker = Boolean(ownerFirst && ownerFirst.length >= 3 && lowerReply.includes(ownerFirst));
       let keywordOverlap = false;
@@ -1271,17 +1351,10 @@ export async function autoDetectClearedAsks(
           if (lowerReply.includes(kw)) { keywordOverlap = true; break; }
         }
       }
-      // In an explicit DM, a genuine resolution reply from the other person clears the ask
-      if (isDm && differentPersonReplied && hasResolution) return true;
-      // In a group conversation or channel (with or without #), require thread match, asker mention + resolution, or keyword overlap + resolution
-      if (!isChannel && !isDm && differentPersonReplied && hasResolution && (sameThread || mentionsAsker || keywordOverlap)) return true;
-      if (mentionsAsker && hasResolution) return true;
-      if (hasResolution && keywordOverlap) return true;
-      return false;
+      return differentPersonReplied && hasResolution && (isDm || mentionsAsker || keywordOverlap);
     });
     if (match) {
-      const strongResolution = detectResolutionText(match.text);
-      const nextStatus = strongResolution ? "answered" : "likely_cleared";
+      if (match.id) usedReplies.add(match.id);
       const reason = `Reply from ${match.author || "teammate"}: ${match.text.replace(/\s+/g, " ").slice(0, 120)}`;
       const realLink = extractLinks(match.text)[0] || null;
       updates.push(
@@ -1289,7 +1362,7 @@ export async function autoDetectClearedAsks(
           .prepare(
             "UPDATE open_asks SET status = ?1, updated_at = ?2, cleared_at = ?3, cleared_reason = ?4, evidence_url = COALESCE(evidence_url, ?5) WHERE id = ?6 AND status = 'open'",
           )
-          .bind(nextStatus, now, match.ts, reason, realLink, ask.id),
+          .bind("answered", match.ts, match.ts, reason, realLink, ask.id),
       );
     }
   }

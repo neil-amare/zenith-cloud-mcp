@@ -2,12 +2,19 @@ import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
+vi.mock("@cloudflare/workers-oauth-provider", () => ({
+  OAuthAuthorizationServer: class { getOAuthApi() { return {}; } },
+}));
 import { liveSources } from "../src/auth/html.js";
+import AuthServer from "../src/auth/index.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
 import { verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../src/shared/identityLinks.js";
 import { upsertOpenAsks } from "../src/shared/intelligence.js";
+import { skippedSharedSyncs } from "../src/shared/syncScope.js";
+import { putCredential } from "../src/shared/vault.js";
 import { PumbleConnector } from "../src/connectors/pumble.js";
-import { syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
+import { runSyncSources, syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
+import { CheckoutConnector } from "../src/connectors/checkout.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
@@ -427,12 +434,14 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     sqlite.prepare("INSERT INTO monitor_user_prefs (user_id, role_view, lang, digest_opt_in, digest_channel, quiet_start_ph, quiet_end_ph, updated_at) VALUES ('u1', 'marketing', 'tl', 1, 'portal_preview', '21:00', '08:00', ?)").run(nowIso);
     sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('pumble:pumble', '__workspace__', 'pumble', '#campaigns', 'Urgent: approve lp-1 price?', 'Ana', 'open', ?, ?)").run(nowIso, nowIso);
     sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, handoff_note, updated_by, updated_at) VALUES ('pumble:pumble', 'u1@example.test', 'backup@example.test', 'Confirm before 9pm', 'u1@example.test', ?)").run(nowIso);
+    expect((await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: now })).openAsks).toHaveLength(0);
+    sqlite.exec("UPDATE pumble_messages SET text='u1@example.test can you approve lp-1 today?' WHERE id='pumble'");
     const snap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: now });
     expect(snap.prefs.lang).toBe("tl");
     expect(snap.quietHoursActive).toBe(true);
     expect(snap.todaySummary).toContain("mahalagang tanong");
-    expect(snap.openAsks[0]?.relation).toBe("assigned_to_me");
-    expect(snap.openAsks[0]?.backupEmail).toBe("backup@example.test");
+    expect(snap.openAsks[0]?.relation).toBe("mentioned");
+    expect(snap.openAsks[0]).not.toHaveProperty("backupEmail");
     // Shared view stays strictly default English and never leaks personal prefs
     const sharedSnap = await buildMonitorSnapshot(db, "u1", { scope: "shared", nowMs: now });
     expect(sharedSnap.prefs.lang).toBe("en");
@@ -560,6 +569,152 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect((await buildMonitorSnapshot(db, "u1")).openAsks).toHaveLength(0);
   });
 
+  it("rejects old status buttons even when a browser still has the previous portal loaded", async () => {
+    const server = Object.create(AuthServer.prototype) as AuthServer;
+    Object.assign(server, { env: { ISSUER: "https://auth.example.test", MCP_SERVER_URL: "https://mcp.example.test" } });
+    for (const path of ["/my-work/asks/update", "/my-work/asks/meta", "/my-work/item-state",
+      "/my-work/notifications/read", "/monitor/asks/update", "/monitor/incidents/ack"]) {
+      const response = await server.fetch(new Request("https://auth.example.test" + path, { method: "POST" }));
+      expect(response.status).toBe(405);
+    }
+  });
+
+  it("uses a reply once, in its own thread, and reopens on corrections and deletions", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.now() - 10000;
+    const pumble = new PumbleConnector(db, "test", "https://example.test");
+    const sync = () => syncPumbleSource({ db, pumble } as SyncEngineDeps, false);
+    const read = () => buildMonitorSnapshot(db, "u1");
+    const question = "Can we approve the launch banner?";
+    const messages = [
+      { id: "a", threadRootId: null, authorId: "1", text: question },
+      { id: "b", threadRootId: null, authorId: "1", text: question },
+      { id: "child", threadRootId: "a", authorId: "1", text: question },
+      { id: "self", threadRootId: "b", authorId: "1", text: "Approved" },
+      { id: "elsewhere", threadRootId: "other", authorId: "2", text: "Launch banner done" },
+      { id: "reply", threadRootId: "a", authorId: "2", text: "Approved" },
+    ].map((m, i) => ({ ...m, channelId: "c", authorName: "Name " + m.authorId, ts: now + i }));
+    await pumble.ingestSnapshot({ channels: [{ id: "c", name: "launch" }], messages });
+    await sync();
+    sqlite.exec("UPDATE open_asks SET status='answered', cleared_reason='Reply from wrong thread' WHERE id='pumble:b'");
+    await sync();
+    expect((await read()).answeredAsks.map(a => a.id)).toEqual(["pumble:child"]);
+    expect((await read()).openAsks).toHaveLength(2);
+    expect((await sync()).autoClearedAsks).toBe(0);
+    const reply = messages[5];
+    await pumble.ingestSnapshot({ messages: [{ ...reply, text: "Not approved" }] });
+    await sync();
+    expect((await read()).answeredAsks).toHaveLength(0);
+    await pumble.ingestSnapshot({ messages: [reply, { ...reply, id: "correction", text: "Not yet", ts: now + 6 }] });
+    await sync();
+    expect((await read()).answeredAsks).toHaveLength(0);
+    sqlite.exec("UPDATE pumble_messages SET deleted=1 WHERE id='correction'");
+    await sync();
+    expect((await read()).answeredAsks).toHaveLength(1);
+    sqlite.exec("UPDATE pumble_messages SET deleted=1 WHERE id='reply'");
+    await sync();
+    expect((await read()).answeredAsks).toHaveLength(0);
+  });
+
+  it("retries missing replies when Pumble reports the same channel and thread timestamps", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    await putCredential(db, "test-key", "pumble", "api_token", {
+      workspaceId: "w", selfUserId: "user", apiKey: "test",
+    }, {}, null);
+    const pumble = new PumbleConnector(db, "test-key", "https://example.test");
+    const ts = Date.now() - 60000;
+    let replies = 0;
+    let count = 1;
+    let isPrivate = false;
+    vi.spyOn(pumble, "apiRequest").mockImplementation(async path => {
+      if (path.endsWith("/workspaceUsers")) return { status: 200, data: [] };
+      if (path.endsWith("/repliesV1")) {
+        replies++;
+        return { status: 200, data: replies === 1 ? [] : [{ id: "r", author: "2", timestampMilli: ts + 1, text: "Approved" }] };
+      }
+      if (path.includes("/messages?")) return { status: 200, data: [{
+        id: "m", author: "1", timestampMilli: ts, text: "Can we approve the launch banner?",
+        threadRootInfo: { repliesCount: count, lastReplyTimestampMilli: count ? ts + 1 : 0 },
+      }] };
+      return { status: 200, data: [{ id: "c", name: "launch", isPrivate, lastMessageTimestampMilli: ts }] };
+    });
+    const sync = () => syncPumbleSource({ db, pumble } as SyncEngineDeps);
+    expect((await sync()).status).toBe("partial");
+    expect((await sync()).status).toBe("complete");
+    expect((await buildMonitorSnapshot(db, "u1")).answeredAsks.map(a => a.id)).toEqual(["pumble:m"]);
+    await sync();
+    expect(replies).toBe(2);
+    count = 0;
+    await sync();
+    expect((await buildMonitorSnapshot(db, "u1")).openAsks.map(a => a.id)).toEqual(["pumble:m"]);
+    expect(sqlite.prepare("SELECT deleted FROM pumble_messages WHERE id='r'").get()).toEqual({ deleted: 1 });
+    isPrivate = true;
+    expect((await sync()).status).toBe("partial");
+    expect((await buildMonitorSnapshot(db, "u1")).openAsks).toHaveLength(0);
+  });
+
+  it("keeps skipped shared runs pending until a new checkpoint arrives", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const nowMs = Date.parse("2026-12-12T20:00:00+08:00");
+    const before = new Date(nowMs - 60000).toISOString();
+    const skipped = new Date(nowMs - 1000).toISOString();
+    sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at) VALUES ('pumble','complete',?)").run(before);
+    sqlite.prepare("INSERT INTO sync_run_history(source,status,started_at,finished_at) VALUES ('pumble','skipped',?,?)").run(before, skipped);
+    const health = async () => (await buildMonitorSnapshot(db, "u1", { nowMs })).sources.find(s => s.source === "pumble");
+    expect((await health())?.status).toBe("stale");
+    expect(await skippedSharedSyncs(db)).toEqual(new Set(["pumble"]));
+    sqlite.prepare("UPDATE sync_state SET last_sync_at=?").run(new Date(nowMs).toISOString());
+    expect((await health())?.status).toBe("complete");
+    expect((await skippedSharedSyncs(db)).size).toBe(0);
+  });
+
+  it("leaves Checkout freshness and the last real run intact during cached reads", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const checkout = new CheckoutConnector(db, "test", undefined, "https://example.test", "test");
+    const deps = { db, checkout } as SyncEngineDeps;
+    const last = new Date(Date.now() - 300 * 60000).toISOString();
+    sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at) VALUES ('checkout','complete',?)").run(last);
+    const cached = await runSyncSources(deps, ["checkout"], { refreshLive: false });
+    expect(cached.checkout.mode).toBe("cache_only");
+    vi.spyOn(checkout, "overview").mockRejectedValueOnce(new Error("Unreadable cache"));
+    const result = await runSyncSources(deps, ["checkout"], { refreshLive: false });
+    expect(result.checkout.status).toBe("error");
+    expect(sqlite.prepare("SELECT last_sync_at, status FROM sync_state WHERE source='checkout'").get())
+      .toEqual({ last_sync_at: last, status: "complete" });
+    expect(sqlite.prepare("SELECT count(*) n FROM sync_run_history").get()).toEqual({ n: 0 });
+  });
+
+  it("expires campaigns at the end of the window and rejects stale or malformed CMS snapshots", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const nowMs = Date.parse("2026-12-12T20:00:00+08:00");
+    const stamp = new Date(nowMs).toISOString();
+    sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at) VALUES ('cms','complete',?)").run(stamp);
+    const put = sqlite.prepare("INSERT OR REPLACE INTO source_snapshots(kind,payload_json,updated_at) VALUES ('cms_summary',?,?)");
+    const read = () => buildMonitorSnapshot(db, "u1", { nowMs });
+    for (const bad of ["invalid", '{"activeCampaigns":"oops"}']) {
+      put.run(bad, stamp);
+      expect((await read()).sources.find(s => s.source === "cms")?.status).toBe("partial");
+    }
+    const payload = JSON.stringify({
+      activeCampaigns: [{ slug: "expired", endAt: stamp }, { slug: "current" }],
+      draftCampaignsInWindow: [{ slug: "past", endAt: stamp }],
+    });
+    put.run(payload, new Date(nowMs - 33 * 60000).toISOString());
+    const stale = await read();
+    expect(stale.sources.find(s => s.source === "cms")?.status).toBe("stale");
+    expect(stale.todaySummary).not.toContain("is live");
+    expect(stale.safeRecap.text).not.toContain("Running");
+    put.run(payload, stamp);
+    const fresh = await read();
+    expect(fresh.campaigns.map(c => c.slug)).toEqual(["current"]);
+    expect(fresh.todaySummary).toContain("1 campaign is live");
+  });
+
   it("keeps missing, late and incomplete shared syncs out of the live count", async () => {
     const { sqlite, db } = makeSqliteD1("migrations");
     openDbs.push(sqlite);
@@ -567,8 +722,13 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const insert = sqlite.prepare("INSERT INTO sync_state (source, status, last_sync_at, cursor_meta_json) VALUES (?, 'complete', ?, ?)");
     insert.run("pumble", new Date(now - 21 * 60000).toISOString(), "{}");
     insert.run("monday", new Date(now).toISOString(), JSON.stringify({ fetchedCount: 9, expectedCount: 12 }));
-    insert.run("checkout", new Date(now - 90 * 60000).toISOString(), "{}");
+    const checkoutAt = new Date(now - 90 * 60000).toISOString();
+    insert.run("checkout", checkoutAt, "{}");
     insert.run("cms", null, "{}");
+    const missing = await buildMonitorSnapshot(db, "u1", { nowMs: now });
+    expect(missing.counts.healthySources).toBe(0);
+    expect(missing.todaySummary).toContain("delayed or incomplete");
+    sqlite.prepare("INSERT INTO source_snapshots(kind,payload_json,updated_at) VALUES ('checkout_diff', '{\"splitDeltas\":[]}', ?)").run(checkoutAt);
     const snapshot = await buildMonitorSnapshot(db, "u1", { nowMs: now });
     expect(snapshot.counts.healthySources).toBe(1);
     expect(snapshot.counts.totalSources).toBe(6);

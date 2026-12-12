@@ -739,13 +739,13 @@ export function registerIntelligenceTools(
 
   reg(
     "zenith_open_asks",
-    "Read synced requests. Add or clear requests in your own account.",
-    "Read, add, or clear items in the persistent cross-run open asks ledger stored in D1.",
+    "intelligence",
+    "Read synced requests. Add or clear only personal manual notes outside Monitor.",
     {
       action: z.enum(["list", "add", "clear"]).optional(),
       status: z.enum(["open", "answered", "likely_cleared", "cleared", "all"]).optional(),
       id: z.string().optional(),
-      source: z.string().optional(),
+      source: z.literal("manual").optional(),
       sourceRef: z.string().optional(),
       askText: z.string().optional(),
       owner: z.string().optional(),
@@ -759,11 +759,12 @@ export function registerIntelligenceTools(
       if (mode === "add") {
         if (!a.askText) throw new Error("askText is required to add an open ask");
         const id = a.id || `manual:${crypto.randomUUID().slice(0, 12)}`;
+        if (!id.startsWith("manual:")) throw new Error("Personal note IDs must start with manual:");
         const changed = await upsertOpenAsks(deps.db, [
           {
             id,
             ownerUserId: actorUserId,
-            source: a.source || "manual",
+            source: "manual",
             sourceRef: a.sourceRef,
             askText: a.askText,
             owner: a.owner,
@@ -779,7 +780,7 @@ export function registerIntelligenceTools(
         if (!a.id) throw new Error("id is required to clear an open ask");
         const now = new Date().toISOString();
         const update = await deps.db
-          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?2, updated_at = ?2 WHERE owner_user_id = ?1 AND id = ?3")
+          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?2, updated_at = ?2 WHERE owner_user_id = ?1 AND id = ?3 AND source = 'manual'")
           .bind(actorUserId, now, a.id)
           .run();
         if (!update.meta.changes) throw new Error("This request is unavailable. Refresh your open requests.");

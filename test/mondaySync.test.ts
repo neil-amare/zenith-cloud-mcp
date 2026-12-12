@@ -8,6 +8,8 @@ import {
   normalizeBoardColumns,
 } from "../src/connectors/monday.js";
 import { syncMondaySource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
+import { buildMonitorSnapshot } from "../src/auth/monitorData.js";
+import { reconcileMondayAsks, upsertOpenAsks } from "../src/shared/intelligence.js";
 import { putCredential } from "../src/shared/vault.js";
 
 function makeMigratedD1(): { sqlite: DatabaseSync; db: D1Database } {
@@ -24,7 +26,10 @@ function makeMigratedD1(): { sqlite: DatabaseSync; db: D1Database } {
       bind(...values: SQLInputValue[]) { rawArgs = values; return this; },
       async all() { return { results: statement.all(...ordered()) }; },
       async first() { return statement.get(...ordered()) ?? null; },
-      async run() { return { meta: statement.run(...ordered()) }; },
+      async run() {
+        if (statement.columns().length) return this.all();
+        return { meta: statement.run(...ordered()) };
+      },
     };
   };
   const db = {
@@ -63,9 +68,64 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
       return { status: 200, data: { data: { items } } };
     });
     const prepare = vi.spyOn(db, "prepare");
-    await connector.syncRecentUpdates();
+    const result = await connector.syncRecentUpdates();
+    expect(result.errors).toHaveLength(2);
     expect(sqlite.prepare("SELECT id FROM monday_updates ORDER BY id").all()).toEqual([{ id: "old1" }, { id: "old2" }]);
     expect(prepare.mock.calls.filter(([sql]) => sql.includes("FROM monday_updates WHERE item_id"))).toHaveLength(1);
+  });
+
+  it("fetches additional comment pages only for full cards and reconciles after the final page", async () => {
+    const { sqlite, db } = makeMigratedD1();
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    sqlite.prepare("INSERT INTO monday_items(id,board_id,name,updated_at,captured_at) VALUES ('1','b','task',?,?),('2','b','empty',?,?)")
+      .run(now, now, now, now);
+    sqlite.prepare("INSERT INTO monday_updates(id,item_id,created_at,captured_at) VALUES ('deleted','1',?,?)").run(now, now);
+    const connector = new MondayConnector(db, "test-key", "https://example.test");
+    const graphql = vi.spyOn(connector, "graphql").mockImplementation(async (_, vars) => {
+      const items = (vars?.ids as string[]).map(id => ({
+        id, updates: id === "2" ? [] : Array.from({ length: vars?.page === 1 ? 25 : 1 }, (_, i) =>
+          ({ id: `${vars?.page}-${i}`, text_body: "Comment", created_at: now, replies: [] })),
+      }));
+      return { status: 200, data: { data: { items } } };
+    });
+    expect(await connector.syncRecentUpdates()).toMatchObject({ itemsChecked: 2, updatesSaved: 26, errors: [] });
+    expect(graphql.mock.calls[1][1]).toMatchObject({ ids: ["1"], page: 2 });
+    expect(sqlite.prepare("SELECT count(*) n FROM monday_updates").get()).toEqual({ n: 26 });
+    expect(sqlite.prepare("SELECT id FROM monday_updates WHERE id='2-0'").get()).toEqual({ id: "2-0" });
+  });
+
+  it("follows the actual Monday discussion and drops revoked comments from the Monitor", async () => {
+    const { sqlite, db } = makeMigratedD1();
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    const created = new Date(Date.now() - 60000).toISOString();
+    sqlite.prepare("INSERT INTO monday_boards(id,name,kind,state,captured_at) VALUES ('b','Board','public','active',?)").run(now);
+    sqlite.prepare("INSERT INTO monday_items(id,board_id,name,updated_at,captured_at) VALUES ('1','b','Launch',?,?)").run(now, now);
+    const connector = new MondayConnector(db, "test-key", "https://example.test");
+    const askText = "Can we approve the launch banner?";
+    const replies = [{ id: "r", text_body: "Approved", created_at: now, creator: { name: "Bea" } }];
+    const updates = ["one", "two"].map(id => ({
+      id, text_body: askText, created_at: created, creator: { name: "Ana" }, replies: id === "one" ? replies : [],
+    }));
+    vi.spyOn(connector, "graphql").mockResolvedValue({ status: 200, data: { data: { items: [
+      { id: "1", name: "Launch", board: { id: "b" }, updates },
+    ] } } });
+    await upsertOpenAsks(db, updates.map(u => ({ id: "monday:" + u.id, source: "monday", askText, ts: created })));
+    const sync = async () => reconcileMondayAsks(db, (await connector.syncRecentUpdates()).threadRoots);
+    await sync();
+    sqlite.prepare("INSERT INTO change_feed(ts,source,kind,ref_id,dedupe_key) VALUES (?,'monday','comment','1','monday_update:one')").run(created);
+    const snap = await buildMonitorSnapshot(db, "me");
+    expect(snap.answeredAsks.map(a => a.id)).toEqual(["monday:one"]);
+    expect(snap.openAsks.map(a => a.id)).toEqual(["monday:two"]);
+    expect(snap.events).toHaveLength(1);
+    replies.length = 0;
+    await sync();
+    expect((await buildMonitorSnapshot(db, "me")).openAsks).toHaveLength(2);
+    sqlite.exec("UPDATE monday_boards SET kind='private'");
+    const revoked = await buildMonitorSnapshot(db, "me");
+    expect(revoked.events).toHaveLength(0);
+    expect(revoked.openAsks).toHaveLength(0);
   });
 
   it("extracts doneLabels from status settings_str and skips absent metadata", () => {
@@ -236,7 +296,7 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     sqlite.prepare("INSERT INTO monday_items (id, board_id, name, updated_at, columns_json, captured_at) VALUES ('old_item', '5030774165', 'Preserved row', ?, '{}', ?)").run(nowIso, nowIso);
 
     const connector = new MondayConnector(db, "test-key", "https://tryzenith.monday.com");
-    vi.spyOn(connector, "syncRecentUpdates").mockResolvedValue({ itemsChecked: 0, updatesSaved: 0, errors: [], recentUpdates: [] });
+    vi.spyOn(connector, "syncRecentUpdates").mockResolvedValue({ itemsChecked: 0, updatesSaved: 0, errors: [], recentUpdates: [], threadRoots: new Map() });
     vi.spyOn(connector, "graphql").mockImplementation(async (query: string, vars?: Record<string, unknown>) => {
       if (query.includes("boards(limit: 50")) {
         return {

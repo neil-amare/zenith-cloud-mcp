@@ -538,7 +538,7 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
   registerCheckoutTools(reg, deps.checkout);
   registerComposioTools(reg, deps.composio, ctxActor.email, ctxActor.role === "admin");
   registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
-  registerSiteHealthTools(reg, env.WATCHDOG, ctxActor.email || ctxActor.actor);
+  registerSiteHealthTools(reg, env.WATCHDOG);
   const teamPumble = ctxActor.userId === WORKSPACE_USER_ID
     ? deps.pumble
     : new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER, WORKSPACE_USER_ID, env.AUTH_SERVER_URL);

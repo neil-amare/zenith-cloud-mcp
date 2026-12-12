@@ -22,6 +22,8 @@ import {
   maxIsoTimestamp,
   normalizeIsoUtc,
   putSourceSnapshot,
+  reconcileMondayAsks,
+  reconcilePumbleAsks,
   recordChangeFeed,
   recordTombstones,
   safeJsonParse,
@@ -179,6 +181,7 @@ export async function runSyncSources(
     sources.map(async (s) => {
       const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
       const stateKey = s === "amare" || s === "gmail" || s === "drive" ? scopedSyncStateKey(s, ownerUid) : s;
+      const cacheOnly = !refreshLive && !["wordpress", "cms", "klaviyo"].includes(s);
       const startedAt = new Date().toISOString();
       const startedMs = Date.now();
       const prevState = await deps.db
@@ -187,6 +190,7 @@ export async function runSyncSources(
         .first<{ status: string }>()
         .catch(() => null);
       const recordHistory = async (status: string, out: Record<string, unknown>, errText: string | null) => {
+        if (cacheOnly) return;
         const finishedAt = new Date().toISOString();
         const durMs = Math.max(0, Date.now() - startedMs);
         const fetched = typeof out.fetchedCount === "number" ? out.fetchedCount : null;
@@ -236,6 +240,10 @@ export async function runSyncSources(
         await recordHistory(String(results[s].status || "complete"), results[s], typeof results[s].error === "string" ? results[s].error : null);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        if (cacheOnly) {
+          results[s] = { status: "error", error: msg };
+          return;
+        }
         const failInfo = await updateSyncState(deps.db, stateKey, {
           status: "error",
           lastError: msg,
@@ -315,8 +323,8 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
     threadRootId: m.thread_root_id || null,
   }));
   const asks = extractAskCandidates(askInputs);
-  if (asks.length > 0) await upsertOpenAsks(deps.db, asks).catch(() => {});
-  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs).catch(() => 0);
+  if (asks.length > 0) await upsertOpenAsks(deps.db, asks);
+  const autoCleared = await reconcilePumbleAsks(deps.db);
 
   const errDetail =
     liveObj?.liveError ||
@@ -443,10 +451,10 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
         id: amareAskUid === WORKSPACE_USER_ID ? a.id : `amare:${amareAskUid}:${a.id.replace(/^amare:/, "")}`,
         ownerUserId: amareAskUid,
       })),
-    ).catch(() => {});
+    );
   }
   const amareOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
-  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs, amareOwnerUid).catch(() => 0);
+  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs, amareOwnerUid);
 
   if (refreshLive) {
     await updateSyncState(deps.db, scopedSyncStateKey("amare", amareOwnerUid), {
@@ -527,7 +535,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   const itemKey = (it: (typeof items)[number]) =>
     `monday:${it.id}:${it.group || "-"}:${normalizeIsoUtc(it.updatedAt) || it.updatedAt}`;
   const newItems = items.filter(it => it.updatedAt >= overlapIso || existing.get(itemKey(it)) !== itemSummary(it));
-  const newUpdates = updates.filter(u => u.created_at >= overlapIso || !existing.has(`monday_update:${u.id}`));
+  const newUpdates = updates.filter(u => u.created_at >= overlapIso || existing.get(`monday_update:${u.id}`) !== u.body.slice(0, 280));
 
   if (newItems.length > 0) {
     const monOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
@@ -575,6 +583,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   ];
   const inserted = await recordChangeFeed(deps.db, events);
 
+  const threadRoots = updSync && "threadRoots" in updSync ? updSync.threadRoots : null;
   const askInputs = newUpdates.map((u) => ({
     id: u.id,
     source: "monday",
@@ -584,8 +593,8 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
     ts: normalizeIsoUtc(u.created_at) || u.created_at,
   }));
   const asks = extractAskCandidates(askInputs);
-  if (asks.length > 0) await upsertOpenAsks(deps.db, asks).catch(() => {});
-  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs).catch(() => 0);
+  if (asks.length > 0) await upsertOpenAsks(deps.db, asks);
+  const autoCleared = threadRoots ? await reconcileMondayAsks(deps.db, threadRoots) : 0;
 
   const liveObj = live as {
     liveError?: string;
@@ -1605,6 +1614,9 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
   }>(deps.db, "checkout_state");
 
   const ov = await deps.checkout.overview(refreshLive);
+  if (!refreshLive) {
+    return { ...ov, status: ov.complete ? "complete" : "partial", mode: "cache_only", feedInserted: 0 };
+  }
   const curState = {
     pages: ov.pagesRows || [],
     offers: ov.offersRows || [],
@@ -1613,15 +1625,14 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
   const prevCorrupt = Boolean(prevChkSnap?.corrupt);
   const chkDiff = diffCheckoutState(prevCorrupt ? null : (prevChkSnap?.payload ?? null), curState);
 
-  const capturedAt = normalizeIsoUtc(refreshLive ? new Date().toISOString() : (ov as { updatedAt?: string | null }).updatedAt || null);
-  const eventTs = capturedAt || new Date().toISOString();
+  const capturedAt = new Date().toISOString();
   const events: ChangeFeedEvent[] = [];
   for (const d of chkDiff.splitDeltas) {
     if (d.leaderChanged || d.ordersDelta >= 5) {
       // Hash full test name + day + orders + leader so truncated names or repeated counts never collide (SE-26)
       const splitHash = shortStableHash(`${d.name}|${d.day}|${d.orders}|${d.leader}`);
       events.push({
-        ts: eventTs,
+        ts: capturedAt,
         source: "checkout",
         kind: d.leaderChanged ? "split_leader_changed" : "split_progress",
         refId: d.name.slice(0, 60),
@@ -1641,12 +1652,12 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
   // Write change_feed BEFORE advancing baseline snapshot; preserve last complete baseline if scrape was partial
   const inserted = await recordChangeFeed(deps.db, events);
   await Promise.all([
-    ...(isCompleteCheckout || !prevChkSnap?.payload
+    ...((isCompleteCheckout && ov.complete) || !prevChkSnap?.payload
       ? [putSourceSnapshot(deps.db, "checkout_state", { ...curState, complete: isCompleteCheckout && ov.complete })]
       : []),
     putSourceSnapshot(deps.db, "checkout_diff", chkDiff),
   ]);
-  const status = ov.pagesCount === 0 && ov.offersCount === 0 ? "partial" : ov.complete ? "complete" : "partial";
+  const status = isCompleteCheckout && ov.complete ? "complete" : "partial";
 
   await updateSyncState(deps.db, "checkout", {
     status,

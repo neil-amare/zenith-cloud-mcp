@@ -593,46 +593,6 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json({ ok: true, siteHealth }, { headers: { "Cache-Control": "private, no-cache" } });
     }
 
-    // Per-user private inbox actions: mark reviewed, snooze, follow, read later
-    if (url.pathname === "/my-work/item-state" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      const body = (await request.json().catch(() => null)) as {
-        itemKey?: string;
-        reviewed?: boolean;
-        followed?: boolean;
-        readLater?: boolean;
-        snoozedUntil?: string | null;
-      } | null;
-      const itemKey = String(body?.itemKey || "").trim().slice(0, 160);
-      if (!itemKey) return Response.json({ ok: false, error: "missing itemKey" }, { status: 400 });
-      const now = new Date().toISOString();
-      const existing = await this.env.DB
-        .prepare("SELECT reviewed_at, snoozed_until, followed, read_later FROM monitor_user_item_state WHERE user_id = ?1 AND item_key = ?2")
-        .bind(user.id, itemKey)
-        .first<{ reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }>()
-        .catch(() => null);
-      const nextReviewed = body?.reviewed !== undefined ? (body.reviewed ? now : null) : (existing?.reviewed_at ?? null);
-      const nextFollowed = body?.followed !== undefined ? (body.followed ? 1 : 0) : (existing?.followed ?? 0);
-      const nextReadLater = body?.readLater !== undefined ? (body.readLater ? 1 : 0) : (existing?.read_later ?? 0);
-      const nextSnoozed = body?.snoozedUntil !== undefined ? body.snoozedUntil : (existing?.snoozed_until ?? null);
-      await this.env.DB
-        .prepare(
-          `INSERT INTO monitor_user_item_state (user_id, item_key, reviewed_at, snoozed_until, followed, read_later, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-           ON CONFLICT(user_id, item_key) DO UPDATE SET
-             reviewed_at = excluded.reviewed_at,
-             snoozed_until = excluded.snoozed_until,
-             followed = excluded.followed,
-             read_later = excluded.read_later,
-             updated_at = excluded.updated_at`,
-        )
-        .bind(user.id, itemKey, nextReviewed, nextSnoozed, nextFollowed, nextReadLater, now)
-        .run();
-      return Response.json({ ok: true, itemKey, reviewed: Boolean(nextReviewed), followed: Boolean(nextFollowed), readLater: Boolean(nextReadLater), snoozedUntil: nextSnoozed });
-    }
-
     // Per-user saved filter views (create / delete)
     if (url.pathname === "/my-work/saved-views" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
@@ -694,70 +654,12 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json({ ok: true, prefs: { roleView, lang, digestOptIn: Boolean(digestOptIn), digestChannel, quietStartPh, quietEndPh } });
     }
 
-    // Ask ownership, backup, approver, reminder, escalation & handoff metadata (with correction audit)
-    if (url.pathname === "/my-work/asks/meta" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      const body = (await request.json().catch(() => null)) as {
-        askId?: string;
-        assigneeEmail?: string | null;
-        backupEmail?: string | null;
-        approverEmail?: string | null;
-        reminderAt?: string | null;
-        escalateAt?: string | null;
-        handoffNote?: string | null;
-      } | null;
-      const askId = String(body?.askId || "").trim().slice(0, 140);
-      if (!askId) return Response.json({ ok: false, error: "missing askId" }, { status: 400 });
-      const askRow = await this.env.DB
-        .prepare("SELECT id, status FROM open_asks WHERE id = ?1 AND owner_user_id = ?2")
-        .bind(askId, user.id)
-        .first<{ id: string; status: string }>()
-        .catch(() => null);
-      if (!askRow) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
-      const existing = await this.env.DB
-        .prepare("SELECT assignee_email, backup_email, approver_email, reminder_at, escalate_at, handoff_note FROM ask_workflow_meta WHERE ask_id = ?1")
-        .bind(askId)
-        .first<{ assignee_email: string | null; backup_email: string | null; approver_email: string | null; reminder_at: string | null; escalate_at: string | null; handoff_note: string | null }>()
-        .catch(() => null);
-      const cleanStr = (v: string | null | undefined, max: number) => (v === undefined ? undefined : v === null || !v.trim() ? null : v.trim().slice(0, max));
-      const nextAssignee = cleanStr(body?.assigneeEmail, 120) !== undefined ? cleanStr(body?.assigneeEmail, 120)! : (existing?.assignee_email ?? null);
-      const nextBackup = cleanStr(body?.backupEmail, 120) !== undefined ? cleanStr(body?.backupEmail, 120)! : (existing?.backup_email ?? null);
-      const nextApprover = cleanStr(body?.approverEmail, 120) !== undefined ? cleanStr(body?.approverEmail, 120)! : (existing?.approver_email ?? null);
-      const nextReminder = cleanStr(body?.reminderAt, 40) !== undefined ? cleanStr(body?.reminderAt, 40)! : (existing?.reminder_at ?? null);
-      const nextEscalate = cleanStr(body?.escalateAt, 40) !== undefined ? cleanStr(body?.escalateAt, 40)! : (existing?.escalate_at ?? null);
-      const nextNote = cleanStr(body?.handoffNote, 300) !== undefined ? cleanStr(body?.handoffNote, 300)! : (existing?.handoff_note ?? null);
-      const now = new Date().toISOString();
-      await this.env.DB
-        .prepare(
-          `INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, approver_email, reminder_at, escalate_at, handoff_note, updated_by, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-           ON CONFLICT(ask_id) DO UPDATE SET
-             assignee_email = excluded.assignee_email,
-             backup_email = excluded.backup_email,
-             approver_email = excluded.approver_email,
-             reminder_at = excluded.reminder_at,
-             escalate_at = excluded.escalate_at,
-             handoff_note = excluded.handoff_note,
-             updated_by = excluded.updated_by,
-             updated_at = excluded.updated_at`,
-        )
-        .bind(askId, nextAssignee, nextBackup, nextApprover, nextReminder, nextEscalate, nextNote, user.email, now)
-        .run();
-      await this.env.DB
-        .prepare("INSERT INTO ask_corrections (ask_id, actor_email, action, prev_status, next_status, note, created_at) VALUES (?1, ?2, 'workflow_meta', ?3, ?3, ?4, ?5)")
-        .bind(askId, user.email, askRow.status, `assignee=${nextAssignee || "none"}; backup=${nextBackup || "none"}${nextNote ? `; note=${nextNote}` : ""}`, now)
-        .run()
-        .catch(() => {});
-      return Response.json({ ok: true, askId, assigneeEmail: nextAssignee, backupEmail: nextBackup, approverEmail: nextApprover, reminderAt: nextReminder, escalateAt: nextEscalate, handoffNote: nextNote });
-    }
-
     if (request.method === "POST" && [
-      "/monitor/topics/override", "/monitor/asks/meta", "/monitor/asks/update",
+      "/my-work/item-state", "/my-work/asks/meta", "/my-work/asks/update", "/my-work/notifications/read",
+      "/monitor/incidents/ack", "/monitor/topics/override", "/monitor/asks/meta", "/monitor/asks/update",
       "/monitor/prefs", "/monitor/saved-views", "/monitor/item-state", "/monitor/notifications/read",
     ].includes(url.pathname)) {
-      return Response.json({ error: "Team Monitor is read-only." }, { status: 405 });
+      return Response.json({ error: "Monitor statuses come from synced sources." }, { status: 405 });
     }
 
     if (url.pathname === "/api/site-evidence") {
@@ -793,21 +695,6 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       await logAudit(this.env.DB, user.email, "watchdog", target ? "verify_target" : "priority_sweep", true, 0, { target: target || "priority_16" });
       if (wantsJson) return Response.json({ ok: true, result: res });
       return Response.redirect(`${this.env.ISSUER}/monitor?tab=site-health&flash=${encodeURIComponent(target ? `Checked ${target}` : "Verified live pages")}`, 302);
-    }
-
-    // Mark an in-portal notification as read (strictly scoped to signed-in user)
-    if (url.pathname === "/my-work/notifications/read" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      const body = (await request.json().catch(() => null)) as { id?: string; all?: boolean } | null;
-      const now = new Date().toISOString();
-      if (body?.all) {
-        await this.env.DB.prepare("UPDATE portal_notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL").bind(now, user.id).run();
-      } else if (body?.id) {
-        await this.env.DB.prepare("UPDATE portal_notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3").bind(now, String(body.id), user.id).run();
-      }
-      return Response.json({ ok: true });
     }
 
     // Admin-only single-source safe retry forwarded to the MCP scheduler with lease and audit log
@@ -920,26 +807,6 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.json(summary);
     }
 
-    if (url.pathname === "/monitor/incidents/ack" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
-      if (!user) return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
-      const ct = request.headers.get("Content-Type") || "";
-      let incidentId = "";
-      if (ct.includes("application/json")) {
-        const body = (await request.json().catch(() => null)) as { incidentId?: string } | null;
-        incidentId = String(body?.incidentId || "").trim();
-      } else {
-        const form = await request.formData().catch(() => null);
-        incidentId = String(form?.get("incidentId") || "").trim();
-      }
-      const ack = incidentId && this.env.WATCHDOG ? await this.env.WATCHDOG.acknowledgeIncident(incidentId, user.email) : { ok: false };
-      await logAudit(this.env.DB, user.email, "watchdog", "ack_incident", ack.ok, 0, { incidentId });
-      if (wantsJson) return Response.json(ack, { status: ack.ok ? 200 : 404 });
-      return Response.redirect(`${this.env.ISSUER}/monitor?tab=site-health&flash=${encodeURIComponent(ack.ok ? "Incident acknowledged" : "Incident not found")}`, 302);
-    }
-
     // Revoke a connected AI app OAuth grant (ChatGPT, Claude, etc.) from /connections
     if (url.pathname === "/connections/apps/revoke" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
@@ -952,70 +819,6 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         await logAudit(this.env.DB, user.email, "auth", "oauth_revoke_app", true, 0, { grantId });
       }
       return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Disconnected AI app")}`, 302);
-    }
-
-    if (url.pathname === "/my-work/asks/update" && request.method === "POST") {
-      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
-      const user = await getSignedInUser(request, this.env);
-      const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
-      if (!user) {
-        return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/my-work`, 302);
-      }
-      const ct = request.headers.get("Content-Type") || "";
-      let askId = "";
-      let nextStatus = "";
-      let note = "";
-      if (ct.includes("application/json")) {
-        const body = (await request.json().catch(() => null)) as { askId?: string; status?: string; note?: string } | null;
-        askId = String(body?.askId || "").trim();
-        nextStatus = String(body?.status || "").trim();
-        note = String(body?.note || "").trim().slice(0, 240);
-      } else {
-        const form = await request.formData();
-        askId = String(form.get("askId") || "").trim();
-        nextStatus = String(form.get("status") || "").trim();
-        note = String(form.get("note") || "").trim().slice(0, 240);
-      }
-      if (askId && (nextStatus === "cleared" || nextStatus === "open" || nextStatus === "answered")) {
-        const now = new Date().toISOString();
-        const prevRow = await this.env.DB
-          .prepare("SELECT status FROM open_asks WHERE id = ?1 AND owner_user_id = ?2")
-          .bind(askId, user.id)
-          .first<{ status: string }>()
-          .catch(() => null);
-        const reasonText = note || (nextStatus === "answered" ? `Marked answered by ${user.email}` : `Updated in Monitor by ${user.email}`);
-        const upd = await this.env.DB
-          .prepare(
-            `UPDATE open_asks
-             SET status = ?1,
-                 updated_at = ?2,
-                 cleared_at = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?2 ELSE NULL END,
-                 cleared_reason = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?3 ELSE NULL END
-             WHERE id = ?4 AND owner_user_id = ?5`,
-          )
-          .bind(nextStatus, now, reasonText, askId, user.id)
-          .run();
-        const changed = Number(upd.meta?.changes ?? 0);
-        if (changed === 0) {
-          await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", false, 0, { askId, nextStatus, reason: "not_found_or_forbidden" });
-          if (wantsJson) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
-          return Response.redirect(`${this.env.ISSUER}/my-work?error=${encodeURIComponent("Ask not found or cannot be updated.")}`, 302);
-        }
-        await this.env.DB
-          .prepare(
-            "INSERT INTO ask_corrections (ask_id, actor_email, action, prev_status, next_status, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-          )
-          .bind(askId, user.email, `status_${nextStatus}`, prevRow?.status || null, nextStatus, note || null, now)
-          .run()
-          .catch(() => {});
-        await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", true, 0, { askId, nextStatus });
-        if (wantsJson) {
-          return Response.json({ ok: true, askId, status: nextStatus, updatedAt: now });
-        }
-      } else if (wantsJson) {
-        return Response.json({ ok: false, error: "invalid_request" }, { status: 400 });
-      }
-      return Response.redirect(`${this.env.ISSUER}/my-work?flash=${encodeURIComponent(nextStatus === "cleared" ? "Marked ask as done" : "Reopened ask")}`, 302);
     }
 
     // Public benchmarks with a live freshness strip read straight from production sync_state

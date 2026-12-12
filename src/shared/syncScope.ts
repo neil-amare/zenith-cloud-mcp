@@ -32,6 +32,22 @@ export function syncIsCurrent(state: {
   return state.status === "complete" && state.ageMinutes !== null && state.ageMinutes >= 0 && state.ageMinutes <= limit;
 }
 
+const sharedSources = ["pumble", "monday", "wordpress", "cms", "checkout", "klaviyo"] as const;
+
+export async function skippedSharedSyncs(db: D1Database) {
+  const { results } = await db.prepare(`
+    SELECT h.source FROM json_each(?2) src
+    JOIN sync_run_history h ON h.id=(
+      SELECT id FROM sync_run_history
+      WHERE source=src.value AND scope_owner_id=?1 AND trigger_kind='scheduled'
+      ORDER BY finished_at DESC,id DESC LIMIT 1
+    )
+    WHERE h.status='skipped'
+      AND NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.source=h.source AND s.last_sync_at>=h.finished_at)
+  `).bind(WORKSPACE_USER_ID, JSON.stringify(sharedSources)).all<{ source: typeof sharedSources[number] }>();
+  return new Set(results.map(row => row.source));
+}
+
 export const sharedPumbleChannelSql = `c.kind IN ('channel','public','private')
   AND COALESCE((SELECT p.allowed FROM shared_channel_policies p WHERE p.source='pumble' AND p.channel_id=c.id),
                c.is_private=0 AND c.kind<>'private')=1`;

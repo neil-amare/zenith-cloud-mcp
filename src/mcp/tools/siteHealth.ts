@@ -8,17 +8,14 @@ export interface WatchdogRpc {
   saveBrowserCheck(target: string, report: BrowserReport): Promise<{ok:boolean}>;
   migrationReview(id: string, decision: ReviewDecision, evidence: string, actor: string, previousId: number): Promise<{ok:boolean}>;
   listIncidents(resolved: boolean, offset: number, severity?: "critical" | "warning"): Promise<{incidents:WatchdogIncidentView[]; total:number}>;
-  incidentAction(id: string, action: "claim" | "escalate", actor: string): Promise<{ok:boolean}>;
   getSiteHealth(opts?: { forceRebuild?: boolean }): Promise<SiteHealthSummary>;
   checkTargetNow(targetIdOrUrl: string): Promise<{ ok: boolean; target?: unknown; result?: unknown; error?: string }>;
   runPrioritySweep(limit?: number): Promise<{ inventory: { targetsUpserted: number; pairsUpserted: number }; checked: number; summary: SiteHealthSummary }>;
-  acknowledgeIncident(incidentId: string, actorEmail: string): Promise<{ ok: boolean }>;
 }
 
 export function registerSiteHealthTools(
   reg: ToolRegistrar,
   watchdog: WatchdogRpc | undefined,
-  actorEmail: string,
 ) {
   const requireWatchdog = (): WatchdogRpc => {
     if (!watchdog) throw new Error("Zenith Watchdog service binding is not configured on this worker.");
@@ -155,15 +152,5 @@ export function registerSiteHealthTools(
       };
     },
     true,
-  );
-
-  reg(
-    "zenith_incident_acknowledge",
-    "watchdog",
-    "Acknowledge an open production site health incident under your email.",
-    {
-      incidentId: z.string().min(1),
-    },
-    async ({ incidentId }) => requireWatchdog().acknowledgeIncident(incidentId, actorEmail),
   );
 }

@@ -1157,36 +1157,62 @@ export class MondayConnector {
   async syncRecentUpdates(hoursBack = 168, maxItems: number | null = null) {
     const sinceIso = new Date(Date.now() - hoursBack * 3600_000).toISOString();
     const recentItems = await this.itemsSince(sinceIso, maxItems);
-    if (recentItems.length === 0) return { itemsChecked: 0, updatesSaved: 0, errors: [] as string[], recentUpdates: [] as Array<Record<string, unknown>> };
     const validIds = recentItems.map((i) => i.id).filter((id) => /^\d+$/.test(id));
-    const items: Array<Record<string, unknown>> = [];
+    const items = new Map<string, Record<string, unknown>>();
+    const completeIds: string[] = [];
     const errors: string[] = [];
-    for (let i = 0; i < validIds.length; i += 25) {
-      const batchIds = validIds.slice(i, i + 25);
-      try {
-        const resp = await this.graphql(
-          `query ($ids: [ID!]) {
-            items(ids: $ids) {
-              id name board { id }
-              updates(limit: 25) {
-                id text_body body created_at creator { name }
-                replies { id text_body body created_at creator { name } }
+    const pageSize = 25;
+    const maxPages = 10;
+    for (let i = 0; i < validIds.length; i += pageSize) {
+      let pending = validIds.slice(i, i + pageSize);
+      for (let page = 1; pending.length && page <= maxPages; page++) {
+        try {
+          const resp = await this.graphql(
+            `query ($ids: [ID!], $page: Int!, $limit: Int!) {
+              items(ids: $ids) {
+                id name board { id }
+                updates(limit: $limit, page: $page) {
+                  id text_body body created_at creator { name }
+                  replies { id text_body body created_at creator { name } }
+                }
               }
+            }`,
+            { ids: pending, page, limit: pageSize },
+          );
+          const data = resp.data as { data?: { items?: Array<Record<string, unknown>> }; errors?: unknown[] };
+          if (data.errors?.length) throw new Error("Monday returned partial comment data");
+          const byId = new Map((data.data?.items || []).map(item => [String(item.id), item]));
+          const next: string[] = [];
+          for (const id of pending) {
+            const item = byId.get(id);
+            if (!item || !Array.isArray(item.updates) || item.updates.some(update => !update?.id)) {
+              errors.push(`Incomplete comments on card ${id}`);
+              continue;
             }
-          }`,
-          { ids: batchIds },
-        );
-        const got = ((resp.data as { data?: { items?: Array<Record<string, unknown>> } })?.data?.items || []);
-        items.push(...got);
-      } catch (e) {
-        errors.push(e instanceof Error ? e.message : String(e));
+            const previous = items.get(id)?.updates as Array<{ id: string }> | undefined;
+            const known = new Set(previous?.map(update => String(update.id)));
+            if (item.updates.some(update => known.has(String(update.id)))) {
+              errors.push(`Repeated comment page on card ${id}`);
+              continue;
+            }
+            items.set(id, { ...item, updates: [...(previous || []), ...item.updates] });
+            if (item.updates.length < pageSize) completeIds.push(id);
+            else if (page < maxPages) next.push(id);
+            else errors.push(`Comment page limit reached on card ${id}`);
+          }
+          pending = next;
+        } catch (e) {
+          errors.push(e instanceof Error ? e.message : String(e));
+          break;
+        }
       }
     }
     const now = new Date().toISOString();
     const stmts: D1PreparedStatement[] = [];
     const saved: Array<{ id: string; itemId: string; itemName: string; boardId: string; authorName: string; body: string; createdAt: string }> = [];
+    const threadRoots = new Map<string, string>();
 
-    for (const it of items) {
+    for (const it of items.values()) {
       const itemId = String(it.id || "");
       const itemName = String(it.name || "");
       const boardId = String((it.board as { id?: string } | undefined)?.id || "");
@@ -1197,6 +1223,7 @@ export class MondayConnector {
         const authorName = String((u.creator as { name?: string } | undefined)?.name || "");
         const createdAt = normalizeIsoUtc(String(u.created_at || now)) || now;
         if (uid && body) {
+          threadRoots.set(uid, uid);
           saved.push({ id: uid, itemId, itemName, boardId, authorName, body: body.slice(0, 2000), createdAt });
         }
         const replies = Array.isArray(u.replies) ? (u.replies as Array<Record<string, unknown>>) : [];
@@ -1206,6 +1233,7 @@ export class MondayConnector {
           const rauthor = String((r.creator as { name?: string } | undefined)?.name || "");
           const rcreated = normalizeIsoUtc(String(r.created_at || createdAt)) || createdAt;
           if (rid && rbody) {
+            if (uid) threadRoots.set(rid, uid);
             saved.push({ id: rid, itemId, itemName, boardId, authorName: rauthor, body: rbody.slice(0, 2000), createdAt: rcreated });
           }
         }
@@ -1218,17 +1246,15 @@ export class MondayConnector {
           .prepare(
             `INSERT INTO monday_updates (id, item_id, item_name, board_id, author_name, body, created_at, captured_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET body = excluded.body, author_name = excluded.author_name, captured_at = excluded.captured_at`,
+             ON CONFLICT(id) DO UPDATE SET body = excluded.body, author_name = excluded.author_name,
+               item_name = excluded.item_name, board_id = excluded.board_id, captured_at = excluded.captured_at`,
           )
           .bind(u.id, u.itemId, u.itemName, u.boardId, u.authorName, u.body, u.createdAt, now),
       );
     }
-    // Reconcile deleted comments only on items whose updates did not hit the per-item limit of 25
-    if (errors.length === 0 && items.length > 0) {
+    // Only a complete set of pages can prove that a comment disappeared.
+    if (completeIds.length) {
       const seenUpdateIds = new Set(saved.map((u) => u.id));
-      const completeIds = items
-        .filter(it => it.id && Array.isArray(it.updates) && it.updates.length < 25)
-        .map(it => String(it.id));
       for (let i = 0; i < completeIds.length; i += 100) {
         const existingUpds = await this.db
           .prepare("SELECT id FROM monday_updates WHERE item_id IN (SELECT value FROM json_each(?1))")
@@ -1264,7 +1290,7 @@ export class MondayConnector {
       ).catch(() => {});
     }
     const recentOnly = saved.filter((u) => u.createdAt >= sinceIso).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { itemsChecked: items.length, updatesSaved: saved.length, errors, recentUpdates: recentOnly.slice(0, 25) };
+    return { itemsChecked: items.size, updatesSaved: saved.length, errors, recentUpdates: recentOnly.slice(0, 25), threadRoots };
   }
 
   async updatesSince(sinceIso: string, limit: number | null = 50) {

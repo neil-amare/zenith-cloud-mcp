@@ -98,6 +98,7 @@ export interface MonitorTopicItem {
   owner: string;
   status: string;
   atPh: string;
+  atMs?: number;
   link: string | null;
   isPrivate: boolean;
 }
@@ -150,6 +151,7 @@ export function buildTopicGroups(
       owner: item.owner,
       status: item.status,
       atPh: item.atPh,
+      atMs: item.atMs ?? Date.parse(item.atPh),
       link: item.link,
       isPrivate: item.isPrivate,
     });
@@ -159,6 +161,7 @@ export function buildTopicGroups(
   for (const [topicId, g] of groups.entries()) {
     const sources = [...new Set(g.items.map((i) => i.source))];
     if (g.items.length < 2) continue;
+    g.items.sort((a, b) => (b.atMs || 0) - (a.atMs || 0));
     const statuses = g.items.map((i) => i.status.toLowerCase());
     const hasLive = statuses.some((s) => /running|published|live|done/.test(s));
     const hasDraftOrBlocked = statuses.some((s) => /draft|stuck|blocked|open/.test(s));
@@ -185,20 +188,23 @@ export function formatTodaySummary(args: {
   draftInWindowSlugs: string[];
   overdueItems: number;
   openAsks: number;
+  incomplete?: boolean;
+  cmsCurrent?: boolean;
 }): string {
   const parts: string[] = [];
+  if (args.incomplete) parts.push(args.lang === "tl" ? "May kulang o lumang data" : "Some sources are delayed or incomplete");
   if (args.lang === "tl") {
-    if (args.activeCampaigns > 0) parts.push(`${args.activeCampaigns} live na campaign ngayon`);
-    if (args.draftInWindowSlugs.length > 0) parts.push(`Draft pa rin sa schedule window ang ${args.draftInWindowSlugs.join(", ")}`);
+    if (args.cmsCurrent !== false && args.activeCampaigns > 0) parts.push(`${args.activeCampaigns} live na campaign ngayon`);
+    if (args.cmsCurrent !== false && args.draftInWindowSlugs.length > 0) parts.push(`Draft pa rin sa schedule window ang ${args.draftInWindowSlugs.join(", ")}`);
     if (args.overdueItems > 0) parts.push(`${args.overdueItems} Monday task ang lampas na sa Due Date`);
     if (args.openAsks > 0) parts.push(`${args.openAsks} mahalagang tanong ang naghihintay ng sagot`);
-    return parts.length > 0 ? `${parts.join(". ")}.` : "Malinaw at walang urgent na nakabinbin sa team monitor ngayon.";
+    return parts.length > 0 ? `${parts.join(". ")}.` : "Walang bukas na tanong o overdue na task sa view na ito.";
   }
-  if (args.activeCampaigns > 0) parts.push(`${args.activeCampaigns} campaign${args.activeCampaigns === 1 ? " is" : "s are"} live`);
-  if (args.draftInWindowSlugs.length > 0) parts.push(`${args.draftInWindowSlugs.join(", ")} is still a draft inside its scheduled window`);
-  if (args.overdueItems > 0) parts.push(`${args.overdueItems} Monday task${args.overdueItems === 1 ? " is" : "s are"} past Due Date across all boards`);
+  if (args.cmsCurrent !== false && args.activeCampaigns > 0) parts.push(`${args.activeCampaigns} campaign${args.activeCampaigns === 1 ? " is" : "s are"} live`);
+  if (args.cmsCurrent !== false && args.draftInWindowSlugs.length > 0) parts.push(`${args.draftInWindowSlugs.join(", ")} is still a draft inside its scheduled window`);
+  if (args.overdueItems > 0) parts.push(`${args.overdueItems} Monday task${args.overdueItems === 1 ? " is" : "s are"} overdue in this view`);
   if (args.openAsks > 0) parts.push(`${args.openAsks} high-priority ask${args.openAsks === 1 ? " needs" : "s need"} a reply`);
-  return parts.length > 0 ? `${parts.join(". ")}.` : "All monitored team work looks clear right now.";
+  return parts.length > 0 ? `${parts.join(". ")}.` : "No open asks or overdue tasks in this view.";
 }
 
 export function isWithinQuietHoursPh(nowMs: number, quietStartPh: string, quietEndPh: string): boolean {

@@ -61,6 +61,7 @@ function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
 
 export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
   const [health, setHealth] = React.useState<SiteHealthSummary | null>(data.siteHealth);
+  const [delayed, setDelayed] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "issues" | "pass" | "redirected" | "overdue">("all");
   const [page, setPage] = React.useState(1);
@@ -68,13 +69,11 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
   const listTitle = React.useRef<HTMLHeadingElement>(null);
   const [sweeping, setSweeping] = React.useState(false);
   const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
-  const [ackingId, setAckingId] = React.useState<string | null>(null);
 
   const [archive, setArchive] = React.useState(false);
   const [offset, setOffset] = React.useState(0);
   const [incidentRows, setIncidentRows] = React.useState<{incidents:WatchdogIncidentView[];total:number}>();
   const [incidentError, setIncidentError] = React.useState(false);
-  const [revision, setRevision] = React.useState(0);
   React.useEffect(() => {
     let active = true;
     setIncidentRows(undefined);
@@ -83,25 +82,49 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
       .then(page=>{if(active) setIncidentRows(page);})
       .catch(()=>{if(active) setIncidentError(true);});
     return () => { active=false; };
-  }, [archive, offset, revision, health?.generatedAt]);
+  }, [archive, offset, health?.generatedAt]);
   const incidents = incidentRows?.incidents ?? (!archive && !offset ? health?.incidents ?? [] : []);
-  async function incidentAction(id:string, action:"claim"|"escalate") {
-    setAckingId(id);
-    try {
-      await siteData("",{action,id});
-      setRevision(r=>r+1);
-      toast.success(action==="claim"?"You own this incident":"Incident flagged for escalation");
-    } catch { toast.error("Could not change this incident. Refresh the list."); }
-    finally { setAckingId(null); }
-  }
-
+  const refreshId = React.useRef(0);
   const reload = React.useCallback(async (force = false) => {
-    const res = await fetch(`/api/site-health${force ? "?force=1" : ""}`, { cache: "no-store" });
+    const id = ++refreshId.current;
+    const res = await fetch(`/api/site-health${force ? "?force=1" : ""}`, {
+      cache: "no-store", signal: AbortSignal.timeout(15_000),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = (await res.json()) as { siteHealth?: SiteHealthSummary | null };
+    if (id !== refreshId.current) return;
     if (!body.siteHealth) throw new Error("No current results");
+    const age = Date.now() - Date.parse(body.siteHealth.generatedAt);
+    if (!Number.isFinite(age) || age > 90_000 || age < -60_000) throw new Error("Old website checks");
     setHealth(body.siteHealth);
+    setDelayed(false);
   }, []);
+
+  React.useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      const pending = reload();
+      const id = refreshId.current;
+      void pending.catch(() => {
+        if (id === refreshId.current) setDelayed(true);
+      });
+    };
+    const generated = Date.parse(health?.generatedAt || "");
+    const age = Date.now() - generated;
+    if (!Number.isFinite(age) || age > 90_000 || age < -60_000) {
+      setDelayed(true);
+      tick();
+    }
+    const timer = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("online", tick);
+    return () => {
+      refreshId.current++;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("online", tick);
+    };
+  }, [reload, health?.generatedAt]);
 
   const runSweep = async () => {
     setSweeping(true);
@@ -113,8 +136,11 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = (await res.json()) as { result?: { checked?: number; summary?: SiteHealthSummary } };
-      if (body.result?.summary) setHealth(body.result.summary);
-      else await reload(true);
+      if (body.result?.summary) {
+        refreshId.current++;
+        setHealth(body.result.summary);
+        setDelayed(false);
+      } else await reload(true);
       toast.success(`Checked ${body.result?.checked ?? 16} priority pages live`);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not run live check");
@@ -139,24 +165,6 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
       toast.error(e instanceof Error ? e.message : "Recheck failed");
     } finally {
       setRecheckingId(null);
-    }
-  };
-
-  const ackIncident = async (incidentId: string) => {
-    setAckingId(incidentId);
-    try {
-      const res = await fetch("/monitor/incidents/ack", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ incidentId }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await reload(true);
-      toast.success("Incident acknowledged");
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not acknowledge");
-    } finally {
-      setAckingId(null);
     }
   };
 
@@ -208,7 +216,8 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">Website health</h1>
-                {counts && (
+                {delayed && <Badge variant="warning">Updates delayed</Badge>}
+                {counts && !delayed && (
                   <Badge variant={counts.failing + counts.blocked > 0 ? "destructive" : counts.warning + counts.staleTargets + counts.unchecked > 0 ? "warning" : "success"}>
                     <StatusDot tone={counts.failing + counts.blocked > 0 ? "destructive" : counts.warning + counts.staleTargets + counts.unchecked > 0 ? "warning" : "success"} />
                     {currentPass} of {counts.totalTargets} current and passing
@@ -234,7 +243,8 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
             </div>
           </div>
 
-          {!counts && <p role="alert" className="mt-4">Website checks are unavailable. Refresh the page to try again.</p>}
+          {!counts && <p role="alert" className="mt-4">Waiting for website checks. Retrying automatically.</p>}
+          {counts && delayed && <p role="alert" className="mt-4">Showing saved checks. Retrying automatically.</p>}
           {counts && (
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
@@ -278,7 +288,6 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                         {inc.owner && <Badge variant="secondary">Owner {inc.owner}</Badge>}
                         {inc.escalatedPh && <Badge variant="warning">Escalated {inc.escalatedPh}</Badge>}
                         {inc.resolvedPh && <Badge variant="success">Recovered {inc.resolvedPh}</Badge>}
-                        {inc.ackBy && <Badge variant="secondary">Acknowledged by {inc.ackBy}</Badge>}
                       </div>
                       <p className="text-xs leading-5 text-zinc-700">{inc.detail}</p>
                       <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-600">
@@ -291,15 +300,6 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                         )}
                       </div>
                     </div>
-                    {!archive && <div className="flex flex-wrap gap-2">
-                      {!inc.owner && <Button size="sm" variant="outline" disabled={!!ackingId} onClick={()=>void incidentAction(inc.incidentId,"claim")}>Take ownership</Button>}
-                      {!inc.escalatedPh && <Button size="sm" variant="outline" disabled={!!ackingId} onClick={()=>void incidentAction(inc.incidentId,"escalate")}>Flag for escalation</Button>}
-                    </div>}
-                    {!archive && !inc.ackBy && (
-                      <Button type="button" size="sm" variant="outline" disabled={ackingId === inc.incidentId} onClick={() => void ackIncident(inc.incidentId)}>
-                        Acknowledge
-                      </Button>
-                    )}
                   </li>
                 ))}
               </ul>

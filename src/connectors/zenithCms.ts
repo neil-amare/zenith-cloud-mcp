@@ -486,7 +486,8 @@ export class ZenithCmsConnector {
       errors,
       campaignsCount: campaigns.length,
       activeCampaigns,
-      draftCampaignsInWindow: draftCampaignsInWindow.map((c) => ({ slug: c.slug, landingPage: c.landingPage, status: c.status, timing: c.timing })),
+      draftCampaignsInWindow: draftCampaignsInWindow.map(({ slug, landingPage, status, timing, startAt, endAt }) =>
+        ({ slug, landingPage, status, timing, startAt, endAt })),
       landingPagesCount,
       publishedLandingPages,
       draftLandingPages,

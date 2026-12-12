@@ -1,4 +1,4 @@
-import { visibleOwnerSql, visibleSyncStates } from "../shared/syncScope.js";
+import { skippedSharedSyncs, visibleOwnerSql, visibleSyncStates } from "../shared/syncScope.js";
 import { OAuthResourceServer, type AuthorizationServerBinding } from "@cloudflare/workers-oauth-provider";
 import { CheckoutConnector } from "../connectors/checkout.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
@@ -387,9 +387,17 @@ export default {
     const deps = createEngineDeps(env);
     const now = new Date(controller.scheduledTime || Date.now());
     const { runChat, runHourly, runCheckout, runDaily, toRun } = selectScheduledTiers(now);
+    const recSources: SyncSourceName[] = runDaily ? ["monday", "wordpress", "cms", "klaviyo"] : [];
+    const skipped = await skippedSharedSyncs(env.DB).catch(async error => {
+      await logAudit(env.DB, "scheduler", "sync", "retry_lookup_failed", false, 0, { error: String(error) });
+      return [];
+    });
+    for (const source of [...skipped, ...recSources]) {
+      if (!toRun.includes(source)) toRun.push(source);
+    }
 
+    const results = await runSyncSources(deps, toRun, { keyword: "zenith", refreshLive: true, maxGmailPages: 4, useLease: true });
     if (toRun.length > 0) {
-      const results = await runSyncSources(deps, toRun, { keyword: "zenith", refreshLive: true, maxGmailPages: 4, useLease: true });
       const totalInserted = Object.values(results).reduce((acc, r) => acc + Number((r as { feedInserted?: number }).feedInserted || 0), 0);
       if (totalInserted > 0 && env.CACHE_KV) {
         await env.CACHE_KV.put("search:version", String(Date.now())).catch(() => {});
@@ -464,24 +472,16 @@ export default {
     if (runDaily) {
       // Nightly full reconcile: refresh structured sources + rebuild FTS5 index and record lastFullReconcileAt
       const reconcileAt = now.toISOString();
-      const recSources: SyncSourceName[] = ["monday", "wordpress", "cms", "klaviyo"];
-      await runSyncSources(deps, recSources, { keyword: "zenith", refreshLive: true, useLease: true }).catch(() => {});
       const postRecStates = await listAllSyncStates(env.DB).catch(() => []);
-      for (const s of postRecStates) {
-        if (!recSources.includes(s.source as SyncSourceName)) continue;
+      for (const source of recSources) {
+        const s = postRecStates.find(state => state.source === source);
+        if (results[source]?.status !== "complete" || s?.status !== "complete") continue;
         const drift =
           s.expectedCount !== null && s.fetchedCount !== null ? Math.abs(s.expectedCount - s.fetchedCount) : 0;
-        await updateSyncState(env.DB, s.source, {
-          status: (s.status as "complete" | "partial" | "blocked" | "error") || "complete",
-          newestAt: s.newestAt,
-          expectedCount: s.expectedCount,
-          fetchedCount: s.fetchedCount,
-          pagesFetched: s.pagesFetched,
-          reconcileAt,
-          reconcileDrift: drift,
-          summary: s.summary,
-          lastError: s.lastError,
-        }).catch(() => {});
+        await env.DB.prepare(`UPDATE sync_state SET cursor_meta_json=json_set(cursor_meta_json,
+          '$.lastFullReconcileAt',?1,'$.reconcileDrift',?2)
+          WHERE source=?3 AND last_sync_at=?4 AND status='complete'`)
+          .bind(reconcileAt, drift, s.source, s.lastSyncAt).run();
       }
 
       // Prune audit_log > 30d and change_feed > 60d
