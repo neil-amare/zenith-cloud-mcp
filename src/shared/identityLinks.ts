@@ -199,7 +199,7 @@ export async function verifyAndLinkPersonalPumble(
   }
   const apiBase = (args.apiBaseUrl || "https://api-ga.pumble.com").replace(/\/+$/, "");
   const f = args.fetchImpl || fetch;
-  const res = await f(`${apiBase}/workspaces/${encodeURIComponent(ws)}/workspaceUsers/me`, {
+  const res = await f(`${apiBase}/info`, {
     headers: {
       ...humanHeaders("https://app.pumble.com"),
       ...(apiKey ? { ApiKey: apiKey } : {}),
@@ -212,13 +212,13 @@ export async function verifyAndLinkPersonalPumble(
     return { ok: false, linked: false, expired: res?.status === 401, error: `Pumble session rejected (${res ? `HTTP ${res.status}` : "network error"})` };
   }
   const raw = (await res.json().catch(() => null)) as {
-    id?: string;
-    email?: string;
-    name?: string;
-    displayName?: string;
-    workspaceUser?: { id?: string; email?: string; name?: string; displayName?: string };
+    workspace?: { id?: string };
+    workspaceUser?: { workspaceId?: string; id?: string; email?: string; name?: string; displayName?: string };
   } | null;
-  const userObj = raw?.workspaceUser || raw;
+  const userObj = raw?.workspaceUser;
+  if (!userObj || userObj.workspaceId !== ws || (raw?.workspace?.id && raw.workspace.id !== ws)) {
+    return { ok: false, linked: false, error: "Pumble did not confirm the selected workspace." };
+  }
   return confirmProviderIdentity(db, {
     userId: args.userId,
     expectedEmail: args.expectedEmail,

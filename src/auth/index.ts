@@ -358,7 +358,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           verifiedLinked = check.linked;
         } else {
           try {
-            const infoRes = await fetch(`https://api-ga.pumble.com/workspaces/${encodeURIComponent(workspaceId)}/workspaceUsers/me`, {
+            const infoRes = await fetch("https://api-ga.pumble.com/info", {
               headers: {
                 ...humanHeaders("https://app.pumble.com"),
                 ...(authToken ? { authtoken: authToken } : {}),
@@ -367,8 +367,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
               signal: AbortSignal.timeout(10_000),
             });
             if (infoRes.ok) {
-              const info = (await infoRes.json().catch(() => null)) as { id?: string; workspaceUser?: { id?: string } } | null;
-              resolvedSelfUserId = String(info?.id || info?.workspaceUser?.id || "").trim();
+              const info = (await infoRes.json().catch(() => null)) as { workspaceUser?: { id?: string; workspaceId?: string } } | null;
+              if (info?.workspaceUser?.workspaceId === workspaceId) resolvedSelfUserId = String(info.workspaceUser.id || "").trim();
             }
           } catch {}
         }
