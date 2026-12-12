@@ -47,11 +47,23 @@ async function visit(
       hasTouch: mobile,
       serviceWorkers: "block",
     });
+    const checkoutPaths = new Set([
+      "/api/v1/pages" + checkout.pathname.replace(/\/$/, ""),
+      "/api/v1/brand/hydrate",
+      "/api/locations/provinces",
+    ]);
     let trackingRequest = false;
     await context.route("**/*", async (route) => {
       const req = route.request();
       const url = new URL(req.url());
-      if (/\b(google-analytics\.com|facebook\.com|plausible\.io)$/.test(url.hostname)) trackingRequest = true;
+      if (/^(?:[\w-]+\.)*(?:google-analytics\.com|facebook\.com|plausible\.io)$/.test(url.hostname) ||
+          (url.origin === checkoutOrigin && url.pathname === "/_t/e")) trackingRequest = true;
+      const dataRequest = req.resourceType() === "xhr" || req.resourceType() === "fetch";
+      if (dataRequest && url.origin === "https://api.amaregroup.ph" && checkoutPaths.has(url.pathname) &&
+          !url.search && !url.username && !url.password && req.method() === "GET" &&
+          new URL(req.frame().url()).origin === checkoutOrigin) {
+        return route.continue();
+      }
       const allowed = url.origin === landing.origin || url.origin === checkoutOrigin;
       const passive = ["document", "stylesheet", "image", "font", "script"].includes(req.resourceType());
       if (req.method() !== "GET" || !allowed || !passive) return route.abort();
