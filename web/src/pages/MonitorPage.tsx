@@ -480,17 +480,17 @@ function KpiCard({
   children: React.ReactNode;
 }) {
   return (
-    <div className={cn(PANEL, "flex flex-col gap-3 p-4")}>
+    <div className={cn(PANEL, "flex flex-col gap-2 p-3 sm:gap-3 sm:p-4")}>
       <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-500 [&>svg]:size-3.5 [&>svg]:shrink-0">
         {icon}
-        <span className="truncate">{label}</span>
+        <span className="min-w-0 text-pretty">{label}</span>
       </span>
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <p className="min-w-0 truncate text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">{value}</p>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1 gap-y-0">
+        <p className="shrink-0 text-2xl sm:text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">{value}</p>
         {pill && <span className="flex shrink-0 items-center">{pill}</span>}
       </div>
       <div className="min-w-0">{children}</div>
-      <p className="truncate text-xs text-zinc-500">{sub}</p>
+      <p className="text-pretty text-xs leading-5 text-zinc-500">{sub}</p>
     </div>
   );
 }
@@ -2245,7 +2245,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   </button>
                 ) : undefined
               }
-              sub={`${readyTotal} ready · ${progressTotal} active workflow · ${unknownTotal} needs status review`}
+              sub={`${readyTotal} ready · ${progressTotal} in workflow · ${unknownTotal} need review`}
             >
               <SplitBar
                 a={readyTotal}
