@@ -163,6 +163,23 @@ it("keeps entries omitted by partial snapshots and prunes against complete ones"
   expect(await queryFts(db, "Launch", ["klaviyo"])).toEqual([]);
 });
 
+it("ranks visible matches per requested source and preserves source order on ties", async () => {
+  const entries = [
+    ["gmail", "b", "hidden"], ["gmail", "a", "first"], ["gmail", "a", "second"],
+    ["gmail", "a", "third"], ["wordpress", "__workspace__", "page"], ["drive", "a", "file"],
+  ];
+  await upsertFtsDocs(db, entries.map(([source, ownerUserId, refId]) => ({
+    docKey: [source, ownerUserId, refId].join(":"), source, ownerUserId, refId,
+    container: "", author: "", title: "Zebra", body: "campaign", ts: "2026-01-01",
+  })));
+  const search = async (query: string, sources?: string[]) =>
+    (await queryFts(db, query, sources, 4, "a")).map(hit => hit.ref_id);
+  expect(await search("zeb", ["wordpress", "gmail", "gmail"])).toEqual(["page", "first", "second"]);
+  expect(await search("zeb missing", ["gmail", "wordpress"])).toEqual(["first", "second", "page"]);
+  expect(await search("campaign")).toEqual(["first", "second", "third", "page"]);
+  expect(await search("missing", ["wordpress", "gmail"])).toEqual([]);
+});
+
 it("keeps legacy index reads and writes scoped to their owner", async () => {
   sqlite.exec("DROP TABLE search_docs; DROP TABLE search_fts_v2");
   expect(await queueEmptyIndexRepair(db)).toBe(false);

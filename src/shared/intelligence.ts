@@ -701,54 +701,40 @@ export async function queryFts(db: D1Database, query: string, sources?: string[]
     Date.now() - lastWrite > REPLICA_WRITE_GRACE_MS &&
     typeof (db as unknown as { withSession?: (c?: string) => D1Database }).withSession === "function";
 
-  type FtsRow = { doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; ts_ms?: number; title: string; snippet: string; link?: string | null; rank_score: number };
+  type FtsRow = { doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string; link?: string | null; rank_score: number };
+  const srcList = [...new Set(sources)];
+  const fields = `d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso AS ts, d.title,
+    substr(d.body, 1, 280) AS snippet, d.link`;
+  const score = "bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - COALESCE(d.ts_ms, 0) / 1e14";
+  const matching = `FROM search_fts_v2 JOIN search_docs d ON d.id=search_fts_v2.rowid
+    WHERE search_fts_v2 MATCH ?1 AND d.deleted=0 AND ${ownerClause}`;
   const runV2On = async (targetDb: D1Database, ftsExpr: string) => {
-    const srcList = sources?.length ? [...new Set(sources)] : null;
-    if (srcList && srcList.length > 0) {
-      const perSrcCap = Math.max(1, Math.floor(cap / srcList.length));
-      if (srcList.length === 1) {
-        const rows = await targetDb
-          .prepare(
-            `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.title, substr(d.body, 1, 280) as snippet, d.link,
-                    (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
-             FROM search_fts_v2
-             JOIN search_docs d ON d.id = search_fts_v2.rowid
-             WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause} AND d.source = ?4
-             ORDER BY rank_score ASC, d.ts_ms DESC
-             LIMIT ?5`,
-          )
-          .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, srcList[0], cap)
-          .all<FtsRow>();
-        return rows.results;
-      }
-      const perSrcSql = `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.ts_ms, d.title, substr(d.body, 1, 280) as snippet, d.link,
-                                (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
-                         FROM search_fts_v2
-                         JOIN search_docs d ON d.id = search_fts_v2.rowid
-                         WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause} AND d.source = ?4
-                         ORDER BY rank_score ASC, d.ts_ms DESC
-                         LIMIT ?5`;
-      const batchResults = await targetDb.batch<FtsRow>(
-        srcList.map((src) => targetDb.prepare(perSrcSql).bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, src, perSrcCap)),
-      );
-      const merged: FtsRow[] = [];
-      for (const r of batchResults) {
-        if (Array.isArray(r.results)) merged.push(...r.results);
-      }
-      merged.sort((a, b) => a.rank_score - b.rank_score || (b.ts_ms ?? 0) - (a.ts_ms ?? 0));
-      return merged.slice(0, cap).map(({ ts_ms: _omit, ...rest }) => rest);
+    if (srcList.length <= 1) {
+      const rows = await targetDb.prepare(`SELECT ${fields}, ${score} AS rank_score
+        ${matching} AND (?4 IS NULL OR d.source=?4)
+        ORDER BY rank_score, d.ts_ms DESC, d.id LIMIT ?5`)
+        .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, srcList[0] ?? null, cap)
+        .all<FtsRow>();
+      return rows.results;
     }
-    const rows = await targetDb
-      .prepare(
-        `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.title, substr(d.body, 1, 280) as snippet, d.link,
-                (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
-         FROM search_fts_v2
-         JOIN search_docs d ON d.id = search_fts_v2.rowid
-         WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause}
-         ORDER BY rank_score ASC, d.ts_ms DESC
-         LIMIT ?4`,
+    const perSource = Math.max(1, Math.floor(cap / srcList.length));
+    // Materialize bm25 before applying a window function. FTS5 can only
+    // calculate it while the MATCH cursor is active.
+    const rows = await targetDb.prepare(`
+      WITH matches AS MATERIALIZED (
+        SELECT d.id, d.source, d.ts_ms, ${score} AS rank_score
+        ${matching} AND d.source IN (SELECT value FROM json_each(?4))
+      ), ranked AS (
+        SELECT *, row_number() OVER (PARTITION BY source ORDER BY rank_score, ts_ms DESC, id) AS position
+        FROM matches
       )
-      .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, cap)
+      SELECT ${fields}, ranked.rank_score
+      FROM ranked JOIN search_docs d ON ranked.id=d.id
+      WHERE ranked.position<=?5
+      ORDER BY ranked.rank_score, ranked.ts_ms DESC,
+        (SELECT key FROM json_each(?4) WHERE value=ranked.source), ranked.id
+      LIMIT ?6`)
+      .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, JSON.stringify(srcList), perSource, cap)
       .all<FtsRow>();
     return rows.results;
   };
