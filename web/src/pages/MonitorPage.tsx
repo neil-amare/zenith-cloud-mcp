@@ -1321,24 +1321,23 @@ function TasksView({
     <div className={PANEL}>
       <PanelHeader
         title="Monday tasks"
-        description={`${counts.activeTasks} open, ${counts.completedTasks} completed, ${counts.excludedTasks} excluded. ${counts.referenceItems} links from boards without task fields are counted separately.`}
+        description={`${counts.activeTasks} open, ${counts.completedTasks} completed, ${counts.excludedTasks} excluded, ${counts.referenceItems} reference items.`}
         icon={<ListChecks />}
         right={
-          <Segmented
-            label="Task status filter"
+          <select
+            aria-label="Task status filter"
             value={filter}
-            onChange={onFilter}
-            className="max-w-full overflow-x-auto"
-            options={[
-              { value: "all", label: `All ${counts.activeTasks}` },
-              { value: "overdue", label: `Overdue ${counts.overdueTasks}` },
-              { value: "progress", label: `Active workflow ${counts.inProgressTasks}` },
-              { value: "ready", label: `Ready ${counts.readyTasks}` },
-              { value: "unknown", label: `Needs review ${counts.unknownStatusTasks}` },
-              { value: "no_date", label: `No date ${counts.missingDueDateTasks}` },
-              { value: "unassigned", label: `Unassigned ${counts.unassignedTasks}` },
-            ]}
-          />
+            onChange={event => onFilter(event.target.value as TaskFilter)}
+            className={cn("h-9 max-w-full cursor-pointer rounded-md border border-zinc-200 bg-white px-2 text-sm font-medium text-zinc-800", RING)}
+          >
+            <option value="all">All open ({counts.activeTasks})</option>
+            <option value="overdue">Overdue ({counts.overdueTasks})</option>
+            <option value="progress">In progress ({counts.inProgressTasks})</option>
+            <option value="ready">Ready ({counts.readyTasks})</option>
+            <option value="unknown">Needs review ({counts.unknownStatusTasks})</option>
+            <option value="no_date">No due date ({counts.missingDueDateTasks})</option>
+            <option value="unassigned">Unassigned ({counts.unassignedTasks})</option>
+          </select>
         }
       />
       {pages}
@@ -2054,7 +2053,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
 
   return (
     <>
-      <AppHeader brand={data.brand} active="monitor" user={data.user} mcpUrl={data.mcpUrl} />
+      <AppHeader brand={data.brand} active={mine ? "my-work" : "monitor"} user={data.user} mcpUrl={data.mcpUrl} />
       <main id="main" className="shell min-w-0">
         <section className="min-w-0 pt-8 sm:pt-10">
           {/* Hero command strip */}
@@ -2126,15 +2125,6 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     {lang === "tl" ? "Taglish" : "English"} · Preferences
                   </Button>
                 )}
-                <Button asChild size="xs" variant="outline">
-                  <a href="/site-health">Website health</a>
-                </Button>
-                <Button asChild size="xs" variant="outline">
-                  <a href="/page-speed">Page speed</a>
-                </Button>
-                <Button asChild size="xs" variant="outline">
-                  <a href="/page-speed?view=migration">Migration</a>
-                </Button>
               </div>
             </div>
             {recapOpen && snap.safeRecap && (

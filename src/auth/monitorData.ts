@@ -558,7 +558,7 @@ export async function buildMonitorSnapshot(
       .all<{ id: string; name: string; workspace_id: string | null; columns_json: string | null }>(),
     db
       .prepare(
-        `SELECT i.id, i.board_id, i.name, i.group_title, i.creator, i.updated_at, i.columns_json, COALESCE(b.name, i.board_id) as board_name, COALESCE(b.workspace_id, '') as workspace_id
+        `SELECT i.id, i.board_id, i.parent_id, i.name, i.group_title, i.creator, i.updated_at, i.columns_json, COALESCE(b.name, i.board_id) as board_name, COALESCE(b.workspace_id, '') as workspace_id
          FROM monday_items i
          JOIN monday_boards b ON b.id = i.board_id
          WHERE i.deleted = 0 AND i.archived = 0 AND b.kind IN ('public','share') AND b.state = 'active'
@@ -567,6 +567,7 @@ export async function buildMonitorSnapshot(
       .all<{
         id: string;
         board_id: string;
+        parent_id: string | null;
         name: string;
         group_title: string | null;
         creator: string | null;
@@ -821,16 +822,34 @@ export async function buildMonitorSnapshot(
   const openAsks = matchingAsks.filter(a => inCategory(a.category));
   const answeredAsks = asks.filter(a => a.status !== "open" && inCategory(a.category));
 
-  const workRows = mondayRes.results.filter(t => !boardSchemas.get(t.board_id)?.referenceOnly);
+  const itemsById = new Map(mondayRes.results.map(item => [item.id, item]));
+  const inactiveIds = new Set<string>();
+  const workRows = mondayRes.results.filter(item => {
+    const visited = new Set<string>();
+    let row: typeof item | undefined = item;
+    while (row && !visited.has(row.id)) {
+      visited.add(row.id);
+      const group = row.group_title?.trim() || "";
+      if (boardSchemas.get(row.board_id)?.referenceOnly || /^(Reference Library|Trackers and Sheets)$/i.test(group)) return false;
+      if (/^(Archived|Parked|On Hold|Parked\s*\/\s*On Hold)$/i.test(group)) inactiveIds.add(item.id);
+      if (!row.parent_id) {
+        if (/^Subitems of /i.test(row.board_name) && /^Subitems$/i.test(group)) inactiveIds.add(item.id);
+        break;
+      }
+      row = itemsById.get(row.parent_id);
+    }
+    return true;
+  });
   const referenceItems = scope === "shared" ? mondayRes.results.length - workRows.length : 0;
   const rawParsedTasks = workRows.map((t) => {
     const schema = boardSchemas.get(t.board_id);
     const { status, owner, dueDate, assigneeIds } = extractMondayFields(t.columns_json || "{}", schema);
     const ts = t.updated_at;
     const ph = formatPhTime(ts) || "Unknown";
-    const statusBucket = schema?.doneLabels.has(status.toLowerCase()) && !EXCLUDED_STATUS_RE.test(status)
+    let statusBucket = schema?.doneLabels.has(status.toLowerCase()) && !EXCLUDED_STATUS_RE.test(status)
       ? "completed"
       : classifyMondayStatus(status);
+    if (statusBucket !== "completed" && inactiveIds.has(t.id)) statusBucket = "excluded";
     return {
       assigneeIds,
       workspaceId: String(t.workspace_id || "").trim(),

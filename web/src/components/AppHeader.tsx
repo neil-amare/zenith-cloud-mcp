@@ -1,4 +1,4 @@
-import { Activity, BookOpen, Copy, Gauge, Globe, LogIn, LogOut, Menu, Plug, Share2, Sparkles, UserPlus, Users } from "lucide-react";
+import { Activity, BookOpen, Check, ChevronDown, Copy, Gauge, Globe, LogIn, LogOut, UserRound, Plug, Share2, Sparkles, UserPlus, Users } from "lucide-react";
 
 import type { PortalUser } from "../../../src/auth/portalData";
 import { BrandLockup, ZenithWordmark } from "@/components/BrandIcons";
@@ -17,34 +17,20 @@ import {
 import { copyText } from "@/lib/copy";
 import { cn } from "@/lib/utils";
 
-type ActivePage = "setup" | "monitor" | "site-health" | "page-speed" | "migration" | "benchmarks" | "connections";
+type ActivePage = "my-work" | "setup" | "monitor" | "site-health" | "page-speed" | "migration" | "benchmarks" | "connections";
 
 const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
 
 const NAV = [
-  { href: "/setup", page: "setup", label: "Start", icon: BookOpen },
-  { href: "/benchmarks", page: "benchmarks", label: "AI benchmarks", icon: Sparkles },
-  { href: "/monitor", page: "monitor", label: "Team Monitor", icon: Activity },
-  { href: "/site-health", page: "site-health", label: "Website Health", icon: Globe },
-  { href: "/page-speed", page: "page-speed", label: "Page Speed", icon: Gauge },
-  { href: "/page-speed?view=migration", page: "migration", label: "Migration", icon: Share2 },
+  { group: "Team", page: "monitor", label: "Team Monitor", href: "/monitor", icon: Activity },
+  { group: "Team", page: "my-work", label: "My work", href: "/my-work", icon: UserRound },
+  { group: "Websites", page: "site-health", label: "Website Health", href: "/site-health", icon: Globe },
+  { group: "Websites", page: "page-speed", label: "Page Speed", href: "/page-speed", icon: Gauge },
+  { group: "Websites", page: "migration", label: "Migration", href: "/page-speed?view=migration", icon: Share2 },
+  { group: "Tools", page: "setup", label: "Start", href: "/setup", icon: BookOpen },
+  { group: "Tools", page: "benchmarks", label: "AI benchmarks", href: "/benchmarks", icon: Sparkles },
+  { group: "Tools", page: "connections", label: "Connected apps", href: "/connections", icon: Plug },
 ] as const;
-
-function NavLink({ href, active, children, className }: { href: string; active?: boolean; children: React.ReactNode; className?: string }) {
-  return (
-    <a
-      href={href}
-      aria-current={active ? "page" : undefined}
-      className={cn(
-        "inline-flex min-h-[36px] shrink-0 items-center rounded-md px-2.5 text-[13.5px] whitespace-nowrap text-zinc-600 transition-colors outline-none hover:text-zinc-950 focus-visible:bg-zinc-100 focus-visible:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900",
-        active && "font-medium text-zinc-950",
-        className,
-      )}
-    >
-      {children}
-    </a>
-  );
-}
 
 export function Avatar({ initials, size = 28, className }: { initials: string; size?: number; className?: string }) {
   return (
@@ -58,22 +44,45 @@ export function Avatar({ initials, size = 28, className }: { initials: string; s
   );
 }
 
-function MenuLinks({ active }: { active: ActivePage }) {
+function PageMenu({ active, signedIn }: { active: ActivePage; signedIn: boolean }) {
+  const current = NAV.find(item => item.page === active);
   return (
-    <>
-      {NAV.map(({ href, page, label, icon: Icon }) => (
-        <DropdownMenuItem key={page} asChild>
-          <a href={href} aria-current={active === page ? "page" : undefined} className="min-h-[36px]">
-            <Icon />
-            {label}
-          </a>
-        </DropdownMenuItem>
-      ))}
-    </>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" className="group min-w-0 gap-2 px-2.5 sm:px-3" aria-label={`Go to page, currently ${current?.label}`}>
+          {current && <current.icon className="hidden text-zinc-500 sm:block" />}
+          <span className="truncate">{current?.label}</span>
+          <ChevronDown className="text-zinc-500 transition-transform group-data-[state=open]:rotate-180" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" collisionPadding={10} className="w-60 p-1.5">
+        {["Team", "Websites", "Tools"].map(group => (
+          <DropdownMenuGroup key={group} aria-label={group} className="border-b border-zinc-100 pb-1 last:border-0 last:pb-0">
+            <DropdownMenuLabel className="pt-2 text-xs text-zinc-500">{group}</DropdownMenuLabel>
+            {NAV.filter(item => item.group === group && (signedIn || item.page !== "my-work" && item.page !== "connections"))
+              .map(({ href, page, label, icon: Icon }) => (
+                <DropdownMenuItem key={page} asChild>
+                  <a href={href} aria-current={active === page ? "page" : undefined} className="min-h-10 aria-[current=page]:bg-zinc-100 aria-[current=page]:font-medium">
+                    <Icon />
+                    {label}
+                    {active === page && <Check className="ml-auto" />}
+                  </a>
+                </DropdownMenuItem>
+              ))}
+          </DropdownMenuGroup>
+        ))}
+        {!signedIn && (
+          <>
+            <DropdownMenuItem asChild><a href="/login"><LogIn />Sign in</a></DropdownMenuItem>
+            <DropdownMenuItem asChild><a href="/signup"><UserPlus />Create account</a></DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
-function AccountMenu({ user, active, mcpUrl }: { user: PortalUser; active: ActivePage; mcpUrl: string }) {
+function AccountMenu({ user, mcpUrl }: { user: PortalUser; mcpUrl: string }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -100,19 +109,6 @@ function AccountMenu({ user, active, mcpUrl }: { user: PortalUser; active: Activ
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          <MenuLinks active={active} />
-          <DropdownMenuItem asChild>
-            <a href="/my-work">
-              <Activity />
-              My work
-            </a>
-          </DropdownMenuItem>
-          <DropdownMenuItem asChild>
-            <a href="/connections" aria-current={active === "connections" ? "page" : undefined}>
-              <Plug />
-              My connections
-            </a>
-          </DropdownMenuItem>
           {user.role === "admin" && (
             <>
               <DropdownMenuItem asChild>
@@ -144,36 +140,6 @@ function AccountMenu({ user, active, mcpUrl }: { user: PortalUser; active: Activ
   );
 }
 
-function GuestMenu({ active }: { active: ActivePage }) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button type="button" variant="ghost" size="icon-sm" aria-label="Open menu" className={cn("ml-0.5 text-zinc-700 md:hidden", FOCUS)}>
-          <Menu />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56">
-        <DropdownMenuGroup>
-          <MenuLinks active={active} />
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem asChild>
-          <a href="/login">
-            <LogIn />
-            Sign in
-          </a>
-        </DropdownMenuItem>
-        <DropdownMenuItem asChild>
-          <a href="/signup">
-            <UserPlus />
-            Create account
-          </a>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
 export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; active: ActivePage; user: PortalUser | null; mcpUrl: string }) {
   const isZenith = brand.toLowerCase() === "zenith";
   const isMigrationView =
@@ -196,44 +162,17 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
           )}
         </a>
 
-        <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5">
-          {NAV.map(({ href, page, label }) => (
-            <NavLink key={page} href={href} active={effectiveActive === page} className="hidden lg:inline-flex">
-              {label}
-            </NavLink>
-          ))}
+        <nav aria-label="Primary" className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <PageMenu active={effectiveActive} signedIn={Boolean(user)} />
           {user ? (
             <>
-              <NavLink href="/monitor" active={active === "monitor"} className="lg:hidden">
-                Monitor
-              </NavLink>
-              <NavLink href="/site-health" active={active === "site-health"} className="lg:hidden">
-                Website
-              </NavLink>
-              <NavLink href="/page-speed" active={effectiveActive === "page-speed"} className="hidden sm:inline-flex lg:hidden">
-                Speed
-              </NavLink>
-              <NavLink href="/page-speed?view=migration" active={effectiveActive === "migration"} className="hidden sm:inline-flex lg:hidden">
-                Migration
-              </NavLink>
-              <NavLink href="/connections" active={active === "connections"} className="hidden md:inline-flex">
-                Connected apps
-              </NavLink>
-              <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
               <form id="logoutForm" method="POST" action="/logout" hidden />
-              <AccountMenu user={user} active={effectiveActive} mcpUrl={mcpUrl} />
+              <AccountMenu user={user} mcpUrl={mcpUrl} />
             </>
           ) : (
-            <>
-              <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />
-              <NavLink href="/login" className="hidden md:inline-flex">
-                Sign in
-              </NavLink>
-              <Button asChild size="sm" className={cn("ml-1.5", FOCUS)}>
-                <a href="/signup">Create account</a>
-              </Button>
-              <GuestMenu active={effectiveActive} />
-            </>
+            <Button asChild size="sm" className="shrink-0">
+              <a href="/login">Sign in</a>
+            </Button>
           )}
         </nav>
       </div>

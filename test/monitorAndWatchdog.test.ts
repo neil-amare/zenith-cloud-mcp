@@ -528,6 +528,31 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(snapshot.alerts.filter(a => a.level !== "info")).toHaveLength(5);
   });
 
+  it("keeps inactive groups, nested children and reference material out of open and overdue work", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    const board = sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES (?, ?, 'active', 'share', ?, ?)");
+    const columns = JSON.stringify([{ id: "status", title: "Status" }, { id: "due", title: "Due date" }]);
+    board.run("tasks", "Campaigns", columns, now);
+    board.run("subs", "Subitems of Campaigns", columns, now);
+    const insert = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, parent_id, updated_at, columns_json, captured_at) VALUES (?, ?, 'Page', ?, ?, ?, ?, ?)");
+    const fields = JSON.stringify({ status: "Working", due: "2020-01-01" });
+    insert.run("open", "tasks", "New Pages", null, now, fields, now);
+    insert.run("old", "tasks", "Archived", null, now, fields, now);
+    insert.run("child", "subs", "Subitems", "old", now, fields, now);
+    insert.run("nested", "subs", "Subitems", "child", now, fields, now);
+    insert.run("paused", "tasks", "Parked / On Hold", null, now, fields, now);
+    insert.run("done", "subs", "Subitems", "paused", now, JSON.stringify({ status: "Done" }), now);
+    insert.run("orphan", "subs", "Subitems", null, now, fields, now);
+    insert.run("links", "tasks", "Reference Library", null, now, fields, now);
+    insert.run("link", "subs", "Subitems", "links", now, fields, now);
+    insert.run("sheets", "tasks", "Trackers and Sheets", null, now, fields, now);
+    const snapshot = await buildMonitorSnapshot(db, "u1", { scope: "shared" });
+    expect(snapshot.counts).toMatchObject({ activeTasks: 1, overdueTasks: 1, completedTasks: 1, excludedTasks: 5, referenceItems: 3 });
+    expect(snapshot.tasks.map(t => t.id)).toEqual(["open"]);
+  });
+
   it("uses board completion labels, separates reference rows and filters tasks before pagination", async () => {
     const { sqlite, db } = makeSqliteD1("migrations");
     openDbs.push(sqlite);

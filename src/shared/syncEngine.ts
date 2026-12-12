@@ -496,22 +496,31 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
     .first<{ cursor_meta_json: string | null }>();
   const prevMeta = safeJsonParse<{ newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
   const rawPrevMs = prevMeta.newestAt ? Date.parse(prevMeta.newestAt) : 0;
-  const overlapIso = rawPrevMs > OVERLAP_MS ? new Date(rawPrevMs - OVERLAP_MS).toISOString() : new Date(Date.now() - 48 * 3600_000).toISOString();
+  const weekAgo = Date.now() - 168 * 3600_000;
+  const overlapIso = new Date(rawPrevMs > OVERLAP_MS ? rawPrevMs - OVERLAP_MS : weekAgo).toISOString();
+  const sinceIso = new Date(Math.min(Date.parse(overlapIso), weekAgo)).toISOString();
 
   const live = refreshLive ? await deps.monday.syncLive().catch((e) => ({ liveError: String(e), complete: false })) : null;
-  const updSync = refreshLive ? await deps.monday.syncRecentUpdates(168, 60).catch((e) => ({ error: String(e), errors: [String(e)] })) : null;
-  const [st, boards, newItems, newUpdates] = await Promise.all([
+  const updSync = refreshLive ? await deps.monday.syncRecentUpdates(168).catch((e) => ({ error: String(e), errors: [String(e)] })) : null;
+  const [st, boards, items, updates, recorded] = await Promise.all([
     deps.monday.status(),
     deps.monday.listBoards(),
-    deps.monday.itemsSince(overlapIso, 150),
-    deps.monday.updatesSince(overlapIso, 80),
+    deps.monday.itemsSince(sinceIso, null),
+    deps.monday.updatesSince(sinceIso, null),
+    deps.db.prepare("SELECT dedupe_key FROM change_feed WHERE source = 'monday' AND ts >= ?1")
+      .bind(sinceIso).all<{ dedupe_key: string }>(),
   ]);
+  const existing = new Set(recorded.results.map(row => row.dedupe_key));
+  const itemKey = (it: (typeof items)[number]) =>
+    `monday:${it.id}:${it.group || "-"}:${normalizeIsoUtc(it.updatedAt) || it.updatedAt}`;
+  const newItems = items.filter(it => it.updatedAt >= overlapIso || !existing.has(itemKey(it)));
+  const newUpdates = updates.filter(u => u.created_at >= overlapIso || !existing.has(`monday_update:${u.id}`));
 
   if (newItems.length > 0) {
     const monOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
     await upsertFtsDocs(
       deps.db,
-      newItems.slice(0, 120).map((it) => ({
+      newItems.map((it) => ({
         docKey: monOwnerUid === WORKSPACE_USER_ID ? `monday:${it.id}` : `monday:${monOwnerUid}:${it.id}`,
         ownerUserId: monOwnerUid,
         source: "monday",
@@ -526,7 +535,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
   }
 
   const events: ChangeFeedEvent[] = [
-    ...newItems.slice(0, 60).map((it) => ({
+    ...newItems.map((it) => ({
       ts: normalizeIsoUtc(it.updatedAt) || new Date().toISOString(),
       source: "monday",
       kind: "card_updated",
@@ -536,9 +545,9 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
       title: it.name,
       summary: Object.entries(it.cols || {}).slice(0, 5).map(([k, v]) => `${k}=${v}`).join(", "),
       // Include group in dedupeKey so moving a card between groups emits a feed event even if updated_at didn't change (M21)
-      dedupeKey: `monday:${it.id}:${it.group || "-"}:${normalizeIsoUtc(it.updatedAt) || it.updatedAt}`,
+      dedupeKey: itemKey(it),
     })),
-    ...newUpdates.slice(0, 50).map((u) => ({
+    ...newUpdates.map((u) => ({
       ts: normalizeIsoUtc(u.created_at) || u.created_at,
       source: "monday",
       kind: "comment",
@@ -574,14 +583,15 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
     archivedCount?: number;
     pagesFetched?: number;
     boardsPolled?: number;
-    boardCoverage?: Array<{ boardId: string; name: string; expected: number | null; visible: number; active: number; archived: number; fetched: number; pages: number; complete: boolean }>;
+    boardCoverage?: Array<{ boardId: string; name: string; expected: number | null; visible: number; active: number; archived: number; unlinkedRows: number; fetched: number; pages: number; complete: boolean }>;
     countDiscrepancies?: Array<{ boardId: string; name: string; reportedItemsCount: number; fetchedItems: number; subitemFetched: number; gap: number; kind: "missing_items" | "extra_rows" }>;
     discoveryCapped?: boolean;
     boardErrors?: Array<{ boardId: string; error: string }>;
   } | null;
   const updObj = updSync as { error?: string; errors?: string[] } | null;
   const updFailed = Boolean(updObj?.error) || Boolean(updObj?.errors?.length);
-  const newestAt = normalizeIsoUtc(newItems[0]?.updatedAt || newUpdates[0]?.created_at || prevMeta.newestAt || null);
+  const newestAt = [items[0]?.updatedAt, updates[0]?.created_at, prevMeta.newestAt]
+    .map(value => normalizeIsoUtc(value)).filter((value): value is string => Boolean(value)).sort().at(-1) ?? null;
   const zeroBoard = boards.boards.some((b) => {
     const stStr = String((b as { state?: string }).state || "active").toLowerCase();
     if (stStr !== "active") return false;
@@ -632,6 +642,7 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
           fetched: b.fetched,
           active: b.active,
           archived: b.archived,
+          unlinkedRows: b.unlinkedRows,
           complete: b.complete,
         })),
         countDiscrepancies: liveObj?.countDiscrepancies || [],

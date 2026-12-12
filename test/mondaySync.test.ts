@@ -156,6 +156,41 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     expect(archivedRow).toEqual({ archived: 1, deleted: 0 });
   });
 
+  it("follows nested items on the same board and keeps an extra unlinked row on a linked board", async () => {
+    const { sqlite, db } = makeMigratedD1();
+    openDbs.push(sqlite);
+    await putCredential(db, "test-key", "monday", "api_token", { apiToken: "tok_1" }, {}, null);
+    const connector = new MondayConnector(db, "test-key", "https://tryzenith.monday.com");
+    const child = { id: "c", board: { id: "10" }, parent_item: { id: "p" } };
+    const grandchild = { id: "g", board: { id: "10" }, parent_item: { id: "c" } };
+    const root = {
+      id: "10", name: "Campaigns", board_kind: "share", items_count: 3,
+      columns: [{ type: "subtasks", settings_str: JSON.stringify({ boardIds: [10, 20] }) }],
+      items_page: { items: [{ id: "p" }] },
+    };
+    const linked = {
+      id: "20", name: "Subitems of Campaigns", board_kind: "share", items_count: 1,
+      items_page: { items: [{ id: "s", parent_item: { id: "p" } }, { id: "unlinked" }] },
+    };
+    let missing = false;
+    vi.spyOn(connector, "graphql").mockImplementation(async (query, vars) => {
+      if (query.includes("subitems {")) {
+        expect(vars?.ids).toEqual(["p"]);
+        const items = missing ? [] : [{ id: "p", subitems: [child, grandchild, child] }];
+        return { status: 200, data: { data: { items } } };
+      }
+      const boards = query.includes("boards(limit: 50") || (vars?.ids as string[])[0] === "10" ? [root] : [linked];
+      return { status: 200, data: { data: { boards } } };
+    });
+    const result = await connector.syncLive();
+    expect(result).toMatchObject({ complete: true, reportedItemsCount: 4, fetchedCount: 5, countDiscrepancies: [] });
+    expect(result.boardCoverage?.[1]).toMatchObject({ expected: 1, fetched: 2, unlinkedRows: 1 });
+    expect(sqlite.prepare("SELECT parent_id FROM monday_items WHERE id = 'g'").get()).toEqual({ parent_id: "c" });
+    missing = true;
+    expect((await connector.syncLive()).complete).toBe(false);
+    expect(sqlite.prepare("SELECT deleted FROM monday_items WHERE id = 'g'").get()).toEqual({ deleted: 0 });
+  });
+
   it("marks sync partial with discrepancy detail on unexplained shortfall (375 vs 14) or extra rows (323 vs 324) and preserves local rows on incomplete fetch", async () => {
     const { sqlite, db } = makeMigratedD1();
     openDbs.push(sqlite);

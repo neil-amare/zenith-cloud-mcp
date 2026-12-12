@@ -7,6 +7,15 @@ import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import { getCredential, putCredential, resolveCredentialForActor } from "../shared/vault.js";
 
+const BOARD_SYNC_VERSION = "2026-04";
+const ITEM_FIELDS = `
+  id name state created_at updated_at
+  creator { name }
+  parent_item { id }
+  group { id title }
+  column_values(capabilities: [CALCULATED]) { id text value type ... on MirrorValue { display_value } ... on BoardRelationValue { display_value } }
+`;
+
 export function stripHtmlTags(s: string): string {
   return s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
@@ -414,7 +423,7 @@ export class MondayConnector {
     return m?.[1];
   }
 
-  async graphql(query: string, variables?: Record<string, unknown>, operationName?: string) {
+  async graphql(query: string, variables?: Record<string, unknown>, operationName?: string, apiVersion = "2025-04") {
     const isMutation = /^\s*mutation\b/i.test(query);
     const mode: "read" | "write" = isMutation ? "write" : "read";
     // Support official Monday Personal API v2 Token directly against https://api.monday.com/v2 (no cookie extraction needed)
@@ -427,7 +436,7 @@ export class MondayConnector {
         headers: {
           Authorization: cred.data.apiToken,
           "Content-Type": "application/json",
-          "API-Version": "2025-04",
+          "API-Version": apiVersion,
         },
         body: JSON.stringify({ query, ...(variables ? { variables } : {}), ...(operationName ? { operationName } : {}) }),
         signal: AbortSignal.timeout(25_000),
@@ -450,7 +459,7 @@ export class MondayConnector {
         "x-app-name": "vulcan-client",
         "x-api-internal-client": "true",
         "x-schema-type": "public-internal",
-        "api-version": "2025-04",
+        "api-version": apiVersion,
       },
       body: { query, ...(variables ? { variables } : {}), ...(operationName ? { operationName } : {}) },
     });
@@ -562,7 +571,7 @@ export class MondayConnector {
                group_id = CASE WHEN ?15 = 1 THEN excluded.group_id ELSE monday_items.group_id END,
                group_title = CASE WHEN ?15 = 1 THEN excluded.group_title ELSE monday_items.group_title END,
                creator = COALESCE(excluded.creator, monday_items.creator),
-               parent_id = COALESCE(excluded.parent_id, monday_items.parent_id),
+               parent_id = CASE WHEN ?19 = 1 THEN excluded.parent_id ELSE monday_items.parent_id END,
                archived = CASE WHEN ?16 = 1 THEN excluded.archived ELSE monday_items.archived END,
                deleted = CASE WHEN ?17 = 1 THEN excluded.deleted ELSE monday_items.deleted END,
                updated_at = COALESCE(excluded.updated_at, monday_items.updated_at),
@@ -589,6 +598,7 @@ export class MondayConnector {
             hasArchived ? 1 : 0,
             hasDeleted ? 1 : 0,
             hasCols ? 1 : 0,
+            it.parentId !== undefined ? 1 : 0,
           ),
       );
     }
@@ -673,6 +683,7 @@ export class MondayConnector {
       fetched: number;
       pages: number;
       complete: boolean;
+      unlinkedRows: number;
       subitemBoardIds: string[];
     }> = [];
     let totalPagesFetched = 0;
@@ -714,6 +725,7 @@ export class MondayConnector {
     for (let qi = 0; qi < queue.length; qi++) {
       const bid = queue[qi];
       const seenIdsOnBoard = new Set<string>();
+      let parentlessRows = 0;
       let activeOnBoard = 0;
       let archivedOnBoard = 0;
       let subitemBoardIdsOnBoard: string[] = [];
@@ -731,17 +743,11 @@ export class MondayConnector {
             columns { id title type settings_str }
             items_page(limit: 200) {
               cursor
-              items {
-                id name state created_at updated_at
-                creator { name }
-                parent_item { id }
-                group { id title }
-                column_values { id text value type ... on MirrorValue { display_value } ... on BoardRelationValue { display_value } }
-              }
+              items { ${ITEM_FIELDS} }
             }
           }
         }`;
-        const gqlRes = await this.graphql(q, { ids: [bid] });
+        const gqlRes = await this.graphql(q, { ids: [bid] }, undefined, BOARD_SYNC_VERSION);
         boardsPolled++;
         const rawBoards = (gqlRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards;
         if (!Array.isArray(rawBoards) || rawBoards.length === 0) {
@@ -789,6 +795,7 @@ export class MondayConnector {
             else if (!isDeleted) activeOnBoard++;
             const creatorObj = it.creator as { name?: string } | null | undefined;
             const parentObj = it.parent_item as { id?: string } | null | undefined;
+            if (!parentObj?.id) parentlessRows++;
             items.push({
               id: itemId,
               boardId,
@@ -819,6 +826,7 @@ export class MondayConnector {
           if (allowAutoSubitemDiscovery && subitemBoardIdsOnBoard.length > 0) {
             discoveredSubitemParents.set(String(gb.id), subitemBoardIdsOnBoard);
             for (const subBid of subitemBoardIdsOnBoard) {
+              if (subBid === bid) continue;
               discoveredSubitemIds.add(subBid);
               enqueueBoard(subBid);
             }
@@ -854,16 +862,10 @@ export class MondayConnector {
             const nextQ = `query ($cursor: String!) {
               next_items_page(limit: 200, cursor: $cursor) {
                 cursor
-                items {
-                  id name state created_at updated_at
-                  creator { name }
-                  parent_item { id }
-                  group { id title }
-                  column_values { id text value type ... on MirrorValue { display_value } ... on BoardRelationValue { display_value } }
-                }
+                items { ${ITEM_FIELDS} }
               }
             }`;
-            const nextRes = await this.graphql(nextQ, { cursor });
+            const nextRes = await this.graphql(nextQ, { cursor }, undefined, BOARD_SYNC_VERSION);
             const np = (nextRes.data as { data?: { next_items_page?: { cursor?: string | null; items?: Array<Record<string, unknown>> } } } | null)?.data?.next_items_page;
             if (!np || !Array.isArray(np.items)) {
               boardComplete = false;
@@ -883,6 +885,26 @@ export class MondayConnector {
             anyIncomplete = true;
             failedBoardIds.add(String(gb.id));
             boardErrors.push({ boardId: String(gb.id), error: `Pagination hit page cap (${maxPagesPerBoard}) before cursor completed` });
+          }
+          // On multi-level boards items_page only returns roots. Each root exposes its descendants.
+          if (boardComplete && subitemBoardIdsOnBoard.includes(bid)) {
+            const rootIds = [...seenIdsOnBoard];
+            for (let i = 0; i < rootIds.length; i += 25) {
+              const ids = rootIds.slice(i, i + 25);
+              const response = await this.graphql(`query ($ids: [ID!]) {
+                items(ids: $ids) { id subitems { board { id } ${ITEM_FIELDS} } }
+              }`, { ids }, undefined, BOARD_SYNC_VERSION);
+              const roots = (response.data as { data?: { items?: Array<{ id: string; subitems?: Array<Record<string, unknown>> }> } } | null)?.data?.items;
+              if (!Array.isArray(roots) || ids.some(id => !roots.some(root => String(root.id) === id))) {
+                throw new Error("Missing parent items while loading Monday subitems");
+              }
+              for (const root of roots) {
+                if (!Array.isArray(root.subitems) || root.subitems.some(child => !child.id || !(child.board as { id?: string })?.id)) {
+                  throw new Error("Incomplete Monday subitem data");
+                }
+                absorbItems(bid, root.subitems.filter(child => String((child.board as { id: string }).id) === bid));
+              }
+            }
           }
           // Never retire local items if the fetch was incomplete OR if Monday reported more items than returned (unexplained shortfall)
           const hasUnexplainedShortfall = expectedCount !== null && seenIdsOnBoard.size < expectedCount;
@@ -920,6 +942,7 @@ export class MondayConnector {
         fetched: seenIdsOnBoard.size,
         pages: boardPages,
         complete: boardComplete,
+        unlinkedRows: parentlessRows,
         subitemBoardIds: subitemBoardIdsOnBoard,
       });
     }
@@ -941,6 +964,11 @@ export class MondayConnector {
     let fetchedTotal = 0;
     let activeTotal = 0;
     let archivedTotal = 0;
+    for (const board of boardCoverage) {
+      if (!discoveredSubitemIds.has(board.boardId) || board.subitemBoardIds.includes(board.boardId)) {
+        board.unlinkedRows = 0;
+      }
+    }
     for (const b of boardCoverage) {
       fetchedTotal += b.fetched;
       activeTotal += b.active;
@@ -950,7 +978,9 @@ export class MondayConnector {
         continue;
       }
       reportedItemsTotal += b.expected;
-      const subFetched = b.subitemBoardIds.reduce((sum, sid) => sum + (coverageByBoardId.get(sid)?.fetched ?? 0), 0);
+      const subFetched = b.subitemBoardIds
+        .filter(id => id !== b.boardId)
+        .reduce((sum, id) => sum + (coverageByBoardId.get(id)?.fetched ?? 0), 0);
       const subitemsMatchReported = subFetched > 0 && b.fetched + subFetched === b.expected;
       if (b.expected > b.fetched && !subitemsMatchReported) {
         // Unexplained shortfall: keep reported count so sync never reports 100% complete while missing items
@@ -966,7 +996,8 @@ export class MondayConnector {
         });
       } else {
         reconciledExpectedTotal += b.fetched;
-        if (b.fetched > b.expected) {
+        const linkedCountMatches = b.expected > 0 && b.fetched - b.unlinkedRows === b.expected;
+        if (b.fetched > b.expected && !linkedCountMatches) {
           countDiscrepancies.push({
             boardId: b.boardId,
             name: b.name,
@@ -1145,8 +1176,8 @@ export class MondayConnector {
     return { since, newest, peek, count: rows.results.length, total, truncated, items: rows.results };
   }
 
-  async itemsSince(sinceIso: string, limit = 100) {
-    const cap = Math.min(Math.max(limit, 1), 200);
+  async itemsSince(sinceIso: string, limit: number | null = 100) {
+    const cap = limit === null ? -1 : Math.min(Math.max(limit, 1), 200);
     const rows = await this.db
       .prepare(
         `SELECT i.id, i.board_id, b.name as board_name, i.name, i.group_title, i.updated_at, i.columns_json
@@ -1166,7 +1197,7 @@ export class MondayConnector {
     }));
   }
 
-  async syncRecentUpdates(hoursBack = 168, maxItems = 60) {
+  async syncRecentUpdates(hoursBack = 168, maxItems: number | null = null) {
     const sinceIso = new Date(Date.now() - hoursBack * 3600_000).toISOString();
     const recentItems = await this.itemsSince(sinceIso, maxItems);
     if (recentItems.length === 0) return { itemsChecked: 0, updatesSaved: 0, errors: [] as string[], recentUpdates: [] as Array<Record<string, unknown>> };
@@ -1281,12 +1312,12 @@ export class MondayConnector {
     return { itemsChecked: items.length, updatesSaved: saved.length, errors, recentUpdates: recentOnly.slice(0, 25) };
   }
 
-  async updatesSince(sinceIso: string, limit = 50) {
+  async updatesSince(sinceIso: string, limit: number | null = 50) {
     const rows = await this.db
       .prepare(
         "SELECT id, item_id, item_name, board_id, author_name, body, created_at FROM monday_updates WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT ?2",
       )
-      .bind(sinceIso, Math.min(Math.max(limit, 1), 100))
+      .bind(sinceIso, limit === null ? -1 : Math.min(Math.max(limit, 1), 100))
       .all<{ id: string; item_id: string; item_name: string; board_id: string | null; author_name: string; body: string; created_at: string }>();
     return rows.results;
   }
