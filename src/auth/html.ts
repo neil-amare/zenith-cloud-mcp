@@ -556,6 +556,7 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
     .footer .brand { font-size: 12.5px; }
 
     @media (max-width: 760px) {
+      body { overflow-x: clip; }
       .t-display { font-size: 32px; }
       .hero { padding-top: 48px; }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -567,6 +568,9 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
       .topbar-inner, .shell { padding: 0 16px; }
       .url-chip { width: 100%; }
       .url-chip input { flex: 1 1 auto; width: auto !important; }
+      .panel-bar { flex-wrap: wrap; }
+      .panel-bar input, .panel-bar select { width: 100%; min-width: 0; }
+      .table-wrap { max-width: 100%; overflow-x: auto; }
       .group-head { flex-direction: column; gap: 2px; }
       .legend { white-space: normal; flex-wrap: wrap; }
       .svc-row { flex-wrap: wrap; }
