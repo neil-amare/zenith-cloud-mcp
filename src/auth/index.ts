@@ -1,6 +1,6 @@
 import { siteCheckRequest } from "./siteChecks.js";
 import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
-import { confirmProviderIdentity, revokeIdentityLink, upsertVerifiedIdentityLink, verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../shared/identityLinks.js";
+import { confirmProviderIdentity, fetchMondayCsrfToken, revokeIdentityLink, upsertVerifiedIdentityLink, verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../shared/identityLinks.js";
 import { recordAdoptionMilestone } from "../shared/portalInbox.js";
 import { formatPhTime } from "../shared/timePh.js";
 import {
@@ -397,9 +397,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           return Response.json({ ok: false, error: "No Monday cookie header provided." }, { status: 400, headers: corsHeaders });
         }
         const monBase = (this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com").replace(/\/+$/, "");
+        const csrfToken = await fetchMondayCsrfToken(monBase, cookieHeader).catch(() => undefined);
         const verifyRes = await fetch(`${monBase}/v2`, {
           method: "POST",
-          headers: humanHeaders(monBase, { Cookie: cookieHeader, "Content-Type": "application/json", "api-version": "2025-04" }),
+          headers: humanHeaders(monBase, { Cookie: cookieHeader, ...(csrfToken ? { "x-csrf-token": csrfToken } : {}), "Content-Type": "application/json", "api-version": "2025-04" }),
           body: JSON.stringify({ query: "query { me { id name email } }" }),
           signal: AbortSignal.timeout(12_000),
         }).catch(() => null);
@@ -431,7 +432,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           this.env.VAULT_KEY,
           "monday",
           "session_cookie",
-          { cookieHeader, baseUrl: monBase },
+          { cookieHeader, csrfToken, baseUrl: monBase },
           { userName: monMe.name || monMe.email, email: monMe.email, connectedVia: "browser_one_click_sync" },
           null,
           targetUserId,

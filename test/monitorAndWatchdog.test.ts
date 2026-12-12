@@ -709,6 +709,16 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect((await checkMonday("42", "other@example.org")).ok).toBe(false);
     expect((await checkMonday("42", email.toUpperCase())).ok).toBe(true);
     expect((await checkMonday("42", email)).ok).toBe(true);
+    const cookieLogin = await verifyAndLinkPersonalMonday(db, {
+      ...base, baseUrl: "https://tryzenith.monday.com", cred: { cookieHeader: "session=fixture" },
+      fetchImpl: async (url, options) => {
+        if (String(url).endsWith("/")) return new Response('<meta name="csrf-token" content="test-csrf">');
+        const headers = new Headers(options?.headers);
+        if (headers.get("x-csrf-token") !== "test-csrf") return new Response(null, { status: 401 });
+        return Response.json({ data: { me: { id: "42", email } } });
+      },
+    });
+    expect(cookieLogin.linked).toBe(true);
     expect((await checkPumble("ws", "p1")).ok).toBe(false);
     sqlite.exec("UPDATE user_identity_links SET verified_by='admin_confirmed' WHERE service='pumble'");
     expect((await checkPumble("another", "p1")).ok).toBe(false);

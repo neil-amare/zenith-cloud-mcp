@@ -1,7 +1,7 @@
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders, humanPause } from "../shared/human.js";
 import { deleteFtsDocKeys, normalizeIsoUtc, safeJsonParse, upsertFtsDocs } from "../shared/intelligence.js";
-import { confirmProviderIdentity } from "../shared/identityLinks.js";
+import { confirmProviderIdentity, fetchMondayCsrfToken } from "../shared/identityLinks.js";
 import { scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { getUserById, WORKSPACE_USER_ID } from "../shared/users.js";
@@ -207,9 +207,10 @@ export class MondayConnector {
       const map = new Map<string, string>();
       for (const c of relevant) map.set(c.name, c.value);
       const cookieHeader = [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+      const csrfToken = await fetchMondayCsrfToken(baseUrl, cookieHeader);
       const verifyRes = await fetch(`${baseUrl}/v2`, {
         method: "POST",
-        headers: humanHeaders(baseUrl, { Cookie: cookieHeader, "Content-Type": "application/json", "api-version": "2025-04" }),
+        headers: humanHeaders(baseUrl, { Cookie: cookieHeader, ...(csrfToken ? { "x-csrf-token": csrfToken } : {}), "Content-Type": "application/json", "api-version": "2025-04" }),
         body: JSON.stringify({ query: "query { me { id name email } }" }),
         signal: AbortSignal.timeout(15_000),
       }).catch(() => null);
@@ -232,7 +233,7 @@ export class MondayConnector {
         });
         if (!check.ok) return { ok: false, error: check.error };
       }
-      const updated: MondayCreds = { email, password, baseUrl, cookieHeader, csrfToken: undefined };
+      const updated: MondayCreds = { email, password, baseUrl, cookieHeader, csrfToken };
       await putCredential(
         this.db,
         this.vaultKey,
@@ -281,7 +282,7 @@ export class MondayConnector {
     if (method !== "GET") await humanPause(180, 460);
     let csrfToken = cred.data.csrfToken;
     if (method !== "GET" && !csrfToken) {
-      csrfToken = await this.fetchCsrfToken(baseUrl, cred.data.cookieHeader);
+      csrfToken = await fetchMondayCsrfToken(baseUrl, cred.data.cookieHeader);
       if (csrfToken) {
         await putCredential(this.db, this.vaultKey, "monday", "session_cookie", { ...cred.data, csrfToken }, cred.meta, cred.expiresAt, cred.userId);
       }
@@ -301,7 +302,7 @@ export class MondayConnector {
       });
     let res = await send(csrfToken);
     if (method !== "GET" && (res.status === 401 || res.status === 403 || res.status === 422)) {
-      const freshCsrf = await this.fetchCsrfToken(baseUrl, cred.data.cookieHeader);
+      const freshCsrf = await fetchMondayCsrfToken(baseUrl, cred.data.cookieHeader);
       if (freshCsrf && freshCsrf !== csrfToken) {
         csrfToken = freshCsrf;
         await putCredential(this.db, this.vaultKey, "monday", "session_cookie", { ...cred.data, csrfToken }, cred.meta, cred.expiresAt, cred.userId);
@@ -328,7 +329,7 @@ export class MondayConnector {
     if (res.status === 401 || res.status === 403) {
       const reLogged = await this.reLoginViaBrowser().catch(() => null);
       if (reLogged?.cookieHeader) {
-        const freshCsrf = method !== "GET" ? await this.fetchCsrfToken(baseUrl, reLogged.cookieHeader) : undefined;
+        const freshCsrf = method !== "GET" ? await fetchMondayCsrfToken(baseUrl, reLogged.cookieHeader) : undefined;
         const retryRes = await fetch(targetUrl, {
           method,
           headers: humanHeaders(baseUrl, {
@@ -352,20 +353,6 @@ export class MondayConnector {
     } catch {
       return { status: res.status, data: { raw } };
     }
-  }
-
-  private async fetchCsrfToken(baseUrl: string, cookieHeader: string): Promise<string | undefined> {
-    const res = await fetch(`${baseUrl}/`, {
-      headers: humanHeaders(baseUrl, { Cookie: cookieHeader, Accept: "text/html" }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return undefined;
-    const html = await res.text();
-    const m =
-      html.match(/<meta\s+name=["']csrf-token["']\s+content=["']([^"']+)["']/i) ||
-      html.match(/<meta\s+content=["']([^"']+)["']\s+name=["']csrf-token["']/i) ||
-      html.match(/"csrf_token"\s*:\s*"([^"]+)"/i);
-    return m?.[1];
   }
 
   async graphql(query: string, variables?: Record<string, unknown>, operationName?: string, apiVersion = "2025-04") {

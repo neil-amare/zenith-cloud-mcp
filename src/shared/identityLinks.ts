@@ -1,6 +1,20 @@
 import { humanHeaders } from "./human.js";
 import { WORKSPACE_USER_ID } from "./users.js";
 
+export async function fetchMondayCsrfToken(baseUrl: string, cookieHeader: string, request: typeof fetch = fetch): Promise<string | undefined> {
+  const res = await request(`${baseUrl}/`, {
+    headers: humanHeaders(baseUrl, { Cookie: cookieHeader, Accept: "text/html" }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) return undefined;
+  const html = await res.text();
+  const m =
+    html.match(/<meta\s+name=["']csrf-token["']\s+content=["']([^"']+)["']/i) ||
+    html.match(/<meta\s+content=["']([^"']+)["']\s+name=["']csrf-token["']/i) ||
+    html.match(/"csrf_token"\s*:\s*"([^"]+)"/i);
+  return m?.[1];
+}
+
 export async function upsertVerifiedIdentityLink(
   db: D1Database,
   args: {
@@ -127,15 +141,18 @@ export async function verifyAndLinkPersonalMonday(
     return { ok: false, linked: false, error: "No personal Monday login saved. Connect your own Monday account first." };
   }
   const useApiToken = Boolean(args.cred.apiToken);
-  const base = (args.cred.baseUrl || args.baseUrl || "https://tryzenith.monday.com").replace(/\/+$/, "");
+  const base = (args.baseUrl || "https://tryzenith.monday.com").replace(/\/+$/, "");
   const endpoint = useApiToken ? "https://api.monday.com/v2" : `${base}/v2`;
-  const headers: Record<string, string> = humanHeaders(base, {
+  const f = args.fetchImpl || fetch;
+  const csrf = !useApiToken && args.cred.cookieHeader
+    ? await fetchMondayCsrfToken(base, args.cred.cookieHeader, f).catch(() => undefined)
+    : undefined;
+  const headers = humanHeaders(base, {
     "Content-Type": "application/json",
     "api-version": "2025-04",
-    ...(useApiToken ? { Authorization: args.cred.apiToken! } : {}),
-    ...(!useApiToken && args.cred.cookieHeader ? { Cookie: args.cred.cookieHeader } : {}),
+    ...(useApiToken ? { Authorization: args.cred.apiToken! } : { Cookie: args.cred.cookieHeader! }),
+    ...(csrf ? { "x-csrf-token": csrf } : {}),
   });
-  const f = args.fetchImpl || fetch;
   const res = await f(endpoint, {
     method: "POST",
     headers,
