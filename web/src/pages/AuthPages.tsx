@@ -39,7 +39,7 @@ function AuthLayout({
   return (
     <div className="flex min-h-dvh flex-col bg-background">
       <header className="flex items-center justify-between gap-3 px-5 py-4 text-[13px] sm:px-6">
-        <a href="/setup" className="inline-flex min-h-8 items-center gap-1.5 rounded-md py-1 text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+        <a href="/setup" className="inline-flex min-h-8 items-center gap-1.5 rounded-md py-1 text-zinc-500 outline-none hover:text-zinc-950">
           <ArrowLeft className="size-3.5" />
           {brand} Cloud MCP
         </a>
@@ -47,7 +47,7 @@ function AuthLayout({
       </header>
       <main id="main" className={cn("mx-auto flex w-full flex-1 flex-col px-5 pt-[5vh] pb-12", wide ? "max-w-[460px]" : "max-w-[390px]")}>
         {emblem ?? (
-          <a href="/setup" aria-label={`${brand} Cloud MCP home`} className="mx-auto mb-6 inline-flex rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35">
+          <a href="/setup" aria-label={`${brand} Cloud MCP home`} className="mx-auto mb-6 inline-flex rounded-md outline-none">
             {isZenith ? <ZenithWordmark height={26} /> : <ZenithMark size={40} />}
           </a>
         )}
@@ -330,7 +330,7 @@ export function ConsentPage({ data }: { data: ConsentData }) {
           </div>
 
           <Collapsible open={customOpen || mode === "custom"} onOpenChange={setCustomOpen}>
-            <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+            <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950">
               Customize individual scopes
               <ChevronDown className={cn("size-3.5 transition-transform duration-200", (customOpen || mode === "custom") && "rotate-180")} />
             </CollapsibleTrigger>

@@ -131,7 +131,7 @@ function ChatPane({ data }: { data: SetupData }) {
           type="button"
           onClick={prompt.copy}
           title="Copy prompt"
-          className="group inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-left text-[13px] text-zinc-900 shadow-xs transition-colors outline-none hover:border-zinc-300 hover:bg-zinc-50 focus-visible:ring-[3px] focus-visible:ring-ring/35"
+          className="group inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-left text-[13px] text-zinc-900 shadow-xs transition-colors outline-none hover:border-zinc-300 hover:bg-zinc-50"
         >
           <MessageSquare className="size-3.5 shrink-0 text-zinc-400" />
           <span>{FIRST_PROMPT}</span>
@@ -181,7 +181,7 @@ function CodePane({ data }: { data: SetupData }) {
           spellCheck={false}
           aria-label="Agent setup prompt"
           value={promptText}
-          className="block min-h-[132px] w-full resize-y bg-zinc-50 px-3.5 py-3 font-mono text-[12.5px] leading-5 text-zinc-700 outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--ring)]"
+          className="block min-h-[132px] w-full resize-y bg-zinc-50 px-3.5 py-3 font-mono text-[12.5px] leading-5 text-zinc-700 outline-none"
         />
       </div>
       <Tabs defaultValue="bash" className="gap-2.5">
@@ -417,7 +417,7 @@ function BenchmarksSection({ brand }: { brand: string }) {
       </div>
 
       <Collapsible open={open} onOpenChange={setOpen} className="mt-4">
-        <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+        <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950">
           Full 9-source comparison
           <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
         </CollapsibleTrigger>

@@ -24,7 +24,7 @@ function SelectTrigger({
       data-size={size}
       className={cn(
         "flex w-fit cursor-pointer items-center justify-between gap-2 rounded-md border border-input bg-white px-3 text-sm whitespace-nowrap text-foreground shadow-xs transition-[color,border-color,box-shadow] outline-none hover:border-zinc-300",
-        "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50",
+        "focus:outline-none focus-visible:border-zinc-400 disabled:cursor-not-allowed disabled:opacity-50",
         "data-[placeholder]:text-zinc-400 data-[size=default]:h-9 data-[size=sm]:h-8 *:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,

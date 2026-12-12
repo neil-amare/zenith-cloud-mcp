@@ -50,7 +50,7 @@
   --destructive: #dc2626;
   --border: #e4e4e7;
   --input: #e4e4e7;
-  --ring: #c5930e;
+  --ring: #d4d4d8;
   --gold: #c5930e;
   --gold-light: #e8c34a;
   color-scheme: light;
@@ -73,7 +73,8 @@
     min-height: 100dvh;
   }
   ::selection {
-    background: color-mix(in oklab, var(--gold) 22%, transparent);
+    background: #e4e4e7;
+    color: #09090b;
   }
   code,
   kbd {

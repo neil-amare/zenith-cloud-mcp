@@ -23,7 +23,7 @@ function NavLink({ href, active, children, className }: { href: string; active?:
       href={href}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "inline-flex h-8 items-center rounded-md px-2.5 text-[13.5px] text-zinc-500 transition-colors outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35",
+        "inline-flex h-8 items-center rounded-md px-2.5 text-[13.5px] text-zinc-500 transition-colors outline-none hover:text-zinc-950",
         active && "font-medium text-zinc-950",
         className,
       )}
@@ -50,7 +50,7 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
   return (
     <header className="sticky top-0 z-40 border-b border-zinc-200/80 bg-white/90 backdrop-blur-md supports-[backdrop-filter]:bg-white/75">
       <div className="shell flex h-14 items-center justify-between gap-4">
-        <a href="/setup" aria-label={`${brand} Cloud MCP`} className="inline-flex min-h-8 items-center rounded-md py-1 text-[13.5px] outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35">
+        <a href="/setup" aria-label={`${brand} Cloud MCP`} className="inline-flex min-h-8 items-center rounded-md py-1 text-[13.5px] outline-none">
           {isZenith ? (
             <span className="inline-flex items-center gap-2.5">
               <ZenithWordmark height={20} />
@@ -81,7 +81,7 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
                   <button
                     type="button"
                     aria-label={`Account menu for ${user.email}`}
-                    className="ml-1 inline-flex cursor-pointer items-center rounded-full outline-none transition-shadow hover:ring-4 hover:ring-zinc-100 focus-visible:ring-[3px] focus-visible:ring-ring/40 sm:ml-0"
+                    className="ml-1 inline-flex cursor-pointer items-center rounded-full outline-none transition-shadow hover:ring-4 hover:ring-zinc-100 sm:ml-0"
                   >
                     <Avatar initials={user.initials} size={30} />
                   </button>

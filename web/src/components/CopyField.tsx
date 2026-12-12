@@ -48,7 +48,7 @@ export function CopyField({
   return (
     <div
       className={cn(
-        "flex h-10 min-w-0 items-center gap-1 rounded-lg bg-white p-1 transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20",
+        "flex h-10 min-w-0 items-center gap-1 rounded-lg bg-white p-1 transition-[border-color,box-shadow] focus-within:border-zinc-400",
         bare ? "rounded-none border-0 focus-within:ring-0" : "border shadow-xs",
         className,
       )}

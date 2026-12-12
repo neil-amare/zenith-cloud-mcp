@@ -96,7 +96,7 @@ function PhTime({ label, ph, className }: { label: string; ph: string; className
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={0} className={cn("cursor-default rounded-sm underline decoration-zinc-300 decoration-dotted underline-offset-[3px] outline-none focus-visible:ring-2 focus-visible:ring-ring/40", className)}>
+        <span tabIndex={0} className={cn("cursor-default rounded-sm underline decoration-zinc-300 decoration-dotted underline-offset-[3px] outline-none", className)}>
           {label}
         </span>
       </TooltipTrigger>
@@ -119,7 +119,7 @@ function ExternalLink({ href, children }: { href: string; children: React.ReactN
       href={href}
       target="_blank"
       rel="noreferrer"
-      className="inline-flex min-h-8 items-center gap-1 rounded-sm py-1 text-[13px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 outline-none hover:text-zinc-950 hover:decoration-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35"
+      className="inline-flex min-h-8 items-center gap-1 rounded-sm py-1 text-[13px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 outline-none hover:text-zinc-950 hover:decoration-zinc-950"
     >
       {children}
       <ArrowUpRight className="size-3.5" />
@@ -131,7 +131,7 @@ function FoldOut({ title, children, defaultOpen = false }: { title: string; chil
   const [open, setOpen] = React.useState(defaultOpen);
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+      <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950">
         {title}
         <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
       </CollapsibleTrigger>
@@ -198,7 +198,7 @@ function BookmarkletGuide({ service, appUrl, snippet }: { service: string; appUr
             setHint(true);
             toast.info("Drag it instead", { description: `Drag Sync ${service} up to your bookmarks bar, then click it on ${service}.` });
           }}
-          className="inline-flex h-8 cursor-grab items-center gap-1.5 rounded-md border border-zinc-300 bg-white pr-2.5 pl-1.5 text-[13px] font-medium text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors outline-none select-none hover:border-gold focus-visible:ring-[3px] focus-visible:ring-ring/35 active:cursor-grabbing aria-disabled:pointer-events-none aria-disabled:opacity-50"
+          className="inline-flex h-8 cursor-grab items-center gap-1.5 rounded-md border border-zinc-300 bg-white pr-2.5 pl-1.5 text-[13px] font-medium text-zinc-950 shadow-[0_1px_2px_rgba(0,0,0,0.06)] transition-colors outline-none select-none hover:border-zinc-400 active:cursor-grabbing aria-disabled:pointer-events-none aria-disabled:opacity-50"
         >
           <GripVertical className="size-3.5 text-zinc-400" />
           Sync {service}
@@ -784,7 +784,7 @@ function Toolbar({
             aria-pressed={filter === o.id}
             onClick={() => setFilter(o.id)}
             className={cn(
-              "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-zinc-600 transition-[color,box-shadow] outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35",
+              "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[12.5px] font-medium text-zinc-600 transition-[color,box-shadow] outline-none hover:text-zinc-950",
               filter === o.id && "bg-white text-zinc-950 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.06)]",
             )}
           >
