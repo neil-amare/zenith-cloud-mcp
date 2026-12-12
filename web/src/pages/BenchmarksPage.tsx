@@ -463,181 +463,6 @@ function FuelSection({ brand }: { brand: string }) {
   );
 }
 
-/* --------------------------------------------------------- Calculator */
-
-const ROLES = [
-  { id: "copy", label: "Copywriter", perDay: 3, note: "page copy checks, chat recaps, offer lookups" },
-  { id: "media", label: "Media buyer", perDay: 5, note: "checkout link checks, offer and price lookups" },
-  { id: "campaign", label: "Campaign manager", perDay: 6, note: "sale status, task follow-ups, page checks" },
-  { id: "lead", label: "Leadership", perDay: 2, note: "morning brief and quick status checks" },
-] as const;
-type RoleId = (typeof ROLES)[number]["id"];
-
-const WORKDAYS_PER_WEEK = 5;
-const WORKDAYS_PER_MONTH = 22;
-const HOURS_PER_WORKDAY = 8;
-const SAVED_SEC_PER_CATCH_UP = (LEGACY_BRIEF_MS - CLOUD_BRIEF_MS) / 1000;
-
-function hours(h: number): string {
-  if (h < 1) return `${Math.round(h * 60)} min`;
-  const v = h >= 10 ? Math.round(h) : Math.round(h * 10) / 10;
-  return `${v} hrs`;
-}
-
-function RolePicker({ value, onChange }: { value: RoleId; onChange: (v: RoleId) => void }) {
-  const id = React.useId();
-  const refs = React.useRef<Array<HTMLButtonElement | null>>([]);
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-    if (!step) return;
-    e.preventDefault();
-    const idx = ROLES.findIndex((r) => r.id === value);
-    const next = (idx + step + ROLES.length) % ROLES.length;
-    onChange(ROLES[next].id);
-    refs.current[next]?.focus();
-  };
-  return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <span id={id} className="text-[13px] font-medium text-zinc-950">
-        Main role on the team
-      </span>
-      <div role="radiogroup" aria-labelledby={id} onKeyDown={onKeyDown} className="grid grid-cols-2 gap-[3px] rounded-lg bg-zinc-100 p-[3px] sm:grid-cols-4">
-        {ROLES.map((r, i) => {
-          const on = r.id === value;
-          return (
-            <button
-              key={r.id}
-              ref={(el) => {
-                refs.current[i] = el;
-              }}
-              type="button"
-              role="radio"
-              aria-checked={on}
-              tabIndex={on ? 0 : -1}
-              onClick={() => onChange(r.id)}
-              className={cn(
-                "h-8 cursor-pointer rounded-md px-2 text-[13px] font-medium whitespace-nowrap text-zinc-600 transition-[color,box-shadow] outline-none hover:text-zinc-950",
-                FOCUS,
-                on && "bg-white text-zinc-950 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.06)]",
-              )}
-            >
-              {r.label}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function Stat({ label, value, note, className }: { label: string; value: string; note?: string; className?: string }) {
-  return (
-    <div className={cn("flex min-w-0 flex-col gap-0.5 p-4 sm:p-5", className)}>
-      <dt className="order-1 text-[12.5px] font-medium text-zinc-500">{label}</dt>
-      <dd className="order-2 text-[26px] leading-9 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">{value}</dd>
-      {note && <dd className="order-3 text-[12px] leading-[18px] text-zinc-500">{note}</dd>}
-    </div>
-  );
-}
-
-function CalculatorSection() {
-  const [team, setTeam] = React.useState(15);
-  const [roleId, setRoleId] = React.useState<RoleId>("campaign");
-  const [rate, setRate] = React.useState("");
-  const role = ROLES.find((r) => r.id === roleId) ?? ROLES[0];
-  const teamId = React.useId();
-  const rateId = React.useId();
-
-  const perDayHrs = (team * role.perDay * SAVED_SEC_PER_CATCH_UP) / 3600;
-  const weekHrs = perDayHrs * WORKDAYS_PER_WEEK;
-  const monthHrs = perDayHrs * WORKDAYS_PER_MONTH;
-  const workdays = monthHrs / HOURS_PER_WORKDAY;
-  const rateNum = Number(rate);
-  const value = rate.trim() !== "" && Number.isFinite(rateNum) && rateNum > 0 ? Math.round(monthHrs * rateNum) : null;
-
-  return (
-    <section id="calculator" className="scroll-mt-20 pt-16">
-      <SectionHead title="How much time does your team get back?">
-        Pick your team size and role. The math uses the measured 90 sec wait per catch-up and nothing else.
-      </SectionHead>
-      <div className={cn(CARD, "overflow-hidden")}>
-        <div className="grid gap-5 border-b border-zinc-100 p-4 sm:p-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] md:gap-8">
-          <div className="flex min-w-0 flex-col gap-2">
-            <div className="flex items-baseline justify-between gap-3">
-              <label htmlFor={teamId} className="text-[13px] font-medium text-zinc-950">
-                Team size
-              </label>
-              <span className="font-mono text-[13px] text-zinc-950 tabular-nums">
-                {team} {team === 1 ? "person" : "people"}
-              </span>
-            </div>
-            <input
-              id={teamId}
-              type="range"
-              min={1}
-              max={40}
-              step={1}
-              value={team}
-              onChange={(e) => setTeam(Number(e.target.value))}
-              aria-valuetext={`${team} ${team === 1 ? "person" : "people"}`}
-              className={cn("h-8 w-full cursor-pointer rounded-md accent-zinc-950 outline-none", FOCUS)}
-            />
-            <div className="flex justify-between font-mono text-[11px] text-zinc-400">
-              <span>1</span>
-              <span>40</span>
-            </div>
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
-            <RolePicker value={roleId} onChange={setRoleId} />
-            <p className="text-[12.5px] leading-[18px] text-zinc-500">
-              About {role.perDay} catch-ups a day each: {role.note}.
-            </p>
-          </div>
-        </div>
-        <dl className="grid grid-cols-2 md:grid-cols-4" aria-live="polite">
-          {[
-            { label: "Hours back per week", value: hours(weekHrs) },
-            { label: "Hours back per month", value: hours(monthHrs) },
-            { label: "Workdays back per month", value: `${Math.round(workdays * 10) / 10}`, note: `${HOURS_PER_WORKDAY}-hour days` },
-            {
-              label: "Value per month",
-              value: value === null ? "Add a rate" : `₱${num.format(value)}`,
-              note: value === null ? "Optional, below" : `At ₱${num.format(rateNum)} per hour`,
-            },
-          ].map((st, i) => (
-            <Stat
-              key={st.label}
-              {...st}
-              className={cn(i % 2 === 1 && "border-l border-zinc-100", i >= 2 && "border-t border-zinc-100 md:border-t-0", i === 2 && "md:border-l")}
-            />
-          ))}
-        </dl>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-zinc-100 px-4 py-3 sm:px-5">
-          <label htmlFor={rateId} className="text-[13px] text-zinc-600">
-            Optional: average hourly cost in PHP
-          </label>
-          <div className="flex h-8 items-center rounded-md border border-zinc-200 bg-white shadow-xs focus-within:border-zinc-400">
-            <span className="pl-2.5 text-[13px] text-zinc-400">₱</span>
-            <input
-              id={rateId}
-              type="number"
-              inputMode="decimal"
-              min={0}
-              placeholder="250"
-              value={rate}
-              onChange={(e) => setRate(e.target.value)}
-              className="h-full w-24 bg-transparent px-1.5 text-[13px] text-zinc-950 tabular-nums outline-none placeholder:text-zinc-400"
-            />
-          </div>
-        </div>
-        <p className="border-t border-zinc-100 px-4 py-3 text-[12px] leading-[18px] text-zinc-500 sm:px-5">
-          Assumes about 90 sec saved per catch-up, {WORKDAYS_PER_WEEK} workdays a week and {WORKDAYS_PER_MONTH} a month. Your rate stays in this browser.
-        </p>
-      </div>
-    </section>
-  );
-}
-
 /* --------------------------------------------------------- Live strip */
 
 function liveLine(s: LiveSourceView): string {
@@ -702,18 +527,18 @@ function LiveSection({ data }: { data: BenchmarksData }) {
 
 /* --------------------------------------------------------- Leadership */
 
-function LeadershipSection() {
+function InfraNoteSection() {
   return (
-    <section id="leadership" className="scroll-mt-20 pt-16">
+    <section id="infra" className="scroll-mt-20 pt-16">
       <div className={cn(CARD, "flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:gap-6 sm:p-6")}>
         <span className="inline-flex size-10 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-zinc-50">
           <Cpu className="size-5 text-zinc-700" aria-hidden="true" />
         </span>
         <div className="flex min-w-0 flex-col gap-1">
-          <p className="text-[12.5px] font-medium text-zinc-500">For leadership</p>
-          <p className="text-[17px] leading-6 font-semibold tracking-[-0.015em] text-zinc-950">$0 extra software spend.</p>
+          <p className="text-[12.5px] font-medium text-zinc-500">Internal infrastructure</p>
+          <p className="text-[17px] leading-6 font-semibold tracking-[-0.015em] text-zinc-950">Runs inside Amare's existing Cloudflare account.</p>
           <p className="text-sm leading-[22px] text-zinc-500">
-            Runs on Amare's existing $5/month Cloudflare plan at under {Math.ceil(BUSIEST_QUOTA / 10) * 10}% usage. Background sync never calls an AI model, so it adds nothing to anyone's AI bill.
+            Uses under {Math.ceil(BUSIEST_QUOTA / 10) * 10}% of the existing $5/month Workers Paid allowance. Background sync never calls an AI model, so it adds zero extra AI token cost.
           </p>
         </div>
       </div>
@@ -973,9 +798,8 @@ export function BenchmarksPage({ data }: { data: BenchmarksData }) {
         <SpeedRaceSection brand={data.brand} />
         <CoverageSection brand={data.brand} />
         <FuelSection brand={data.brand} />
-        <CalculatorSection />
         <LiveSection data={data} />
-        <LeadershipSection />
+        <InfraNoteSection />
         <CtaStrip data={data} />
         <TechnicalProof />
         <SiteFooter brand={data.brand} />
