@@ -173,3 +173,31 @@ it("keeps legacy index reads and writes scoped to their owner", async () => {
   expect(await queryFts(db, "legacy", ["gmail"], 10, "a")).toHaveLength(1);
   expect(await queryFts(db, "legacy", ["gmail"], 10, "b")).toEqual([]);
 });
+
+it("skips identical replays while updating content, ownership, links and visibility", async () => {
+  sqlite.exec(`
+    CREATE TEMP TABLE changes_seen(doc_key TEXT);
+    CREATE TEMP TRIGGER track_changes AFTER UPDATE ON search_docs
+      BEGIN INSERT INTO changes_seen VALUES (new.doc_key); END;
+  `);
+  const countUpdates = () => sqlite.prepare("SELECT count(*) n FROM changes_seen").get()?.n;
+  const docs = Array.from({ length: 700 }, (_, i) => ({
+    docKey: "gmail:a:" + i, source: "gmail", ownerUserId: "a", refId: String(i),
+    container: "", author: "", title: "Inbox", body: "original", ts: "2026-01-01", link: "https://example.invalid/a",
+  }));
+  await upsertFtsDocs(db, docs);
+  expect(await upsertFtsDocs(db, docs)).toBe(700);
+  expect(countUpdates()).toBe(0);
+  await upsertFtsDocs(db, docs.map((doc, i) => i % 10 === 0 ? { ...doc, body: "edited", link: null } : doc));
+  expect(countUpdates()).toBe(70);
+  const hits = await queryFts(db, "edited", ["gmail"], 100, "a");
+  expect(hits).toHaveLength(70);
+  expect(hits[0]).toMatchObject({ link: docs[0].link });
+  const moved = { ...docs[0], title: "Transfer", ownerUserId: "b", link: "https://example.invalid/b" };
+  await upsertFtsDocs(db, [moved]);
+  expect(await queryFts(db, "Transfer", ["gmail"], 10, "a")).toEqual([]);
+  expect(await queryFts(db, "Transfer", ["gmail"], 10, "b")).toMatchObject([{ link: moved.link }]);
+  sqlite.exec("UPDATE search_docs SET deleted=1 WHERE doc_key='gmail:a:0'");
+  await upsertFtsDocs(db, [moved]);
+  expect(await queryFts(db, "Transfer", ["gmail"], 10, "b")).toHaveLength(1);
+});

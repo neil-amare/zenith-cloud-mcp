@@ -262,7 +262,18 @@ function prepareSearchWrites(db: D1Database, docs: FtsDoc[]) {
              body = excluded.body,
              link = COALESCE(excluded.link, search_docs.link),
              deleted = 0,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at
+           WHERE search_docs.owner_user_id IS NOT excluded.owner_user_id
+              OR search_docs.source IS NOT excluded.source
+              OR search_docs.ref_id IS NOT excluded.ref_id
+              OR search_docs.container IS NOT excluded.container
+              OR search_docs.author IS NOT excluded.author
+              OR search_docs.ts_ms IS NOT excluded.ts_ms
+              OR search_docs.ts_iso IS NOT excluded.ts_iso
+              OR search_docs.title IS NOT excluded.title
+              OR search_docs.body IS NOT excluded.body
+              OR search_docs.link IS NOT COALESCE(excluded.link, search_docs.link)
+              OR search_docs.deleted IS NOT excluded.deleted`,
         )
         .bind(...binds),
     );
