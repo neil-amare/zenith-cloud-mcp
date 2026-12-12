@@ -17,6 +17,9 @@ const PH_DATE_FORMATTER = new Intl.DateTimeFormat("en-CA", {
   day: "2-digit",
 });
 
+const PH_TIME_CACHE_MAX = 512;
+const phTimeFormatCache = new Map<number, string>();
+
 function toDate(raw: string | number | Date | null | undefined): Date | null {
   if (raw === null || raw === undefined || raw === "") return null;
   if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : raw;
@@ -45,9 +48,27 @@ function toDate(raw: string | number | Date | null | undefined): Date | null {
 export function formatPhTime(raw: string | number | Date | null | undefined): string | null {
   const d = toDate(raw);
   if (!d) return null;
+  const minuteBucket = Math.floor(d.getTime() / 60_000);
+  const cached = phTimeFormatCache.get(minuteBucket);
+  if (cached) return cached;
   const parts = PH_FORMATTER.formatToParts(d);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value || "";
-  return `${get("month")} ${get("day")}, ${get("year")} ${get("hour")}:${get("minute")} ${get("dayPeriod")} PHT (GMT+8)`;
+  let month = "", day = "", year = "", hour = "", minute = "", dayPeriod = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "year") year = p.value;
+    else if (p.type === "hour") hour = p.value;
+    else if (p.type === "minute") minute = p.value;
+    else if (p.type === "dayPeriod") dayPeriod = p.value;
+  }
+  const formatted = `${month} ${day}, ${year} ${hour}:${minute} ${dayPeriod} PHT (GMT+8)`;
+  if (phTimeFormatCache.size >= PH_TIME_CACHE_MAX) {
+    const oldest = phTimeFormatCache.keys().next().value;
+    if (oldest !== undefined) phTimeFormatCache.delete(oldest);
+  }
+  phTimeFormatCache.set(minuteBucket, formatted);
+  return formatted;
 }
 
 /**
@@ -136,33 +157,77 @@ function phSiblingKey(key: string): string {
  */
 export function attachPhTimestamps<T>(value: T, nowMs = Date.now(), depth = 0): T {
   if (depth > 14 || value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t !== "object") return value;
   if (value instanceof Date) return value;
   if (Array.isArray(value)) {
-    return value.map((item) => attachPhTimestamps(item, nowMs, depth + 1)) as T;
+    let changed = false;
+    let out: unknown[] | null = null;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const next = attachPhTimestamps(item, nowMs, depth + 1);
+      if (next !== item) {
+        if (!changed) {
+          changed = true;
+          out = value.slice(0, i);
+        }
+        out!.push(next);
+      } else if (changed) {
+        out!.push(next);
+      }
+    }
+    return (changed ? out : value) as T;
   }
-  if (typeof value === "object") {
-    const src = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(src)) {
-      const processed = attachPhTimestamps(v, nowMs, depth + 1);
-      out[k] = processed;
-      if (k.endsWith("PH") || k.endsWith("_ph")) continue;
-      if ((TS_KEY_HINT_RE.test(k) || EPOCH_TS_KEY_RE.test(k) || (typeof v === "string" && ISO_TIMESTAMP_VALUE_RE.test(v.trim()))) && isTimestampValue(k, v)) {
-        const phKey = phSiblingKey(k);
-        if (!(phKey in src)) {
+  const src = value as Record<string, unknown>;
+  const keys = Object.keys(src);
+  let out: Record<string, unknown> | null = null;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = src[k];
+    const processed = typeof v === "object" && v !== null ? attachPhTimestamps(v, nowMs, depth + 1) : v;
+    let phKey: string | null = null;
+    let phVal: string | null = null;
+    let relKey: string | null = null;
+    let relVal: string | null = null;
+    if (!k.endsWith("PH") && !k.endsWith("_ph")) {
+      const trimmedStr = typeof v === "string" && v.length >= 16 && v.length <= 48 ? v.trim() : null;
+      const maybeIsoStr = trimmedStr !== null && trimmedStr.length >= 16 && trimmedStr.charCodeAt(4) === 45 && ISO_TIMESTAMP_VALUE_RE.test(trimmedStr);
+      const maybeTs = maybeIsoStr || (TS_KEY_HINT_RE.test(k) || EPOCH_TS_KEY_RE.test(k));
+      if (maybeTs && isTimestampValue(k, v)) {
+        const candPh = phSiblingKey(k);
+        if (!(candPh in src)) {
           const formatted = formatPhTime(v as string | number | Date);
-          if (formatted) out[phKey] = formatted;
+          if (formatted) {
+            phKey = candPh;
+            phVal = formatted;
+          }
         }
         if (RELATIVE_AGE_KEYS.has(k)) {
-          const relKey = k.includes("_") ? `${k}_age` : `${k}Age`;
-          if (!(relKey in src)) {
+          const candRel = k.includes("_") ? `${k}_age` : `${k}Age`;
+          if (!(candRel in src)) {
             const rel = formatRelativeAge(v as string | number | Date, nowMs);
-            if (rel) out[relKey] = rel;
+            if (rel) {
+              relKey = candRel;
+              relVal = rel;
+            }
           }
         }
       }
     }
-    return out as T;
+    if (processed !== v || phKey !== null || relKey !== null) {
+      if (!out) {
+        out = {};
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j];
+          out[prevKey] = src[prevKey];
+        }
+      }
+      out[k] = processed;
+      if (phKey !== null) out[phKey] = phVal;
+      if (relKey !== null) out[relKey] = relVal;
+    } else if (out) {
+      out[k] = processed;
+    }
   }
-  return value;
+  return (out ?? value) as T;
 }

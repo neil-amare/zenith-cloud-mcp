@@ -57,16 +57,25 @@ export function redactUrlCredentials(rawUrl: string): string {
     }
     return u.toString();
   } catch {
-    return rawUrl;
+    return rawUrl.replace(/(https?:\/\/)[^@\s]+@/i, "$1").replace(/([?&#](?:token|access_token|refresh_token|auth|api_key|apikey|key|secret|password|sig|signature|jwt|session|code|sso_token)=)[^&#\s]+/gi, "$1[REDACTED]");
   }
 }
 
+export function redactFreeTextSecrets(text: string): string {
+  return text
+    .replace(/(Authorization\s*:\s*(?:Bearer|Basic|Klaviyo-API-Key)\s+)[^\s"',;]+/gi, "$1[REDACTED]")
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}/g, "$1[REDACTED]")
+    .replace(/(\b(?:Cookie|Set-Cookie)\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+    .replace(/(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)\s*[=:]\s*"?)[^\s"',;}{]+/gi, "$1[REDACTED]");
+}
+
 export function redactLinksInText(text: string): string {
-  return text.replace(/https?:\/\/[^\s<>"'\]\)]+/gi, (match) => {
+  const linksRedacted = text.replace(/https?:\/\/[^\s<>"'\]\)]+/gi, (match) => {
     const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? "";
     const core = trailing ? match.slice(0, -trailing.length) : match;
     return redactUrlCredentials(core) + trailing;
   });
+  return redactFreeTextSecrets(linksRedacted);
 }
 
 export function scrubSecrets<T>(value: T, depth = 0): T {

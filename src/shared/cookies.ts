@@ -18,7 +18,12 @@ export function mergeSetCookies(existingHeader: string, setCookies: readonly str
         const n = Number(a.slice(8));
         return Number.isFinite(n) && n <= 0;
       });
-      const cleared = !v || expiredMaxAge;
+      const expiredDate = attrs.some((a) => {
+        if (!a.startsWith("expires=")) return false;
+        const ms = Date.parse(a.slice(8));
+        return Number.isFinite(ms) && ms <= Date.now();
+      });
+      const cleared = !v || expiredMaxAge || expiredDate;
       if (cleared) {
         if (map.has(k)) {
           map.delete(k);

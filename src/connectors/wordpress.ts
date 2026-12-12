@@ -56,6 +56,7 @@ export class WordPressConnector {
     private readonly defaultBaseUrl: string,
     private readonly userId: string = WORKSPACE_USER_ID,
     private readonly authPortalUrl = "",
+    private readonly kv?: KVNamespace,
   ) {}
 
   private async loadCreds(mode: "read" | "write" = "read"): Promise<StoredCredential<WordPressCreds> | null> {
@@ -105,16 +106,32 @@ export class WordPressConnector {
       headers["Content-Type"] = headers["Content-Type"] || "application/json";
       bodyPayload = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
     }
-    const res = await fetch(url.toString(), { method, headers, body: bodyPayload, signal: AbortSignal.timeout(25_000) });
-    const raw = await res.text();
-    const parsed = parseMaybePrefixedJson(raw);
-    if (!res.ok) {
-      throw new Error(`WordPress HTTP ${res.status}: ${JSON.stringify(parsed.data).slice(0, 320)}`);
+    const retryable = method === "GET" || method === "HEAD";
+    const maxAttempts = retryable ? 3 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const res = await fetch(url.toString(), { method, headers, body: bodyPayload, signal: AbortSignal.timeout(25_000) });
+      const raw = await res.text();
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        const ra = Number(res.headers.get("retry-after"));
+        const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 5_000) : Math.min(400 * Math.pow(2, attempt - 1), 3_000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      const parsed = parseMaybePrefixedJson(raw);
+      if (!res.ok) {
+        throw new Error(`WordPress HTTP ${res.status}: ${JSON.stringify(parsed.data).slice(0, 320)}`);
+      }
+      return { status: res.status, headers: res.headers, data: parsed.data, repairedPrefix: parsed.repairedPrefix, baseUrl, authUsed };
     }
-    return { status: res.status, headers: res.headers, data: parsed.data, repairedPrefix: parsed.repairedPrefix, baseUrl, authUsed };
+    throw new Error("WordPress request failed after retries");
   }
 
   async status() {
+    const cacheKey = `cache:wp:status:${this.userId}`;
+    if (this.kv) {
+      const cached = await this.kv.get(cacheKey, "json").catch(() => null);
+      if (cached) return cached as Record<string, unknown>;
+    }
     const creds = await this.loadCreds();
     const root = await this.request("/", { auth: false });
     const d = (root.data || {}) as Record<string, unknown>;
@@ -130,7 +147,7 @@ export class WordPressConnector {
         authVerified = false;
       }
     }
-    return {
+    const out = {
       ok: true,
       baseUrl: root.baseUrl,
       name: d.name,
@@ -145,6 +162,8 @@ export class WordPressConnector {
       writesEnabled: true,
       repairedPrefix: root.repairedPrefix,
     };
+    if (this.kv) await this.kv.put(cacheKey, JSON.stringify(out), { expirationTtl: 180 }).catch(() => {});
+    return out;
   }
 
   async listTypes() {
@@ -175,7 +194,7 @@ export class WordPressConnector {
     return { total: Number(res.headers.get("x-wp-total") || 0), terms: res.data };
   }
 
-  async listContent(args: { type?: string; search?: string; slug?: string; page?: number; perPage?: number; status?: string }) {
+  async listContent(args: { type?: string; search?: string; slug?: string; page?: number; perPage?: number; status?: string; orderby?: string; order?: "asc" | "desc"; modifiedAfter?: string }) {
     const restBase = args.type || "pages";
     const res = await this.request(`/wp/v2/${restBase}`, {
       auth: true,
@@ -185,6 +204,9 @@ export class WordPressConnector {
         page: args.page ?? 1,
         per_page: Math.min(Math.max(args.perPage ?? 20, 1), 100),
         status: args.status,
+        ...(args.orderby ? { orderby: args.orderby } : {}),
+        ...(args.order ? { order: args.order } : {}),
+        ...(args.modifiedAfter ? { modified_after: args.modifiedAfter } : {}),
         _fields: "id,slug,status,link,title,modified,modified_gmt,date,date_gmt,template",
       },
     });

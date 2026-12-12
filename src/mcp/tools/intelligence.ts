@@ -30,28 +30,32 @@ export function registerIntelligenceTools(
   reg(
     "zenith_search_all",
     "intelligence",
-    "Instant cross-source FTS5 search across Pumble, Monday (cards + comments), Amare Work, Gmail, Google Drive, WordPress, Checkout, and Klaviyo. Defaults to fast D1 cache (<300ms); pass includeLiveRemote:true to also query live Gmail/Drive.",
+    "Instant cross-source FTS5 search across Pumble, Monday (cards + comments), Amare Work, Gmail, Google Drive, WordPress, Checkout, CMS, and Klaviyo. Defaults to fast D1 cache (<300ms); pass includeLiveRemote:true to also query live Gmail/Drive.",
     {
       query: z.string().min(2),
       sources: z
-        .array(z.enum(["pumble", "monday", "amare", "gmail", "drive", "wordpress", "checkout", "klaviyo"]))
+        .array(z.enum(["pumble", "monday", "amare", "gmail", "drive", "wordpress", "checkout", "cms", "klaviyo"]))
         .optional(),
       limitPerSource: z.number().int().min(1).max(25).optional(),
       includeLiveRemote: z.boolean().optional(),
     },
     async ({ query, sources, limitPerSource, includeLiveRemote }) => {
-      const wanted = new Set(sources?.length ? sources : ["pumble", "monday", "amare", "gmail", "drive", "wordpress", "checkout", "klaviyo"]);
+      const wanted = new Set(sources?.length ? sources : ["pumble", "monday", "amare", "gmail", "drive", "wordpress", "checkout", "cms", "klaviyo"]);
       const cap = limitPerSource ?? 8;
       const hits: Array<{ source: string; id: string; container: string; author?: string; ts: string; title: string; snippet: string; link?: string }> = [];
       const errors: Record<string, string> = {};
 
-      // 1. Instant D1 FTS5 pass across Pumble, Monday (cards + updates), Amare Work, cached Gmail, and cached Drive
+      // 1. Instant D1 FTS5 pass across all indexed sources in search_docs/search_fts_v2
       const localSources: string[] = [];
       if (wanted.has("pumble")) localSources.push("pumble");
       if (wanted.has("monday")) localSources.push("monday", "monday_update");
       if (wanted.has("amare")) localSources.push("amare");
       if (wanted.has("gmail")) localSources.push("gmail");
       if (wanted.has("drive")) localSources.push("drive");
+      if (wanted.has("wordpress") && includeLiveRemote !== true) localSources.push("wordpress");
+      if (wanted.has("checkout") && includeLiveRemote !== true) localSources.push("checkout");
+      if (wanted.has("cms")) localSources.push("cms");
+      if (wanted.has("klaviyo") && includeLiveRemote !== true) localSources.push("klaviyo");
 
       const tasks: Array<Promise<void>> = [];
 
@@ -63,7 +67,9 @@ export function registerIntelligenceTools(
               if (ftsRows.length === 0) {
                 // Self-heal if FTS table is empty OR an earlier rebuild crashed mid-flight (SE-11, SE-31)
                 const [ftsCount, rebuildState] = await Promise.all([
-                  deps.db.prepare("SELECT COUNT(*) as c FROM search_fts").first<{ c: number }>(),
+                  deps.db.prepare("SELECT COUNT(*) as c FROM search_docs WHERE deleted = 0").first<{ c: number }>().catch(() =>
+                    deps.db.prepare("SELECT COUNT(*) as c FROM search_fts").first<{ c: number }>(),
+                  ),
                   getSourceSnapshot<{ status?: string }>(deps.db, "fts_rebuild_state"),
                 ]);
                 if (!ftsCount?.c || rebuildState?.payload?.status === "in_progress") {
@@ -84,6 +90,7 @@ export function registerIntelligenceTools(
                   ts: r.ts || "",
                   title: r.title,
                   snippet: r.snippet,
+                  ...((r as { link?: string | null }).link ? { link: String((r as { link?: string | null }).link) } : {}),
                 });
               }
             } catch (e) {
@@ -93,7 +100,7 @@ export function registerIntelligenceTools(
         );
       }
 
-      if (wanted.has("wordpress")) {
+      if (wanted.has("wordpress") && includeLiveRemote === true) {
         tasks.push(
           (async () => {
             try {

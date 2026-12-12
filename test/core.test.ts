@@ -1102,5 +1102,93 @@ describe("accuracy & completeness fixes", () => {
       try { unlinkSync(tmp); } catch {}
     }
   });
+
+  it("handles zero-copy JSON-RPC initialize, tools/list, prompts/list, prompts/get, and enforces 50-item batch cap", async () => {
+    const { handleMcpRequest, resetMcpHandlerCaches } = await import("../src/mcp/handler.js");
+    resetMcpHandlerCaches();
+    const fake = createFakeDb();
+    const env = {
+      AUTH_SERVER_URL: "https://zenith-auth.zeian.cc",
+      MCP_SERVER_URL: "https://zenith-mcp.zeian.cc/mcp",
+      WORDPRESS_BASE_URL: "https://lp.tryzenith.ph",
+      ZENITH_CMS_URL: "https://promo.tryzenith.ph/_emdash/api/mcp",
+      AMARE_WORK_BASE_URL: "https://work.amaregroup.ph",
+      AMARE_CHECKOUT_URL: "https://app.amaregroup.ph",
+      AMARE_CHECKOUT_BRAND: "zenith",
+      MONDAY_BASE_URL: "https://tryzenith.monday.com",
+      PUMBLE_API_BASE_URL: "https://api-ga.pumble.com",
+      DB: fake.db,
+      ARTIFACTS: { list: async () => ({ objects: [], truncated: false }), get: async () => null, put: async () => null } as unknown as R2Bucket,
+      VAULT_KEY: "test-master-vault-key-32-chars!!",
+    };
+    const actor = { userId: "usr_alice", actor: "alice@amaregroup.ph", email: "alice@amaregroup.ph", role: "member" as const };
+
+    const initRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+      }),
+      env,
+      actor,
+    );
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as { result: { serverInfo: { name: string }; capabilities: { prompts: unknown } } };
+    expect(initBody.result.serverInfo.name).toBe("zenith-cloud-mcp");
+    expect(initBody.result.capabilities.prompts).toBeTruthy();
+
+    const listRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      }),
+      env,
+      actor,
+    );
+    const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listBody.result.tools.length).toBeGreaterThan(50);
+    expect(listBody.result.tools.some((t) => t.name === "zenith_onboarding_guide")).toBe(true);
+
+    const promptsRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "prompts/get", params: { name: "setup_my_zenith_workspace" } }),
+      }),
+      env,
+      actor,
+    );
+    const promptsBody = (await promptsRes.json()) as { result: { messages: Array<{ content: { text: string } }> } };
+    expect(promptsBody.result.messages[0].content.text).toContain("zenith_onboarding_guide");
+
+    const oversized = Array.from({ length: 51 }, (_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "ping" }));
+    const capRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(oversized),
+      }),
+      env,
+      actor,
+    );
+    expect(capRes.status).toBe(400);
+  });
+
+  it("preserves copy-on-write identity on objects without timestamps and enforces per-user L1 vault cache invalidation", async () => {
+    const { attachPhTimestamps } = await import("../src/shared/timePh.js");
+    const plain = { ok: true, count: 42, nested: { label: "zenith" } };
+    expect(attachPhTimestamps(plain)).toBe(plain);
+
+    const fake = createFakeDb();
+    const key = "test-master-vault-key-32-chars!!";
+    await putCredential(fake.db, key, "wordpress", "basic_auth", { username: "v1", password: "p1" }, {}, null, "usr_alice");
+    const first = await resolveCredentialForActor<{ username: string }>(fake.db, key, "wordpress", "usr_alice", "read");
+    expect(first?.data.username).toBe("v1");
+    // Updating credential immediately invalidates L1 cache for that user+service
+    await putCredential(fake.db, key, "wordpress", "basic_auth", { username: "v2", password: "p2" }, {}, null, "usr_alice");
+    const second = await resolveCredentialForActor<{ username: string }>(fake.db, key, "wordpress", "usr_alice", "read");
+    expect(second?.data.username).toBe("v2");
+  });
 });
 

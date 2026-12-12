@@ -1,4 +1,5 @@
 import { isCampaignActiveAt, isDraftInWindowAt, normalizeIsoUtc } from "../shared/intelligence.js";
+import { acquireD1Lock, releaseD1Lock } from "../shared/locks.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import { putCredential, resolveCredentialForActor } from "../shared/vault.js";
 
@@ -38,36 +39,63 @@ export class ZenithCmsConnector {
       cred.data.expiresAtMs &&
       cred.data.expiresAtMs - 60_000 < Date.now()
     ) {
-      const origin = new URL(mcpUrl).origin;
-      const body = new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: cred.data.refreshToken,
-        ...(cred.data.clientId ? { client_id: cred.data.clientId } : {}),
-      });
-      const res = await fetch(`${origin}/_emdash/api/oauth/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-        body: body.toString(),
-      });
-      if (res.ok) {
-        const refreshed = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
-        const nextExp = Date.now() + (refreshed.expires_in ?? 3600) * 1000;
-        await putCredential(
-          this.db,
-          this.vaultKey,
-          "zenith_cms",
-          "oauth",
-          {
-            ...cred.data,
-            accessToken: refreshed.access_token,
-            refreshToken: refreshed.refresh_token || cred.data.refreshToken,
-            expiresAtMs: nextExp,
-          },
-          cred.meta,
-          new Date(nextExp).toISOString(),
-          cred.userId,
-        );
-        return { token: refreshed.access_token, mcpUrl };
+      const lockKey = `oauth_refresh:zenith_cms:${cred.userId}`;
+      let holder = await acquireD1Lock(this.db, lockKey, 25_000);
+      if (!holder) {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await new Promise((r) => setTimeout(r, 350));
+          const reloaded = await resolveCredentialForActor<ZenithCmsCreds>(this.db, this.vaultKey, "zenith_cms", this.userId, mode, false, { bypassCache: true });
+          if (reloaded?.data.accessToken && reloaded.data.expiresAtMs && reloaded.data.expiresAtMs - 60_000 >= Date.now()) {
+            return { token: reloaded.data.accessToken, mcpUrl: reloaded.data.mcpUrl || this.defaultMcpUrl };
+          }
+          holder = await acquireD1Lock(this.db, lockKey, 25_000);
+          if (holder) break;
+        }
+      }
+      if (holder) {
+        try {
+          const latest = await resolveCredentialForActor<ZenithCmsCreds>(this.db, this.vaultKey, "zenith_cms", this.userId, mode, false, { bypassCache: true });
+          const active = latest?.data || cred.data;
+          if (active.expiresAtMs && active.expiresAtMs - 60_000 >= Date.now()) {
+            return { token: active.accessToken, mcpUrl: active.mcpUrl || this.defaultMcpUrl };
+          }
+          if (active.refreshToken) {
+            const origin = new URL(active.mcpUrl || this.defaultMcpUrl).origin;
+            const body = new URLSearchParams({
+              grant_type: "refresh_token",
+              refresh_token: active.refreshToken,
+              ...(active.clientId ? { client_id: active.clientId } : {}),
+            });
+            const res = await fetch(`${origin}/_emdash/api/oauth/token`, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+              body: body.toString(),
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (res.ok) {
+              const refreshed = (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+              const nextExp = Date.now() + (refreshed.expires_in ?? 3600) * 1000;
+              await putCredential(
+                this.db,
+                this.vaultKey,
+                "zenith_cms",
+                "oauth",
+                {
+                  ...active,
+                  accessToken: refreshed.access_token,
+                  refreshToken: refreshed.refresh_token || active.refreshToken,
+                  expiresAtMs: nextExp,
+                },
+                latest?.meta || cred.meta,
+                new Date(nextExp).toISOString(),
+                latest?.userId || cred.userId,
+              );
+              return { token: refreshed.access_token, mcpUrl: active.mcpUrl || this.defaultMcpUrl };
+            }
+          }
+        } finally {
+          await releaseD1Lock(this.db, lockKey, holder);
+        }
       }
     }
     return { token: cred.data.accessToken, mcpUrl };
@@ -94,8 +122,10 @@ export class ZenithCmsConnector {
         signal: AbortSignal.timeout(20_000),
       });
     let res = await runOnce();
-    if (res.status === 404 || res.status >= 500) {
-      await new Promise((r) => setTimeout(r, 350));
+    if (res.status === 404 || res.status === 429 || res.status >= 500) {
+      const ra = Number(res.headers.get("retry-after"));
+      const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 4_000) : 400;
+      await new Promise((r) => setTimeout(r, waitMs));
       res = await runOnce();
     }
     const text = await res.text();
@@ -186,8 +216,37 @@ export class ZenithCmsConnector {
         }
         const nextCursor = typeof parsed.nextCursor === "string" && parsed.nextCursor ? parsed.nextCursor : undefined;
         const hasMore = Boolean(parsed.hasMore) || Boolean(nextCursor) || (total !== null && items.length < total);
-        if (!hasMore || added === 0) {
+        if (added === 0 && hasMore) {
+          return { items, total, pagesFetched, complete: false, error: `stalled pagination (0 new items with hasMore=true) on ${collection}` };
+        }
+        if (!hasMore) {
           return { items, total: total ?? items.length, pagesFetched, complete: total === null || items.length >= total };
+        }
+        // Parallelize remaining offset-based pages in batches of 4 once page 1 reveals total
+        if (p === 0 && !nextCursor && total !== null && pageItems.length > 0 && total > items.length) {
+          const remainingPages = Math.min(Math.ceil((total - pageItems.length) / pageItems.length), maxPages - 1);
+          const offsets = Array.from({ length: remainingPages }, (_, i) => (i + 1) * pageItems.length);
+          for (let bi = 0; bi < offsets.length; bi += 4) {
+            const chunk = offsets.slice(bi, bi + 4);
+            const batch = await Promise.all(
+              chunk.map((off) => this.rpc("tools/call", { name: "content_list", arguments: { collection, limit, orderBy: "updatedAt", order: "desc", offset: off } })),
+            );
+            for (const bRaw of batch) {
+              const bParsed = this.parseToolJson(bRaw);
+              if (!bParsed) {
+                return { items, total, pagesFetched, complete: false, error: `content_list(${collection}) parallel page failed` };
+              }
+              pagesFetched++;
+              const bItems = Array.isArray(bParsed.items) ? (bParsed.items as Array<Record<string, unknown>>) : [];
+              for (const it of bItems) {
+                const id = String(it.id || it.slug || "");
+                if (!id || seen.has(id)) continue;
+                seen.add(id);
+                items.push(it);
+              }
+            }
+          }
+          return { items, total, pagesFetched, complete: items.length >= total, ...(items.length < total ? { error: `fetched ${items.length} of ${total} on ${collection}` } : {}) };
         }
         if (nextCursor) cursor = nextCursor;
         else offset += pageItems.length;

@@ -4,6 +4,8 @@
   "main": "src/mcp/index.ts",
   "compatibility_date": "2026-10-27",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "placement": { "mode": "smart" },
+  "observability": { "enabled": true },
   "routes": [
     { "pattern": "mcp.tryzenith.ph", "custom_domain": true }
   ],
@@ -44,6 +46,17 @@
   "browser": {
     "binding": "BROWSER"
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC_COORDINATOR",
+        "class_name": "SyncCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SyncCoordinatorDO"] }
+  ],
   "triggers": {
     "crons": ["*/5 * * * *"]
   }

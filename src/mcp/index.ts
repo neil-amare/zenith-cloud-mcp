@@ -1,24 +1,12 @@
 import { OAuthResourceServer, type AuthorizationServerBinding } from "@cloudflare/workers-oauth-provider";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { z } from "zod";
-import { AmareWorkConnector } from "../connectors/amareWork.js";
 import { CheckoutConnector } from "../connectors/checkout.js";
-import { CloudflareConnector } from "../connectors/cloudflare.js";
-import { ComposioConnector } from "../connectors/composio.js";
-import { GitHubAmareConnector } from "../connectors/githubAmare.js";
-import { GoogleDirectConnector } from "../connectors/googleDirect.js";
-import { KlaviyoConnector } from "../connectors/klaviyo.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
 import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.js";
-import { WordPressConnector } from "../connectors/wordpress.js";
-import { ZenithCmsConnector } from "../connectors/zenithCms.js";
-import { timingSafeEqual } from "../shared/crypto.js";
+import { sha256Hex, timingSafeEqual } from "../shared/crypto.js";
 import { listAllSyncStates, rebuildFtsFromStore, updateSyncState } from "../shared/intelligence.js";
-import { attachPhTimestamps, formatPhDateStamp, formatPhTime } from "../shared/timePh.js";
+import { attachPhTimestamps, formatPhDateStamp } from "../shared/timePh.js";
 import { listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
 import {
-  ALL_SYNC_SOURCES,
   rebuildCloudDigest,
   runSyncSources,
   selectScheduledTiers,
@@ -26,14 +14,16 @@ import {
   type SyncSourceName,
 } from "../shared/syncEngine.js";
 import { listVaultSummaries, logAudit } from "../shared/vault.js";
-import { registerAmareOpsTools } from "./tools/amareOps.js";
-import { registerAmareWorkTools } from "./tools/amareWork.js";
-import { registerCheckoutTools } from "./tools/checkout.js";
-import { registerComposioTools } from "./tools/composio.js";
-import { registerIntelligenceTools } from "./tools/intelligence.js";
-import { registerMondayTools, registerPumbleTools } from "./tools/pumbleAndMonday.js";
-import { createRegistrar } from "./tools/registrar.js";
-import { registerWordPressAndCmsTools } from "./tools/wpCmsBrowser.js";
+import {
+  createEngineDeps,
+  GATEWAY_VERSION,
+  handleMcpRequest,
+  invalidateMcpReadCaches,
+  resetMcpHandlerCaches,
+  type ActorContext,
+  type GatewayDepsEnv,
+} from "./handler.js";
+export { SyncCoordinatorDO } from "../shared/syncCoordinator.js";
 
 export interface AuthProps {
   userId: string;
@@ -42,49 +32,31 @@ export interface AuthProps {
   scopes: string[];
 }
 
-export interface McpEnv {
-  BRAND_NAME?: string;
-  AUTH_SERVER_URL: string;
-  MCP_SERVER_URL: string;
-  ALERT_EMAIL?: string;
-  WORDPRESS_BASE_URL: string;
-  ZENITH_CMS_URL: string;
-  AMARE_WORK_BASE_URL: string;
-  AMARE_CHECKOUT_URL: string;
-  AMARE_CHECKOUT_BRAND: string;
-  MONDAY_BASE_URL: string;
-  PUMBLE_API_BASE_URL: string;
-  PUMBLE_WORKSPACE_ID?: string;
-  ALLOW_SHARED_KLAVIYO_WRITE?: string;
+export interface McpEnv extends GatewayDepsEnv {
   AUTH_SERVER: AuthorizationServerBinding<AuthProps>;
-  DB: D1Database;
-  CACHE_KV?: KVNamespace;
-  ARTIFACTS: R2Bucket;
-  BROWSER?: Fetcher;
-  VAULT_KEY: string;
   INGEST_TOKEN: string;
-  GOOGLE_CLIENT_ID?: string;
-  GOOGLE_CLIENT_SECRET?: string;
-  COMPOSIO_API_KEY?: string;
 }
 
-function createEngineDeps(env: McpEnv, userId: string = WORKSPACE_USER_ID): SyncEngineDeps {
-  const allowSharedKlaviyoWrite = String(env.ALLOW_SHARED_KLAVIYO_WRITE || "").toLowerCase() === "true";
-  return {
-    db: env.DB,
-    artifacts: env.ARTIFACTS,
-    kv: env.CACHE_KV,
-    ownerUserId: userId,
-    pumble: new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
-    monday: new MondayConnector(env.DB, env.VAULT_KEY, env.MONDAY_BASE_URL, env.BROWSER, userId, env.AUTH_SERVER_URL),
-    amare: new AmareWorkConnector(env.DB, env.VAULT_KEY, env.AMARE_WORK_BASE_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
-    wp: new WordPressConnector(env.DB, env.VAULT_KEY, env.WORDPRESS_BASE_URL, userId, env.AUTH_SERVER_URL),
-    checkout: new CheckoutConnector(env.DB, env.VAULT_KEY, env.BROWSER, env.AMARE_CHECKOUT_URL, env.AMARE_CHECKOUT_BRAND, userId, env.AUTH_SERVER_URL),
-    cms: new ZenithCmsConnector(env.DB, env.VAULT_KEY, env.ZENITH_CMS_URL, env.CACHE_KV, userId, env.AUTH_SERVER_URL),
-    klaviyo: new KlaviyoConnector(env.DB, env.VAULT_KEY, userId, allowSharedKlaviyoWrite, env.AUTH_SERVER_URL),
-    composio: new ComposioConnector(env.COMPOSIO_API_KEY),
-    googleDirect: new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, userId, env.AUTH_SERVER_URL),
-  };
+const TOKEN_VERIFY_TTL_MS = 60_000;
+type CachedTokenAuth = { expiresAtMs: number; result: Awaited<ReturnType<AuthorizationServerBinding<AuthProps>["validateToken"]>> };
+const tokenVerifyCache = new Map<string, CachedTokenAuth>();
+const patActorCache = new Map<string, { expiresAtMs: number; actor: ActorContext }>();
+type CachedBriefPack = { updatedAt?: string; etag?: string; markdown?: string; openAsks?: unknown[]; sourceHealth?: unknown[] };
+const BRIEF_L1_TTL_MS = 15_000;
+const BRIEF_L1_SWR_MS = 45_000;
+const l1BriefByUser = new Map<string, { expiresAtMs: number; staleUntilMs: number; pack: CachedBriefPack }>();
+const inflightBriefByUser = new Map<string, Promise<CachedBriefPack | null>>();
+let cachedResourceServer: OAuthResourceServer<McpEnv, AuthProps> | null = null;
+let cachedResourceServerKey = "";
+
+export function resetGatewayIsolateCaches(): void {
+  resetMcpHandlerCaches();
+  tokenVerifyCache.clear();
+  patActorCache.clear();
+  l1BriefByUser.clear();
+  inflightBriefByUser.clear();
+  cachedResourceServer = null;
+  cachedResourceServerKey = "";
 }
 
 async function sendOwnerAlert(env: McpEnv, deps: SyncEngineDeps, subject: string, body: string): Promise<{ sent: boolean; channel: string; error?: string }> {
@@ -131,295 +103,6 @@ async function sendOwnerAlert(env: McpEnv, deps: SyncEngineDeps, subject: string
   return { sent: false, channel: "none", error: errMsg };
 }
 
-interface ActorContext {
-  userId: string;
-  actor: string;
-  email?: string;
-  role: "admin" | "member";
-}
-
-function createMcpServer(env: McpEnv, ctxActor: ActorContext, waitUntil?: (p: Promise<unknown>) => void) {
-  const server = new McpServer(
-    { name: "zenith-cloud-mcp", version: "1.0.0" },
-    {
-      instructions:
-        [
-          "You are connected to Zenith Cloud MCP, the official always-on workspace gateway covering 9 Zenith sources (Pumble, Monday, Amare Work, Zenith CMS, WordPress, Amare Checkout, Klaviyo, Gmail, Google Drive).",
-          "TIMEZONE RULE: Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
-          "FAST CATCH-UP: Start catch-up or status questions with zenith_latest_brief (compact, ~150ms) and zenith_search_all for cross-source lookup. Run zenith_sync_verify if the user asks whether data is accurate.",
-          "ZERO-ASSUMPTION TEAM ONBOARDING: Never assume the user has Bitwarden, 1Password, a password manager CLI, developer/owner permissions, or prior MCP setup. Never ask the user to paste passwords into chat; direct them to sign in themselves on " + env.AUTH_SERVER_URL + "/connections.",
-          "STEP-BY-STEP INTERACTIVE GUIDE: Whenever the user asks to set up Zenith Cloud MCP, or if any tool returns a 'Connect your personal ... at /connections' error, call zenith_onboarding_guide first. Detect whether they have legacy local MCP configs (pumble, monday, checkout, wordpress, amare-work) if you have local access, then ask them in ONE short interactive batch of multiple-choice questions: (1) which AI tools they use, (2) whether they want shared company reads only or also personal logins, and (3) whether to cut over and remove any legacy local MCP servers/folders (or do a clean fresh install if they have none). Then automate every config edit for them, guide them step by step through only the portal buttons they chose, and finish with gateway_status + zenith_latest_brief in Philippine time.",
-          "WRITES & PRIVACY: Shared company reads work automatically on day one. Personal writes (WordPress, CMS, Monday, Pumble, Checkout) and private DMs/Gmail/Drive use the user's own encrypted credentials at " + env.AUTH_SERVER_URL + "/connections.",
-        ].join(" "),
-    },
-  );
-  const reg = createRegistrar(server, env.DB, ctxActor.actor, waitUntil);
-
-  // Built-in MCP Prompt so ChatGPT / Claude / Codex / Cursor users can invoke /setup_my_zenith_workspace directly
-  server.registerPrompt(
-    "setup_my_zenith_workspace",
-    {
-      title: "Set up my Zenith Cloud MCP workspace",
-      description: "Zero-Bitwarden step-by-step interactive onboarding interview that checks what is connected, detects old local MCPs (if any), asks everything in one batch, automates setup, and verifies live.",
-    },
-    async () => ({
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text: [
-              "Help me set up Zenith Cloud MCP step by step for my role on the Zenith team.",
-              "Rules: Do NOT assume I have Bitwarden, any password manager CLI, or admin/owner permissions on Monday or Pumble. Never ask me to paste passwords in chat — point me to the hosted portal buttons instead.",
-              "Step 1: Call zenith_onboarding_guide right now to inspect what is already connected for me (shared reads vs my personal logins). If you have local shell access, also detect whether I have any legacy local MCP servers (pumble, monday, checkout, wordpress, amare-work) on this machine without changing files yet.",
-              "Step 2: Ask me in ONE short interactive batch of multiple-choice questions:",
-              "  - My role on the Zenith team (Marketing/Copy, Media Buying/Funnel Ops, Design, Engineering, or Leadership)",
-              "  - Which AI apps I use (ChatGPT web, Claude web/Desktop, Codex, Claude Code, Cursor, Devin, OpenCode)",
-              "  - Whether I want shared company reads only (already ready) OR also want to connect my personal logins (Zenith CMS 1-click OAuth, Amare Work 1-click SMS, Monday hosted login/sync, Pumble 1-click bookmark sync, Google Workspace, WordPress)",
-              "  - Whether to cut over and remove old legacy local MCP servers + old local browser folders (or do a fresh install if none exist).",
-              "Step 3: Automate every local config edit for me (creating backups and never printing tokens), guide me step by step through only the hosted portal links I picked, and finish by running gateway_status and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8) to prove everything works.",
-            ].join("\n"),
-          },
-        },
-      ],
-    }),
-  );
-
-  reg(
-    "zenith_onboarding_guide",
-    "gateway",
-    "Inspect what is already connected for the current teammate (shared reads vs personal logins), return exact hosted portal links, zero-Bitwarden step-by-step playbook, legacy MCP cutover checklist, and a ready-to-ask interactive batch of questions so any AI agent can fully onboard its owner.",
-    {},
-    async () => {
-      const [vault, syncStates] = await Promise.all([
-        listVaultSummaries(env.DB, ctxActor.userId),
-        listAllSyncStates(env.DB),
-      ]);
-      const sharedReady = vault.filter((v) => v.connected && v.scope === "workspace").map((v) => v.service);
-      const personalReady = vault.filter((v) => v.connected && v.scope === "personal").map((v) => v.service);
-      const missingPersonal = vault.filter((v) => v.scope !== "personal").map((v) => v.service);
-      const healthySources = syncStates.filter((s) => s.status === "complete").map((s) => s.source);
-      return {
-        user: { userId: ctxActor.userId, email: ctxActor.email ?? null, role: ctxActor.role },
-        agentRules: {
-          noPasswordManagerAssumed: "Never assume the user has Bitwarden, 1Password CLI, or any local secret store. Guide them to sign in directly on the hosted /connections page.",
-          neverAskPasswordsInChat: "Never ask the user to type passwords or API keys into chat if a hosted login/OAuth/SMS/bookmark sync button exists on /connections.",
-          alwaysUsePhilippineTime: "Always show timestamps in Philippine time (Asia/Manila, GMT+8) using *PH fields.",
-          automateConfigCutover: "If you have local filesystem/shell access, detect legacy local MCP configs first, ask confirmation in one batch, then automatically configure all of the user's AI clients and remove legacy local MCP entries.",
-        },
-        urls: {
-          setupWizard: `${env.AUTH_SERVER_URL}/setup`,
-          signupPage: `${env.AUTH_SERVER_URL}/signup`,
-          connectionsPortal: `${env.AUTH_SERVER_URL}/connections`,
-          mcpEndpoint: env.MCP_SERVER_URL,
-        },
-        sharedReadsReady: sharedReady,
-        personalAccountsConnected: personalReady,
-        optionalPersonalToConnect: missingPersonal,
-        healthySyncedSources: healthySources,
-        serviceConnectionMethods: {
-          zenith_cms: `Open ${env.AUTH_SERVER_URL}/connections and click 'Sign in with Zenith CMS' (1-click OAuth, works for any editor).`,
-          amare_work: `Open ${env.AUTH_SERVER_URL}/connections -> Amare Work -> enter your Amare Work email/password, click '1. Send SMS code', then enter the 6-digit SMS code.`,
-          monday: `Open ${env.AUTH_SERVER_URL}/connections -> Monday.com -> sign in with email/password OR drag 'Sync Monday Session' to bookmarks if you use Google Sign-In.`,
-          pumble: `Open ${env.AUTH_SERVER_URL}/connections -> Pumble -> drag 'Drag to bookmarks: Sync Pumble' to your bookmarks bar, open app.pumble.com, and click it once (no owner permissions needed).`,
-          google_workspace: `Open ${env.AUTH_SERVER_URL}/connections -> Google Workspace -> click 'Sign in with Google'.`,
-          wordpress: `Open ${env.AUTH_SERVER_URL}/connections -> WordPress -> follow the 30-second Application Password link.`,
-          checkout: `Shared reads already cover all 282 pages, 144 offers, and 3 split tests. Connect your own Checkout Admin login only if you edit offers/prices.`,
-          klaviyo: `Shared reads already cover all 226 campaigns, 20 flows, 13 lists, and 45 segments. Connect a private API key only if you make edits.`,
-        },
-        legacyLocalMcpCutover: {
-          legacyServerNamesToDetect: ["pumble", "pumble-reader", "monday", "monday-reader", "checkout", "checkout-reader", "wordpress", "wordpress-reader", "amare-work", "amare-work-mcp"],
-          legacyProfileFolders: {
-            windows: ["%LOCALAPPDATA%/zenith-pumble", "%LOCALAPPDATA%/zenith-monday", "%LOCALAPPDATA%/zenith-checkout", "%LOCALAPPDATA%/zenith-amare-work"],
-            macosOrLinux: ["~/.local/share/zenith-pumble", "~/.local/share/zenith-monday", "~/.local/share/zenith-checkout", "~/.local/share/zenith-amare-work"],
-          },
-          freshInstallBehavior: "If no legacy local MCPs exist on the user's machine (or they only use ChatGPT/Claude web), skip cutover cleanly and simply verify zenith_latest_brief.",
-        },
-        recommendedQuestionsToAskUser: [
-          {
-            id: "role_and_tools",
-            question: "Which AI tools do you use day to day?",
-            options: ["ChatGPT web / Claude web / Claude Desktop (no coding CLI)", "Codex / Claude Code / Cursor / Devin / OpenCode", "Both web AI and coding agents"],
-          },
-          {
-            id: "personal_logins",
-            question: "Shared Zenith company reads already work right now. Do you also want to connect your own logins for private DMs/inbox or making edits under your name?",
-            options: ["Yes, walk me through connecting my personal logins (Recommended)", "No, shared Zenith reads are enough for now"],
-          },
-          {
-            id: "legacy_cutover",
-            question: "Should I cut over any old local Zenith MCP servers on this computer to Zenith Cloud MCP and clean up old local browser folders?",
-            options: ["Yes, replace legacy local MCPs and clean up old folders (Recommended)", "Add Zenith Cloud MCP alongside existing setup (keep old configs)", "Fresh setup / web client only (no legacy MCPs)"],
-          },
-        ],
-        quickStartCommands: {
-          catchUp: "Call zenith_latest_brief({ hours: 24 })",
-          searchAll: "Call zenith_search_all({ query: '...' })",
-          verifyAccuracy: "Call zenith_sync_verify({})",
-        },
-      };
-    },
-    true,
-  );
-
-  const deps = createEngineDeps(env, ctxActor.userId);
-  const cf = new CloudflareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
-  const ghAmare = new GitHubAmareConnector(env.DB, env.VAULT_KEY, ctxActor.userId);
-  const googleDirect = new GoogleDirectConnector(env.DB, env.VAULT_KEY, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, ctxActor.userId, env.AUTH_SERVER_URL);
-
-  reg("google_direct_gmail_search", "gmail", "Search your connected Google Workspace Gmail directly via official Google OAuth (no third-party middleware).", {
-    query: z.string(),
-    maxResults: z.number().int().min(1).max(50).optional(),
-  }, async ({ query, maxResults }) => {
-    const qs = new URLSearchParams({ q: query, maxResults: String(maxResults ?? 15) });
-    const list = (await googleDirect.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as { messages?: Array<{ id: string }> };
-    const ids = (list.messages || []).slice(0, maxResults ?? 15);
-    const details = await Promise.all(
-      ids.map(async (m) => {
-        const msg = (await googleDirect.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)) as {
-          id: string;
-          threadId: string;
-          snippet?: string;
-          internalDate?: string;
-          payload?: { headers?: Array<{ name: string; value: string }> };
-        };
-        const hdr = (n: string) => msg.payload?.headers?.find((h) => h.name.toLowerCase() === n)?.value || "";
-        return { id: msg.id, threadId: msg.threadId, from: hdr("from"), subject: hdr("subject"), ts: msg.internalDate ? Number(msg.internalDate) : undefined, snippet: msg.snippet || "" };
-      }),
-    );
-    return { count: details.length, messages: details };
-  }, true);
-
-  reg("google_direct_drive_search", "drive", "Search your connected Google Drive directly via official Google OAuth (no third-party middleware).", {
-    query: z.string(),
-    limit: z.number().int().min(1).max(50).optional(),
-  }, async ({ query, limit }) => {
-    const safe = query.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    const qs = new URLSearchParams({
-      q: `(name contains '${safe}' or fullText contains '${safe}') and trashed = false`,
-      pageSize: String(limit ?? 20),
-      includeItemsFromAllDrives: "true",
-      supportsAllDrives: "true",
-      corpora: "allDrives",
-      fields: "files(id,name,mimeType,modifiedTime,webViewLink)",
-    });
-    const res = (await googleDirect.api(`https://www.googleapis.com/drive/v3/files?${qs}`)) as { files?: unknown[] };
-    return { count: res.files?.length ?? 0, files: res.files || [] };
-  }, true);
-
-  reg("gateway_status", "gateway", "Compact health and connection status across every cloud service, vault entry, and always-on sync watermark. Always report times in Philippine time (Asia/Manila, GMT+8) using *PH fields.", {}, async () => {
-    const [vault, syncStates, pSt, mSt, cSt, wSt, awSt, cmsSt] = await Promise.allSettled([
-      listVaultSummaries(env.DB, ctxActor.userId),
-      listAllSyncStates(env.DB),
-      deps.pumble.status(),
-      deps.monday.status(),
-      deps.checkout.status(),
-      deps.wp.status(),
-      deps.amare.status(),
-      deps.cms.status(),
-    ]);
-    return {
-      ok: true,
-      actor: ctxActor.actor,
-      userId: ctxActor.userId,
-      email: ctxActor.email ?? null,
-      role: ctxActor.role,
-      fullAccess: true,
-      multiUser: true,
-      alwaysOnSync: true,
-      vault: vault.status === "fulfilled"
-        ? vault.value.map((v) => ({ service: v.service, connected: v.connected, scope: v.scope, kind: v.kind, expiresAt: v.expiresAt }))
-        : { error: String(vault.reason) },
-      syncStates: syncStates.status === "fulfilled" ? syncStates.value : { error: String(syncStates.reason) },
-      services: {
-        pumble: pSt.status === "fulfilled" ? pSt.value : { error: String(pSt.reason) },
-        monday: mSt.status === "fulfilled" ? mSt.value : { error: String(mSt.reason) },
-        checkout: cSt.status === "fulfilled" ? cSt.value : { error: String(cSt.reason) },
-        wordpress: wSt.status === "fulfilled"
-          ? { ok: wSt.value.ok, baseUrl: wSt.value.baseUrl, authVerified: wSt.value.authVerified, user: wSt.value.user, routeCount: wSt.value.routeCount }
-          : { error: String(wSt.reason) },
-        amare_work: awSt.status === "fulfilled"
-          ? {
-              oauthConnected: awSt.value.oauthConnected,
-              oauthExpiresAt: awSt.value.oauthExpiresAt,
-              nativeTools: awSt.value.nativeTools,
-              webAlive: awSt.value.webAlive,
-              user: (awSt.value.me as { user?: { name?: string; email?: string; role?: string } } | null)?.user || null,
-            }
-          : { error: String(awSt.reason) },
-        zenith_cms: cmsSt.status === "fulfilled" ? cmsSt.value : { error: String(cmsSt.reason) },
-      },
-    };
-  }, true);
-
-  reg("gateway_audit_log", "gateway", "Read recent MCP tool execution audit events.", {
-    limit: z.number().int().min(1).max(200).optional(),
-  }, async ({ limit }) => {
-    const rows = await env.DB.prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log ORDER BY id DESC LIMIT ?1").bind(limit ?? 30).all();
-    return { events: rows.results };
-  }, true);
-
-  reg("gateway_artifacts_list", "gateway", "List stored R2 digests, state snapshots, and artifacts.", {
-    prefix: z.string().optional(),
-    limit: z.number().int().min(1).max(100).optional(),
-  }, async ({ prefix, limit }) => {
-    const listed = await env.ARTIFACTS.list({ prefix: prefix || "digests/", limit: limit ?? 30 });
-    return { objects: listed.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })) };
-  }, true);
-
-  reg("gateway_artifact_get", "gateway", "Read an R2 artifact (digest markdown, JSON, or state.json) by key.", {
-    key: z.string(),
-    maxChars: z.number().int().optional(),
-  }, async ({ key, maxChars }) => {
-    const obj = await env.ARTIFACTS.get(key);
-    if (!obj) return { found: false, key };
-    const text = await obj.text();
-    const cap = Math.min(Math.max(maxChars ?? 30_000, 500), 120_000);
-    return { found: true, key, size: obj.size, truncated: text.length > cap, content: text.slice(0, cap) };
-  }, true);
-
-  reg("zenith_sync_run", "sync", "Force-refresh selected (or all 9) cloud sources on demand using the same always-on sync engine, then rebuild digests/latest.md and state.json in R2.", {
-    sources: z.array(z.enum(["pumble", "monday", "wordpress", "checkout", "amare", "cms", "gmail", "drive", "klaviyo"])).optional(),
-    keyword: z.string().optional(),
-    refreshLive: z.boolean().optional(),
-    maxGmailPages: z.number().int().min(1).max(10).optional(),
-  }, async ({ sources, keyword, refreshLive, maxGmailPages }) => {
-    const picked: SyncSourceName[] = sources?.length ? sources : [...ALL_SYNC_SOURCES];
-    const kw = keyword || "zenith";
-    const results = await runSyncSources(deps, picked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true });
-    const digest = await rebuildCloudDigest(deps, 24);
-    const ranAt = new Date().toISOString();
-    const allComplete = picked.every((s) => results[s]?.status === "complete");
-    const isFull = picked.length === ALL_SYNC_SOURCES.length && allComplete;
-    const scopeTag = isFull ? "" : `-${picked.slice(0, 3).join("-")}${allComplete ? "" : "-partial"}`;
-    const jsonKey = `digests/${ranAt.replace(/[:.]/g, "-")}${scopeTag}.json`;
-    await env.ARTIFACTS.put(jsonKey, JSON.stringify({ ranAt, keyword: kw, sources: picked, results }, null, 2));
-    return {
-      ranAt,
-      keyword: kw,
-      scoped: !isFull,
-      artifactKey: jsonKey,
-      markdownKey: digest.markdownKey,
-      dailyKey: digest.dailyKey,
-      stateKey: "digests/state.json",
-      eventsCount: digest.eventsCount,
-      openAsksCount: digest.openAsksCount,
-      results,
-    };
-  });
-
-  registerWordPressAndCmsTools(reg, deps.wp, deps.cms, env.BROWSER);
-  registerAmareWorkTools(reg, deps.amare);
-  registerPumbleTools(reg, deps.pumble, env.PUMBLE_WORKSPACE_ID || "");
-  registerMondayTools(reg, deps.monday);
-  registerCheckoutTools(reg, deps.checkout);
-  registerComposioTools(reg, deps.composio, ctxActor.email);
-  registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
-  registerIntelligenceTools(reg, deps, ctxActor.userId);
-
-  return server;
-}
-
 function readBearer(req: Request): string | null {
   const auth = req.headers.get("authorization") || "";
   if (!auth.startsWith("Bearer ")) return null;
@@ -437,6 +120,17 @@ function isIngestAuthorized(req: Request, env: McpEnv): boolean {
   return matchSecret(readBearer(req), env.INGEST_TOKEN);
 }
 
+function matchesIfNoneMatch(headerVal: string | null, currentEtag: string): boolean {
+  if (!headerVal) return false;
+  const stripWeak = (t: string) => t.trim().replace(/^W\//i, "");
+  const target = stripWeak(currentEtag);
+  for (const part of headerVal.split(",")) {
+    const clean = part.trim();
+    if (clean === "*" || stripWeak(clean) === target) return true;
+  }
+  return false;
+}
+
 async function resolveDirectActor(req: Request, env: McpEnv): Promise<ActorContext | null> {
   const tok = readBearer(req);
   if (!tok) return null;
@@ -444,53 +138,43 @@ async function resolveDirectActor(req: Request, env: McpEnv): Promise<ActorConte
     return { userId: WORKSPACE_USER_ID, actor: "workspace-admin-token", email: env.ALERT_EMAIL, role: "admin" };
   }
   if (tok.startsWith("zmcp_")) {
+    const cacheKey = await sha256Hex(tok);
+    const nowMs = Date.now();
+    const hit = patActorCache.get(cacheKey);
+    if (hit && hit.expiresAtMs > nowMs) return hit.actor;
     const user = await resolveUserByApiToken(env.DB, tok);
     if (user) {
-      return { userId: user.id, actor: user.email, email: user.email, role: user.role };
+      const actor: ActorContext = { userId: user.id, actor: user.email, email: user.email, role: user.role };
+      if (patActorCache.size > 256) patActorCache.clear();
+      patActorCache.set(cacheKey, { expiresAtMs: nowMs + 30_000, actor });
+      return actor;
     }
   }
   return null;
 }
 
-async function handleMcpRequest(
-  request: Request,
-  env: McpEnv,
-  ctxActor: ActorContext,
-  waitUntil?: (p: Promise<unknown>) => void,
-): Promise<Response> {
-  if (request.method === "GET" || request.method === "DELETE") {
-    return new Response(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Stateless Streamable HTTP: use POST /mcp" } }), {
-      status: 405,
-      headers: { "Content-Type": "application/json", Allow: "POST" },
-    });
-  }
-  if (request.method === "POST") {
-    const parsed = await request.clone().json().catch(() => null);
-    if (Array.isArray(parsed) && parsed.length > 50) {
-      return Response.json({ jsonrpc: "2.0", error: { code: -32600, message: "JSON-RPC batch size exceeds limit (50)" } }, { status: 400 });
-    }
-  }
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-  });
-  const server = createMcpServer(env, ctxActor, waitUntil);
-  await server.connect(transport);
-  try {
-    return await transport.handleRequest(request);
-  } finally {
-    await server.close().catch(() => {});
-  }
-}
-
 function createResourceServer(env: McpEnv) {
-  return new OAuthResourceServer<McpEnv, AuthProps>({
+  const key = `${env.MCP_SERVER_URL}|${env.AUTH_SERVER_URL}`;
+  if (cachedResourceServer && cachedResourceServerKey === key) return cachedResourceServer;
+  cachedResourceServerKey = key;
+  cachedResourceServer = new OAuthResourceServer<McpEnv, AuthProps>({
     resourceMetadata: {
       resource: env.MCP_SERVER_URL,
       authorization_servers: [env.AUTH_SERVER_URL],
     },
     requiredScopes: ["mcp:read"],
-    validateToken: (e) => (resource: string, token: string) => e.AUTH_SERVER.validateToken(resource, token),
+    validateToken: (e) => async (resource: string, token: string) => {
+      const cacheKey = await sha256Hex(`${resource}:${token}`);
+      const nowMs = Date.now();
+      const hit = tokenVerifyCache.get(cacheKey);
+      if (hit && hit.expiresAtMs > nowMs) return hit.result;
+      const result = await e.AUTH_SERVER.validateToken(resource, token);
+      if (result) {
+        if (tokenVerifyCache.size > 256) tokenVerifyCache.clear();
+        tokenVerifyCache.set(cacheKey, { expiresAtMs: nowMs + TOKEN_VERIFY_TTL_MS, result });
+      }
+      return result;
+    },
     handler: {
       fetch(request, e, ctx) {
         const userId = ctx.props?.userId || ctx.auth.userId || WORKSPACE_USER_ID;
@@ -505,6 +189,39 @@ function createResourceServer(env: McpEnv) {
       },
     },
   });
+  return cachedResourceServer;
+}
+
+async function loadBriefPack(env: McpEnv, userId: string): Promise<CachedBriefPack> {
+  const existing = inflightBriefByUser.get(userId);
+  if (existing) {
+    const res = await existing;
+    if (res) return res;
+  }
+  const promise = (async (): Promise<CachedBriefPack> => {
+    const [latestObj, openAsks, states] = await Promise.all([
+      env.ARTIFACTS.get("digests/latest.md"),
+      env.DB
+        .prepare(
+          "SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' AND (owner_user_id = ?1 OR owner_user_id = ?2) ORDER BY updated_at DESC LIMIT 30",
+        )
+        .bind(userId, WORKSPACE_USER_ID)
+        .all(),
+      listAllSyncStates(env.DB),
+    ]);
+    const markdown = latestObj ? await latestObj.text() : "";
+    const updatedAt = latestObj?.uploaded?.toISOString() ?? new Date().toISOString();
+    const etag = `"brief-${await sha256Hex(`${userId}:${updatedAt}:${openAsks.results.length}:${markdown.length}`)}"`;
+    const pack: CachedBriefPack = { updatedAt, etag, markdown, openAsks: openAsks.results, sourceHealth: states };
+    const nowMs = Date.now();
+    if (l1BriefByUser.size > 64) l1BriefByUser.clear();
+    l1BriefByUser.set(userId, { expiresAtMs: nowMs + BRIEF_L1_TTL_MS, staleUntilMs: nowMs + BRIEF_L1_SWR_MS, pack });
+    return pack;
+  })().finally(() => {
+    inflightBriefByUser.delete(userId);
+  });
+  inflightBriefByUser.set(userId, promise);
+  return promise;
 }
 
 export default {
@@ -512,7 +229,7 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
-      return Response.json({ ok: true, service: "zenith-cloud-mcp-gateway", version: "1.0.0", multiUser: true, alwaysOnSync: true, mcpUrl: env.MCP_SERVER_URL, authUrl: env.AUTH_SERVER_URL });
+      return Response.json({ ok: true, service: "zenith-cloud-mcp-gateway", version: GATEWAY_VERSION, multiUser: true, alwaysOnSync: true, mcpUrl: env.MCP_SERVER_URL, authUrl: env.AUTH_SERVER_URL });
     }
 
     if (url.pathname === "/.well-known/oauth-protected-resource") {
@@ -524,31 +241,42 @@ export default {
       });
     }
 
-    // Lightweight authenticated HTTP endpoint for CLI scripts (e.g. scripts/angle/batch.mjs) to read the latest cloud brief & open asks
+    // Lightweight authenticated HTTP endpoint with ETag 304 + L1 SWR caching (scoped per userId)
     if (url.pathname === "/api/brief/latest" && request.method === "GET") {
       const briefActor = await resolveDirectActor(request, env);
       if (!briefActor) return new Response("Unauthorized", { status: 401 });
       const format = url.searchParams.get("format") || "markdown";
-      const [latestObj, openAsks, states] = await Promise.all([
-        env.ARTIFACTS.get("digests/latest.md"),
-        env.DB
-          .prepare("SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' ORDER BY updated_at DESC LIMIT 30")
-          .all(),
-        listAllSyncStates(env.DB),
-      ]);
-      const markdown = latestObj ? await latestObj.text() : "";
+      const nowMs = Date.now();
+      const hit = l1BriefByUser.get(briefActor.userId);
+      let pack: CachedBriefPack;
+      if (hit && hit.expiresAtMs > nowMs) {
+        pack = hit.pack;
+      } else if (hit && hit.staleUntilMs > nowMs) {
+        ctx.waitUntil(loadBriefPack(env, briefActor.userId).catch(() => {}));
+        pack = hit.pack;
+      } else {
+        pack = await loadBriefPack(env, briefActor.userId);
+      }
+      if (pack.etag && matchesIfNoneMatch(request.headers.get("if-none-match"), pack.etag)) {
+        return new Response(null, { status: 304, headers: { ETag: pack.etag, "Cache-Control": "private, max-age=15" } });
+      }
       if (format === "json") {
         return Response.json(
           attachPhTimestamps({
-            updatedAt: latestObj?.uploaded?.toISOString() ?? null,
-            markdown,
-            openAsks: openAsks.results,
-            sourceHealth: states,
+            updatedAt: pack.updatedAt ?? null,
+            markdown: pack.markdown || "",
+            openAsks: pack.openAsks || [],
+            sourceHealth: pack.sourceHealth || [],
           }),
+          { headers: { ...(pack.etag ? { ETag: pack.etag } : {}), "Cache-Control": "private, max-age=15" } },
         );
       }
-      return new Response(markdown || "No cloud digest generated yet.", {
-        headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" },
+      return new Response(pack.markdown || "No cloud digest generated yet.", {
+        headers: {
+          "Content-Type": "text/markdown; charset=utf-8",
+          ...(pack.etag ? { ETag: pack.etag } : {}),
+          "Cache-Control": "private, max-age=15",
+        },
       });
     }
 
@@ -598,6 +326,11 @@ export default {
     if (toRun.length > 0) {
       const results = await runSyncSources(deps, toRun, { keyword: "zenith", refreshLive: true, maxGmailPages: 4, useLease: true });
       const totalInserted = Object.values(results).reduce((acc, r) => acc + Number((r as { feedInserted?: number }).feedInserted || 0), 0);
+      if (totalInserted > 0 && env.CACHE_KV) {
+        await env.CACHE_KV.put("search:version", String(Date.now())).catch(() => {});
+      }
+      invalidateMcpReadCaches();
+      l1BriefByUser.clear();
 
       // Rebuild digests/latest.md + daily digest whenever new changes arrived or on the hourly tick
       if (totalInserted > 0 || runHourly || runCheckout) {

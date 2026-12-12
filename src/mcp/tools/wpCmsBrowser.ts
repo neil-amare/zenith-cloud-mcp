@@ -1,4 +1,3 @@
-import { launch } from "@cloudflare/playwright";
 import { z } from "zod";
 import type { WordPressConnector } from "../../connectors/wordpress.js";
 import type { ZenithCmsConnector } from "../../connectors/zenithCms.js";
@@ -128,6 +127,7 @@ export function registerWordPressAndCmsTools(
     })).optional(),
   }, async ({ url, steps }) => {
     if (!browserBinding) throw new Error("Browser Run binding unavailable");
+    const { launch } = await import("@cloudflare/playwright");
     const browser = await launch(browserBinding as never);
     try {
       const ctx = await browser.newContext({ viewport: { width: 1366, height: 900 }, userAgent: HUMAN_UA, locale: "en-US" });

@@ -1,9 +1,26 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { z } from "zod";
+import { z } from "zod";
+import { redactLinksInText } from "../../shared/redaction.js";
 import { attachPhTimestamps } from "../../shared/timePh.js";
 import { logAudit } from "../../shared/vault.js";
 
-function summarizeWriteArgs(args: unknown): Record<string, unknown> {
+const MAX_TOOL_RESPONSE_CHARS = 160_000;
+const LOCAL_SERVICES = new Set(["gateway", "intelligence"]);
+
+export function serializeBoundedToolOutput(name: string, out: unknown): string {
+  const raw = JSON.stringify(out);
+  if (raw === undefined) return "null";
+  if (raw.length <= MAX_TOOL_RESPONSE_CHARS) return raw;
+  return JSON.stringify({
+    truncated: true,
+    tool: name,
+    originalChars: raw.length,
+    maxChars: MAX_TOOL_RESPONSE_CHARS,
+    hint: "Response exceeded 160k chars; narrow limit, search query, or date window.",
+    preview: raw.slice(0, MAX_TOOL_RESPONSE_CHARS - 512),
+  });
+}
+
+export function summarizeWriteArgs(args: unknown): Record<string, unknown> {
   if (!args || typeof args !== "object") return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
@@ -25,37 +42,80 @@ export type ToolRegistrar = <T extends Record<string, z.ZodTypeAny>>(
   readOnly?: boolean,
 ) => void;
 
-export function createRegistrar(
-  server: McpServer,
+export interface DirectToolEntry {
+  name: string;
+  service: string;
+  description: string;
+  readOnly: boolean;
+  openWorld: boolean;
+  zodObject: z.ZodObject<Record<string, z.ZodTypeAny>>;
+  handler: (args: Record<string, unknown>) => Promise<unknown>;
+}
+
+export function createDirectRegistry(): { reg: ToolRegistrar; tools: Map<string, DirectToolEntry> } {
+  const tools = new Map<string, DirectToolEntry>();
+  const reg: ToolRegistrar = (name, service, description, inputSchema, handler, readOnly = false) => {
+    tools.set(name, {
+      name,
+      service,
+      description,
+      readOnly,
+      openWorld: !LOCAL_SERVICES.has(service),
+      zodObject: z.object(inputSchema as Record<string, z.ZodTypeAny>),
+      handler: handler as unknown as (args: Record<string, unknown>) => Promise<unknown>,
+    });
+  };
+  return { reg, tools };
+}
+
+export function buildToolsListResultJson(tools: Map<string, DirectToolEntry>): string {
+  const list: Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+    annotations: { readOnlyHint: boolean; openWorldHint: boolean };
+  }> = [];
+  for (const entry of tools.values()) {
+    const rawSchema = z.toJSONSchema(entry.zodObject, { unrepresentable: "any" }) as Record<string, unknown>;
+    const { $schema: _omit, ...inputSchema } = rawSchema;
+    list.push({
+      name: entry.name,
+      description: entry.description,
+      inputSchema,
+      annotations: { readOnlyHint: entry.readOnly, openWorldHint: entry.openWorld },
+    });
+  }
+  return JSON.stringify({ tools: list });
+}
+
+export async function executeDirectTool(
+  entry: DirectToolEntry,
+  rawArgs: unknown,
   db: D1Database,
   actor: string,
   waitUntil?: (p: Promise<unknown>) => void,
-): ToolRegistrar {
-  return (name, service, description, inputSchema, handler, readOnly = false) => {
-    server.registerTool(
-      name,
-      {
-        description,
-        inputSchema,
-        annotations: { readOnlyHint: readOnly, openWorldHint: true },
-      },
-      (async (args: unknown) => {
-        const started = Date.now();
-        try {
-          const out = await handler(args as never);
-          const detail = readOnly ? {} : { args: summarizeWriteArgs(args) };
-          const audit = logAudit(db, actor, service, name, true, Date.now() - started, detail);
-          if (waitUntil) waitUntil(audit); else await audit;
-          const enriched = attachPhTimestamps(out);
-          return { content: [{ type: "text" as const, text: JSON.stringify(enriched) }] };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const audit = logAudit(db, actor, service, name, false, Date.now() - started, { error: msg.slice(0, 240) });
-          if (waitUntil) waitUntil(audit); else await audit;
-          return { content: [{ type: "text" as const, text: `Error (${name}): ${msg}` }], isError: true };
-        }
-      }) as never,
-    );
-  };
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: true }> {
+  const started = Date.now();
+  const parsed = entry.zodObject.safeParse(rawArgs ?? {});
+  if (!parsed.success) {
+    const msg = `Invalid arguments for ${entry.name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "root"}: ${i.message}`).join("; ")}`;
+    const audit = logAudit(db, actor, entry.service, entry.name, false, Date.now() - started, { error: msg.slice(0, 240) });
+    if (waitUntil) waitUntil(audit); else await audit;
+    return { content: [{ type: "text", text: `Error (${entry.name}): ${msg}` }], isError: true };
+  }
+  try {
+    const out = await entry.handler(parsed.data as Record<string, unknown>);
+    const detail = entry.readOnly ? {} : { args: summarizeWriteArgs(parsed.data) };
+    const audit = logAudit(db, actor, entry.service, entry.name, true, Date.now() - started, detail);
+    if (waitUntil) waitUntil(audit); else await audit;
+    const enriched = attachPhTimestamps(out);
+    return { content: [{ type: "text", text: serializeBoundedToolOutput(entry.name, enriched) }] };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = redactLinksInText(rawMsg);
+    const audit = logAudit(db, actor, entry.service, entry.name, false, Date.now() - started, { error: msg.slice(0, 240) });
+    if (waitUntil) waitUntil(audit); else await audit;
+    return { content: [{ type: "text", text: `Error (${entry.name}): ${msg}` }], isError: true };
+  }
 }
 

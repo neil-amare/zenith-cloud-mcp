@@ -1,4 +1,3 @@
-import { launch } from "@cloudflare/playwright";
 import { HUMAN_UA, humanPause } from "../shared/human.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -87,6 +86,7 @@ export class CheckoutConnector {
     const base = (cred.data.baseUrl || this.defaultBaseUrl).replace(/\/+$/, "");
     const brand = cred.data.brand || this.defaultBrand;
 
+    const { launch } = await import("@cloudflare/playwright");
     const browser = await launch(this.browserBinding as never);
     try {
       const context = await browser.newContext({

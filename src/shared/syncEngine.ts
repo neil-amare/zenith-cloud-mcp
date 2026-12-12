@@ -10,6 +10,7 @@ import type { ZenithCmsConnector } from "../connectors/zenithCms.js";
 import {
   autoDetectClearedAsks,
   clampWatermarkIso,
+  deleteFtsDocKeys,
   diffCheckoutState,
   diffWordPressPages,
   extractAskCandidates,
@@ -20,6 +21,7 @@ import {
   normalizeIsoUtc,
   putSourceSnapshot,
   recordChangeFeed,
+  recordTombstones,
   safeJsonParse,
   shortStableHash,
   updateSyncState,
@@ -1170,10 +1172,18 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         )
         .bind(r.id, driveOwnerUid, r.accountEmail, r.name, r.modifiedAt, now),
     );
-    stmts.push(deps.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`drive:${r.id}`));
   }
   for (let i = 0; i < stmts.length; i += 60) {
     await deps.db.batch(stmts.slice(i, i + 60));
+  }
+  if (removedIds.length > 0) {
+    await Promise.all([
+      deleteFtsDocKeys(deps.db, removedIds.map((r) => `drive:${r.id}`)).catch(() => {}),
+      recordTombstones(
+        deps.db,
+        removedIds.map((r) => ({ source: "drive", entityType: "file", entityId: r.id, reason: "trashed_or_removed" })),
+      ).catch(() => {}),
+    ]);
   }
   if (upserts.length > 0) {
     await upsertFtsDocs(
@@ -1247,11 +1257,106 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
 }
 
 export async function syncWordPressSource(deps: SyncEngineDeps) {
-  const [st, first, prevWpSnap] = await Promise.all([
+  const [st, headProbe, prevWpSnap, prevDiffSnap] = await Promise.all([
     deps.wp.status(),
-    deps.wp.listContent({ type: "pages", page: 1, perPage: 100 }),
+    deps.wp.listContent({ type: "pages", page: 1, perPage: 1, orderby: "modified", order: "desc" }),
     getSourceSnapshot<Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>>(deps.db, "wordpress_pages"),
+    getSourceSnapshot<{ totalPages?: number; newestAt?: string | null }>(deps.db, "wordpress_diff"),
   ]);
+  const headMod = headProbe.items[0]
+    ? normalizeIsoUtc(String((headProbe.items[0] as { modified?: string }).modified || ""), 8) || String((headProbe.items[0] as { modified?: string }).modified || "")
+    : null;
+  // Fast no-op when total count and newest modified timestamp both match previous snapshot
+  if (
+    prevWpSnap?.payload?.length &&
+    !prevWpSnap.corrupt &&
+    prevWpSnap.payload.length === headProbe.total &&
+    prevDiffSnap?.payload?.newestAt &&
+    headMod &&
+    headMod === prevDiffSnap.payload.newestAt
+  ) {
+    await updateSyncState(deps.db, "wordpress", {
+      status: "complete",
+      newestAt: headMod,
+      expectedCount: headProbe.total,
+      fetchedCount: prevWpSnap.payload.length,
+      pagesFetched: 1,
+      summary: { totalPages: headProbe.total, pagesFetched: prevWpSnap.payload.length, added: 0, modified: 0, removed: 0, feedInserted: 0, unchangedFastPath: true },
+      lastError: null,
+    });
+    return { status: "complete", unchangedFastPath: true, baseUrl: st.baseUrl, authVerified: st.authVerified, totalPages: headProbe.total, pagesFetched: prevWpSnap.payload.length, newestAt: headMod, feedInserted: 0 };
+  }
+  // Incremental WP delta: when total count is unchanged and only modified pages exist, fetch modified_after and patch baseline in 1 call
+  if (
+    prevWpSnap?.payload?.length &&
+    !prevWpSnap.corrupt &&
+    prevWpSnap.payload.length === headProbe.total &&
+    prevDiffSnap?.payload?.newestAt &&
+    headMod &&
+    headMod > prevDiffSnap.payload.newestAt
+  ) {
+    const deltaRes = await deps.wp.listContent({ type: "pages", page: 1, perPage: 100, modifiedAfter: prevDiffSnap.payload.newestAt }).catch(() => null);
+    if (deltaRes && deltaRes.totalPages <= 1 && deltaRes.items.length > 0) {
+      const byId = new Map(prevWpSnap.payload.map((p) => [String(p.id ?? p.slug ?? ""), p]));
+      for (const p of deltaRes.items) {
+        const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string };
+        const normMod = normalizeIsoUtc(r.modified || null, 8) || r.modified;
+        const key = String(r.id ?? r.slug ?? "");
+        if (key) byId.set(key, { id: r.id, slug: r.slug, title: r.title, modified: normMod, status: r.status });
+      }
+      const patchedPages = [...byId.values()];
+      if (patchedPages.length === headProbe.total) {
+        const wpDiff = diffWordPressPages(prevWpSnap.payload, patchedPages);
+        const nowIso = new Date().toISOString();
+        const events: ChangeFeedEvent[] = [...wpDiff.added, ...wpDiff.modified].map((p) => ({
+          ts: p.modified || nowIso,
+          ownerUserId: WORKSPACE_USER_ID,
+          source: "wordpress",
+          kind: wpDiff.added.includes(p) ? "page_added" : "page_modified",
+          refId: String(p.id ?? p.slug ?? ""),
+          container: "lp.tryzenith.ph",
+          actor: "",
+          title: p.slug || p.title || "page",
+          summary: `WordPress page ${p.slug || p.id} (${p.status || "publish"})`,
+          dedupeKey: `wp:${p.id ?? p.slug}:${p.modified}`,
+        }));
+        const inserted = await recordChangeFeed(deps.db, events);
+        await Promise.all([
+          putSourceSnapshot(deps.db, "wordpress_pages", patchedPages),
+          putSourceSnapshot(deps.db, "wordpress_diff", { ...wpDiff, totalPages: headProbe.total, newestAt: headMod }),
+          upsertFtsDocs(
+            deps.db,
+            deltaRes.items.map((p) => {
+              const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string };
+              return {
+                docKey: `wordpress:${r.id ?? r.slug}`,
+                ownerUserId: WORKSPACE_USER_ID,
+                source: "wordpress",
+                refId: String(r.id ?? r.slug ?? ""),
+                container: "lp.tryzenith.ph",
+                author: "",
+                ts: normalizeIsoUtc(r.modified || null, 8) || headMod,
+                title: String(r.title || r.slug || ""),
+                body: `${r.slug || ""} ${r.title || ""} ${r.status || ""}`,
+                link: r.slug ? `https://lp.tryzenith.ph/${r.slug}/` : null,
+              };
+            }),
+          ).catch(() => {}),
+        ]);
+        await updateSyncState(deps.db, "wordpress", {
+          status: "complete",
+          newestAt: headMod,
+          expectedCount: headProbe.total,
+          fetchedCount: patchedPages.length,
+          pagesFetched: 2,
+          summary: { totalPages: headProbe.total, pagesFetched: patchedPages.length, added: wpDiff.added.length, modified: wpDiff.modified.length, removed: 0, feedInserted: inserted, incrementalDelta: true },
+          lastError: null,
+        });
+        return { status: "complete", incrementalDelta: true, baseUrl: st.baseUrl, authVerified: st.authVerified, totalPages: headProbe.total, pagesFetched: patchedPages.length, newestAt: headMod, diff: wpDiff, feedInserted: inserted };
+      }
+    }
+  }
+  const first = await deps.wp.listContent({ type: "pages", page: 1, perPage: 100 });
   const allPages = [...first.items];
   const maxExtra = Math.max(0, Math.min(first.totalPages, 25) - 1);
   let pagesFetched = 1;
@@ -1303,6 +1408,21 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
     await Promise.all([
       putSourceSnapshot(deps.db, "wordpress_pages", compactPages),
       putSourceSnapshot(deps.db, "wordpress_diff", { ...wpDiff, totalPages: first.total, newestAt: newestMod || null }),
+      upsertFtsDocs(
+        deps.db,
+        compactPages.map((p) => ({
+          docKey: `wordpress:${p.id ?? p.slug}`,
+          ownerUserId: WORKSPACE_USER_ID,
+          source: "wordpress",
+          refId: String(p.id ?? p.slug ?? ""),
+          container: "lp.tryzenith.ph",
+          author: "",
+          ts: p.modified || nowIso,
+          title: String(p.title || p.slug || ""),
+          body: `${p.slug || ""} ${p.title || ""} ${p.status || ""}`,
+          link: p.slug ? `https://lp.tryzenith.ph/${p.slug}/` : null,
+        })),
+      ).catch(() => {}),
     ]);
   }
 
@@ -1420,6 +1540,31 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
   const sum = await deps.cms.syncSummary();
   if (sum.connected) {
     await putSourceSnapshot(deps.db, "cms_summary", sum);
+    const cmsDocs = [
+      ...sum.activeCampaigns.map((c) => ({
+        docKey: `cms:campaign:${c.slug}`,
+        ownerUserId: WORKSPACE_USER_ID,
+        source: "cms",
+        refId: String(c.slug || ""),
+        container: "cms_campaigns",
+        author: "",
+        ts: String(c.endAt || sum.newestAt || new Date().toISOString()),
+        title: String(c.slug || ""),
+        body: `campaign ${c.slug} ${c.status || ""}`,
+      })),
+      ...sum.recentPages.map((p) => ({
+        docKey: `cms:page:${p.slug || p.id}`,
+        ownerUserId: WORKSPACE_USER_ID,
+        source: "cms",
+        refId: String(p.slug || p.id || ""),
+        container: "cms_landing_pages",
+        author: "",
+        ts: String(p.updatedAt || sum.newestAt || new Date().toISOString()),
+        title: String(p.slug || p.id || ""),
+        body: `landing_page ${p.slug || ""} ${p.status || ""}`,
+      })),
+    ].filter((d) => Boolean(d.refId));
+    if (cmsDocs.length > 0) await upsertFtsDocs(deps.db, cmsDocs).catch(() => {});
   }
   const status = !sum.connected ? "blocked" : sum.complete ? "complete" : "partial";
   const errMsg = !sum.connected
@@ -1477,6 +1622,31 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
     })),
   );
   await putSourceSnapshot(deps.db, "klaviyo_summary", sum);
+  const klavDocs = [
+    ...sum.recentCampaigns.filter((c) => c.id).map((c) => ({
+      docKey: `klaviyo:campaign:${c.id}`,
+      ownerUserId: WORKSPACE_USER_ID,
+      source: "klaviyo",
+      refId: c.id,
+      container: "klaviyo_campaigns",
+      author: "",
+      ts: String(c.updated || c.sendTime || sum.newestAt || new Date().toISOString()),
+      title: String(c.name || c.id),
+      body: `${c.name || ""} ${c.status || ""}`,
+    })),
+    ...sum.flows.filter((f) => f.id).map((f) => ({
+      docKey: `klaviyo:flow:${f.id}`,
+      ownerUserId: WORKSPACE_USER_ID,
+      source: "klaviyo",
+      refId: f.id,
+      container: "klaviyo_flows",
+      author: "",
+      ts: String(f.updated || sum.newestAt || new Date().toISOString()),
+      title: String(f.name || f.id),
+      body: `${f.name || ""} ${f.status || ""}`,
+    })),
+  ];
+  if (klavDocs.length > 0) await upsertFtsDocs(deps.db, klavDocs).catch(() => {});
   const status = sum.complete ? "complete" : "partial";
   await updateSyncState(deps.db, "klaviyo", {
     status,

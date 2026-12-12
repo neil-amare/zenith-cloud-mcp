@@ -1,5 +1,7 @@
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const aesKeyCache = new Map<string, Promise<CryptoKey>>();
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -33,8 +35,47 @@ export function timingSafeEqual(a: string, b: string): boolean {
 }
 
 async function importAesKey(secret: string): Promise<CryptoKey> {
-  const hash = await crypto.subtle.digest("SHA-256", textEncoder.encode(secret));
-  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  const cached = aesKeyCache.get(secret);
+  if (cached) {
+    // Promote on hit for true LRU eviction
+    aesKeyCache.delete(secret);
+    aesKeyCache.set(secret, cached);
+    return cached;
+  }
+  const promise = (async () => {
+    const hash = await crypto.subtle.digest("SHA-256", textEncoder.encode(secret));
+    return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  })();
+  if (aesKeyCache.size >= 16) {
+    const oldest = aesKeyCache.keys().next().value;
+    if (oldest !== undefined) aesKeyCache.delete(oldest);
+  }
+  aesKeyCache.set(secret, promise);
+  promise.catch(() => aesKeyCache.delete(secret));
+  return promise;
+}
+
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  const cached = hmacKeyCache.get(secret);
+  if (cached) {
+    hmacKeyCache.delete(secret);
+    hmacKeyCache.set(secret, cached);
+    return cached;
+  }
+  const promise = crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  if (hmacKeyCache.size >= 16) {
+    const oldest = hmacKeyCache.keys().next().value;
+    if (oldest !== undefined) hmacKeyCache.delete(oldest);
+  }
+  hmacKeyCache.set(secret, promise);
+  promise.catch(() => hmacKeyCache.delete(secret));
+  return promise;
 }
 
 export async function encryptJson(secret: string, value: unknown): Promise<{ ciphertext: string; iv: string }> {
@@ -56,13 +97,7 @@ export async function decryptJson<T = unknown>(secret: string, ciphertext: strin
 }
 
 export async function hmacSign(secret: string, payload: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const key = await importHmacKey(secret);
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, textEncoder.encode(payload)));
   return toBase64Url(sig);
 }

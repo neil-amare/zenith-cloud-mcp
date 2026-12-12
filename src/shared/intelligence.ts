@@ -12,6 +12,60 @@ export interface FtsDoc {
   ts: string;
   title: string;
   body: string;
+  link?: string | null;
+}
+
+export type NaiveTimezonePolicy = "UTC" | "Asia/Manila" | "reject";
+
+export interface ParsedUtcTimestamp {
+  isoUtc: string;
+  tsMs: number;
+}
+
+export function parseUtcTimestamp(
+  raw: string | number | null | undefined,
+  opts: { naiveTimezone: NaiveTimezonePolicy; numericUnit?: "ms" | "s" | "auto" },
+): ParsedUtcTimestamp | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const ms = opts.numericUnit === "s" ? raw * 1000 : opts.numericUnit === "auto" && raw < 1e11 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    return { isoUtc: d.toISOString(), tsMs: d.getTime() };
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (/^\d{10,13}$/.test(s)) {
+    return parseUtcTimestamp(Number(s), opts);
+  }
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const ms = Date.parse(s);
+    return Number.isNaN(ms) ? null : { isoUtc: new Date(ms).toISOString(), tsMs: ms };
+  }
+  if (opts.naiveTimezone === "reject") return null;
+  const isoish = s.includes("T") ? s : s.replace(" ", "T");
+  const suffix = opts.naiveTimezone === "Asia/Manila" ? "+08:00" : "Z";
+  const ms = Date.parse(`${isoish}${suffix}`);
+  return Number.isNaN(ms) ? null : { isoUtc: new Date(ms).toISOString(), tsMs: ms };
+}
+
+export function manilaClockParts(utcDate: Date): { year: number; month: number; day: number; hour: number; minute: number; dateKey: string } {
+  const pht = new Date(utcDate.getTime() + 8 * 3600_000);
+  const year = pht.getUTCFullYear();
+  const month = pht.getUTCMonth() + 1;
+  const day = pht.getUTCDate();
+  const hour = pht.getUTCHours();
+  const minute = pht.getUTCMinutes();
+  const dateKey = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return { year, month, day, hour, minute, dateKey };
+}
+
+export function formatManilaIso(raw: string | number | null | undefined): string | null {
+  const parsed = parseUtcTimestamp(raw, { naiveTimezone: "UTC", numericUnit: "auto" });
+  if (!parsed) return null;
+  const pht = new Date(parsed.tsMs + 8 * 3600_000);
+  return `${pht.toISOString().slice(0, 16).replace("T", " ")} PHT`;
 }
 
 const MAX_FUTURE_SKEW_MS = 10 * 60_000;
@@ -146,8 +200,82 @@ export function sanitizeFtsQuery(raw: string): string {
   return tokens.map((t) => `"${t.replace(/"/g, "")}"*`).join(" AND ");
 }
 
+export function sanitizeFtsQueryRelaxed(raw: string): string {
+  const tokens = raw
+    .replace(/[#@]+([\p{L}\p{N}_.-]+)/gu, "$1")
+    .replace(/[^\p{L}\p{N}_.-]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  if (tokens.length <= 1) return "";
+  return tokens.map((t) => `"${t.replace(/"/g, "")}"*`).join(" OR ");
+}
+
+const lastFtsWriteMsByDb = new WeakMap<object, number>();
+const ftsGenByDb = new WeakMap<object, number>();
+const REPLICA_WRITE_GRACE_MS = 10_000;
+
+function markFtsWrite(db: D1Database): void {
+  const key = db as unknown as object;
+  lastFtsWriteMsByDb.set(key, Date.now());
+  ftsGenByDb.set(key, (ftsGenByDb.get(key) ?? 0) + 1);
+}
+
+export function getLocalFtsGeneration(db: D1Database): number {
+  return ftsGenByDb.get(db as unknown as object) ?? 0;
+}
+
 export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<number> {
   if (docs.length === 0) return 0;
+  markFtsWrite(db);
+  const nowIso = new Date().toISOString();
+  // Pack 7 rows per INSERT statement (7 * 12 = 84 bound params, below D1's 100-param limit per statement)
+  const v2Stmts: D1PreparedStatement[] = [];
+  const ROWS_PER_STMT = 7;
+  for (let i = 0; i < docs.length; i += ROWS_PER_STMT) {
+    const chunk = docs.slice(i, i + ROWS_PER_STMT);
+    const placeholders: string[] = [];
+    const binds: unknown[] = [];
+    let p = 1;
+    for (const d of chunk) {
+      const parsed = parseUtcTimestamp(d.ts, { naiveTimezone: "UTC", numericUnit: "auto" });
+      const tsIso = parsed?.isoUtc || d.ts || "";
+      const tsMs = parsed?.tsMs || 0;
+      placeholders.push(`(?${p}, ?${p + 1}, ?${p + 2}, ?${p + 3}, ?${p + 4}, ?${p + 5}, ?${p + 6}, ?${p + 7}, ?${p + 8}, ?${p + 9}, ?${p + 10}, 0, ?${p + 11})`);
+      binds.push(d.docKey, d.ownerUserId || WORKSPACE_USER_ID, d.source, d.refId, d.container, d.author, tsMs, tsIso, d.title, d.body, d.link ?? null, nowIso);
+      p += 12;
+    }
+    v2Stmts.push(
+      db
+        .prepare(
+          `INSERT INTO search_docs (doc_key, owner_user_id, source, ref_id, container, author, ts_ms, ts_iso, title, body, link, deleted, updated_at)
+           VALUES ${placeholders.join(", ")}
+           ON CONFLICT(doc_key) DO UPDATE SET
+             owner_user_id = excluded.owner_user_id,
+             source = excluded.source,
+             ref_id = excluded.ref_id,
+             container = excluded.container,
+             author = excluded.author,
+             ts_ms = excluded.ts_ms,
+             ts_iso = excluded.ts_iso,
+             title = excluded.title,
+             body = excluded.body,
+             link = COALESCE(excluded.link, search_docs.link),
+             deleted = 0,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(...binds),
+    );
+  }
+  try {
+    for (let i = 0; i < v2Stmts.length; i += 80) {
+      await db.batch(v2Stmts.slice(i, i + 80));
+    }
+    return docs.length;
+  } catch {
+    // Fallback when running against a pre-0008 mock DB or unmigrated instance
+  }
   const stmts: D1PreparedStatement[] = [];
   for (const d of docs) {
     stmts.push(db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(d.docKey));
@@ -165,12 +293,72 @@ export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<num
   return docs.length;
 }
 
-export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: number; monday: number; mondayUpdates: number; amare: number; gmail: number; drive: number }> {
+export async function deleteFtsDocKeys(db: D1Database, docKeys: string[]): Promise<number> {
+  if (docKeys.length === 0) return 0;
+  markFtsWrite(db);
+  const nowIso = new Date().toISOString();
+  const v2Stmts = docKeys.map((k) =>
+    db.prepare("UPDATE search_docs SET deleted = 1, updated_at = ?2 WHERE doc_key = ?1").bind(k, nowIso),
+  );
+  try {
+    for (let i = 0; i < v2Stmts.length; i += 80) {
+      await db.batch(v2Stmts.slice(i, i + 80));
+    }
+  } catch {
+    // Fallback to legacy FTS table
+  }
+  const legacy = docKeys.map((k) => db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(k));
+  for (let i = 0; i < legacy.length; i += 80) {
+    await db.batch(legacy.slice(i, i + 80)).catch(() => {});
+  }
+  return docKeys.length;
+}
+
+export async function recordTombstones(
+  db: D1Database,
+  items: Array<{ source: string; entityType: string; entityId: string; reason?: string }>,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+  const ROWS_PER_STMT = 18;
+  for (let i = 0; i < items.length; i += ROWS_PER_STMT) {
+    const chunk = items.slice(i, i + ROWS_PER_STMT);
+    const placeholders: string[] = [];
+    const binds: unknown[] = [];
+    let p = 1;
+    for (const it of chunk) {
+      placeholders.push(`(?${p}, ?${p + 1}, ?${p + 2}, ?${p + 3}, ?${p + 4})`);
+      binds.push(it.source, it.entityType, it.entityId, nowIso, it.reason || "removed_upstream");
+      p += 5;
+    }
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO tombstones (source, entity_type, entity_id, deleted_at, reason)
+           VALUES ${placeholders.join(", ")}
+           ON CONFLICT(source, entity_type, entity_id) DO UPDATE SET deleted_at = excluded.deleted_at, reason = excluded.reason`,
+        )
+        .bind(...binds),
+    );
+  }
+  try {
+    for (let i = 0; i < stmts.length; i += 80) {
+      await db.batch(stmts.slice(i, i + 80));
+    }
+  } catch {
+    // Pre-0008 mock DB without tombstones table
+  }
+  return items.length;
+}
+
+export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: number; monday: number; mondayUpdates: number; amare: number; gmail: number; drive: number; wordpress: number; checkout: number; cms: number; klaviyo: number }> {
   const lockHolder = await acquireD1Lock(db, "lock:fts:rebuild", 60_000);
   await putSourceSnapshot(db, "fts_rebuild_state", { status: "in_progress", startedAt: new Date().toISOString() }).catch(() => {});
   try {
-  await db.prepare("DELETE FROM search_fts").run();
-  const [pplRows, pumRows, monRows, monUpdRows, awRows, gmailRows, driveRows] = await Promise.all([
+  await db.prepare("DELETE FROM search_docs").run().catch(() => {});
+  await db.prepare("DELETE FROM search_fts").run().catch(() => {});
+  const [pplRows, pumRows, monRows, monUpdRows, awRows, gmailRows, driveRows, snapRows] = await Promise.all([
     db.prepare("SELECT id, COALESCE(NULLIF(display_name, ''), name) as name FROM pumble_people").all<{ id: string; name: string }>(),
     db
       .prepare(
@@ -194,58 +382,83 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     db
       .prepare("SELECT id, owner_user_id, account_email, name, mime_type, modified_at, web_view_link FROM drive_files WHERE trashed = 0 ORDER BY modified_at DESC LIMIT 1200")
       .all<{ id: string; owner_user_id: string; account_email: string; name: string; mime_type: string; modified_at: string; web_view_link: string | null }>(),
+    db
+      .prepare("SELECT kind, payload_json, updated_at FROM source_snapshots WHERE kind IN ('wordpress_pages', 'checkout_overview', 'cms_summary', 'klaviyo_summary')")
+      .all<{ kind: string; payload_json: string; updated_at: string }>()
+      .catch(() => ({ results: [] as Array<{ kind: string; payload_json: string; updated_at: string }> })),
   ]);
 
   const peopleById = new Map(pplRows.results.map((p) => [p.id, p.name]));
-  const stmts: D1PreparedStatement[] = [];
+  const snapByKind = new Map<string, { payload: unknown; updatedAt: string }>();
+  for (const s of snapRows.results) {
+    const parsed = safeJsonParse<unknown>(s.payload_json, null);
+    if (!parsed.corrupt && parsed.value !== null) snapByKind.set(s.kind, { payload: parsed.value, updatedAt: s.updated_at });
+  }
+  const wpSnap = (snapByKind.get("wordpress_pages") ?? null) as { payload: Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>; updatedAt: string } | null;
+  const chkSnap = (snapByKind.get("checkout_overview") ?? null) as { payload: { pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }; updatedAt: string } | null;
+  const cmsSnap = (snapByKind.get("cms_summary") ?? null) as { payload: { activeCampaigns?: Array<{ slug?: string; status?: string; endAt?: string }> }; updatedAt: string } | null;
+  const klavSnap = (snapByKind.get("klaviyo_summary") ?? null) as { payload: { recentCampaigns?: Array<{ id?: string; name?: string; status?: string; updated?: string; sendTime?: string }>; flows?: Array<{ id?: string; name?: string; status?: string; updated?: string }> }; updatedAt: string } | null;
+
+  const docs: FtsDoc[] = [];
+  let wpCount = 0;
+  let chkCount = 0;
+  let cmsCount = 0;
+  let klavCount = 0;
 
   for (const m of pumRows.results) {
     const cleanText = resolvePumbleMentions(m.text, peopleById);
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`pumble:${m.id}`, WORKSPACE_USER_ID, "pumble", m.id, m.ch, m.author, m.ts ? new Date(m.ts).toISOString() : "", m.ch, cleanText.slice(0, 3000)),
-    );
+    const parsedTs = parseUtcTimestamp(m.ts, { naiveTimezone: "UTC", numericUnit: "auto" });
+    docs.push({ docKey: `pumble:${m.id}`, ownerUserId: WORKSPACE_USER_ID, source: "pumble", refId: m.id, container: m.ch, author: m.author, ts: parsedTs?.isoUtc || "", title: m.ch, body: cleanText.slice(0, 3000) });
   }
   for (const it of monRows.results) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`monday:${it.id}`, WORKSPACE_USER_ID, "monday", it.id, it.board, it.creator, it.updated_at, it.name, it.search_text.slice(0, 3000)),
-    );
+    docs.push({ docKey: `monday:${it.id}`, ownerUserId: WORKSPACE_USER_ID, source: "monday", refId: it.id, container: it.board, author: it.creator, ts: it.updated_at, title: it.name, body: it.search_text.slice(0, 3000) });
   }
   for (const u of monUpdRows.results) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`monday_update:${u.id}`, WORKSPACE_USER_ID, "monday_update", u.item_id, u.item_name, u.author_name, u.created_at, u.item_name, u.body.slice(0, 3000)),
-    );
+    docs.push({ docKey: `monday_update:${u.id}`, ownerUserId: WORKSPACE_USER_ID, source: "monday_update", refId: u.item_id, container: u.item_name, author: u.author_name, ts: u.created_at, title: u.item_name, body: u.body.slice(0, 3000) });
   }
   for (const a of awRows.results) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`amare:${a.id}`, a.owner_user_id || WORKSPACE_USER_ID, "amare", a.id, a.conv_name || a.conv_id, a.author_name, a.created_at, a.conv_name, a.body.slice(0, 3000)),
-    );
+    docs.push({ docKey: `amare:${a.id}`, ownerUserId: a.owner_user_id || WORKSPACE_USER_ID, source: "amare", refId: a.id, container: a.conv_name || a.conv_id, author: a.author_name, ts: a.created_at, title: a.conv_name, body: a.body.slice(0, 3000) });
   }
   for (const g of gmailRows.results) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`gmail:${g.id}`, g.owner_user_id || WORKSPACE_USER_ID, "gmail", g.id, g.account_email, g.sender, g.ts, g.subject, `${g.subject} ${g.snippet}`.slice(0, 3000)),
-    );
+    docs.push({ docKey: `gmail:${g.id}`, ownerUserId: g.owner_user_id || WORKSPACE_USER_ID, source: "gmail", refId: g.id, container: g.account_email, author: g.sender, ts: g.ts, title: g.subject, body: `${g.subject} ${g.snippet}`.slice(0, 3000) });
   }
   for (const d of driveRows.results) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO search_fts (doc_key, owner_user_id, source, ref_id, container, author, ts, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-        .bind(`drive:${d.id}`, d.owner_user_id || WORKSPACE_USER_ID, "drive", d.id, d.account_email, "", d.modified_at, d.name, `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000)),
-    );
+    docs.push({ docKey: `drive:${d.id}`, ownerUserId: d.owner_user_id || WORKSPACE_USER_ID, source: "drive", refId: d.id, container: d.account_email, author: "", ts: d.modified_at, title: d.name, body: `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000), link: d.web_view_link });
+  }
+  for (const p of wpSnap?.payload || []) {
+    const id = String(p.id ?? p.slug ?? "");
+    if (!id) continue;
+    wpCount++;
+    docs.push({ docKey: `wordpress:${id}`, ownerUserId: WORKSPACE_USER_ID, source: "wordpress", refId: id, container: "lp.tryzenith.ph", author: "", ts: String(p.modified || wpSnap?.updatedAt || ""), title: String(p.title || p.slug || id), body: `${p.slug || ""} ${p.title || ""} ${p.status || ""}`, link: p.slug ? `https://lp.tryzenith.ph/${p.slug}/` : null });
+  }
+  for (const row of chkSnap?.payload?.pages || []) {
+    const key = row._href || JSON.stringify(row).slice(0, 64);
+    chkCount++;
+    docs.push({ docKey: `checkout:page:${key}`, ownerUserId: WORKSPACE_USER_ID, source: "checkout", refId: key, container: "checkout_pages", author: "", ts: chkSnap?.updatedAt || "", title: Object.values(row)[0] || "checkout page", body: JSON.stringify(row), link: row._href || null });
+  }
+  for (const row of chkSnap?.payload?.offers || []) {
+    const key = row._href || JSON.stringify(row).slice(0, 64);
+    chkCount++;
+    docs.push({ docKey: `checkout:offer:${key}`, ownerUserId: WORKSPACE_USER_ID, source: "checkout", refId: key, container: "checkout_offers", author: "", ts: chkSnap?.updatedAt || "", title: Object.values(row)[0] || "checkout offer", body: JSON.stringify(row), link: row._href || null });
+  }
+  for (const camp of cmsSnap?.payload?.activeCampaigns || []) {
+    const slug = String(camp.slug || "");
+    if (!slug) continue;
+    cmsCount++;
+    docs.push({ docKey: `cms:campaign:${slug}`, ownerUserId: WORKSPACE_USER_ID, source: "cms", refId: slug, container: "cms_campaigns", author: "", ts: String(camp.endAt || cmsSnap?.updatedAt || ""), title: slug, body: `campaign ${slug} ${camp.status || ""}` });
+  }
+  for (const c of klavSnap?.payload?.recentCampaigns || []) {
+    if (!c.id) continue;
+    klavCount++;
+    docs.push({ docKey: `klaviyo:campaign:${c.id}`, ownerUserId: WORKSPACE_USER_ID, source: "klaviyo", refId: c.id, container: "klaviyo_campaigns", author: "", ts: String(c.updated || c.sendTime || klavSnap?.updatedAt || ""), title: String(c.name || c.id), body: `${c.name || ""} ${c.status || ""}` });
+  }
+  for (const f of klavSnap?.payload?.flows || []) {
+    if (!f.id) continue;
+    klavCount++;
+    docs.push({ docKey: `klaviyo:flow:${f.id}`, ownerUserId: WORKSPACE_USER_ID, source: "klaviyo", refId: f.id, container: "klaviyo_flows", author: "", ts: String(f.updated || klavSnap?.updatedAt || ""), title: String(f.name || f.id), body: `${f.name || ""} ${f.status || ""}` });
   }
 
-  for (let i = 0; i < stmts.length; i += 80) {
-    await db.batch(stmts.slice(i, i + 80));
-  }
+  await upsertFtsDocs(db, docs);
   const counts = {
     pumble: pumRows.results.length,
     monday: monRows.results.length,
@@ -253,6 +466,10 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     amare: awRows.results.length,
     gmail: gmailRows.results.length,
     drive: driveRows.results.length,
+    wordpress: wpCount,
+    checkout: chkCount,
+    cms: cmsCount,
+    klaviyo: klavCount,
   };
   const totalDocs = Object.values(counts).reduce((a, b) => a + b, 0);
   await putSourceSnapshot(db, "fts_rebuild_state", { status: "complete", completedAt: new Date().toISOString(), totalDocs, counts }).catch(() => {});
@@ -271,13 +488,94 @@ export async function queryFts(db: D1Database, query: string, sources?: string[]
   // Private sources (amare, gmail, drive) are strictly scoped to actorUserId (never fall back to __workspace__).
   // Shared company sources (pumble, monday, wordpress, checkout, cms, klaviyo) allow actorUserId OR __workspace__.
   const ownerClause =
+    "(d.owner_user_id = ?2 OR (d.owner_user_id = ?3 AND d.source NOT IN ('amare', 'gmail', 'drive')))";
+  const lastWrite = lastFtsWriteMsByDb.get(db as unknown as object) ?? 0;
+  const canUseReplica =
+    Date.now() - lastWrite > REPLICA_WRITE_GRACE_MS &&
+    typeof (db as unknown as { withSession?: (c?: string) => D1Database }).withSession === "function";
+
+  type FtsRow = { doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; ts_ms?: number; title: string; snippet: string; link?: string | null; rank_score: number };
+  const runV2On = async (targetDb: D1Database, ftsExpr: string) => {
+    const srcList = sources?.length ? [...new Set(sources)] : null;
+    if (srcList && srcList.length > 0) {
+      const perSrcCap = Math.max(1, Math.floor(cap / srcList.length));
+      if (srcList.length === 1) {
+        const rows = await targetDb
+          .prepare(
+            `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.title, substr(d.body, 1, 280) as snippet, d.link,
+                    (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
+             FROM search_fts_v2
+             JOIN search_docs d ON d.id = search_fts_v2.rowid
+             WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause} AND d.source = ?4
+             ORDER BY rank_score ASC, d.ts_ms DESC
+             LIMIT ?5`,
+          )
+          .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, srcList[0], cap)
+          .all<FtsRow>();
+        return rows.results;
+      }
+      const perSrcSql = `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.ts_ms, d.title, substr(d.body, 1, 280) as snippet, d.link,
+                                (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
+                         FROM search_fts_v2
+                         JOIN search_docs d ON d.id = search_fts_v2.rowid
+                         WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause} AND d.source = ?4
+                         ORDER BY rank_score ASC, d.ts_ms DESC
+                         LIMIT ?5`;
+      const batchResults = await targetDb.batch<FtsRow>(
+        srcList.map((src) => targetDb.prepare(perSrcSql).bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, src, perSrcCap)),
+      );
+      const merged: FtsRow[] = [];
+      for (const r of batchResults) {
+        if (Array.isArray(r.results)) merged.push(...r.results);
+      }
+      merged.sort((a, b) => a.rank_score - b.rank_score || (b.ts_ms ?? 0) - (a.ts_ms ?? 0));
+      return merged.slice(0, cap).map(({ ts_ms: _omit, ...rest }) => rest);
+    }
+    const rows = await targetDb
+      .prepare(
+        `SELECT d.doc_key, d.source, d.ref_id, d.container, d.author, d.ts_iso as ts, d.title, substr(d.body, 1, 280) as snippet, d.link,
+                (bm25(search_fts_v2, 1.0, 1.0, 3.0, 1.0) - (COALESCE(d.ts_ms, 0) / 1e14)) as rank_score
+         FROM search_fts_v2
+         JOIN search_docs d ON d.id = search_fts_v2.rowid
+         WHERE search_fts_v2 MATCH ?1 AND d.deleted = 0 AND ${ownerClause}
+         ORDER BY rank_score ASC, d.ts_ms DESC
+         LIMIT ?4`,
+      )
+      .bind(ftsExpr, actorUserId, WORKSPACE_USER_ID, cap)
+      .all<FtsRow>();
+    return rows.results;
+  };
+  const runV2 = async (ftsExpr: string) => {
+    if (canUseReplica) {
+      try {
+        const replicaDb = (db as unknown as { withSession: (c?: string) => D1Database }).withSession("first-unconstrained");
+        return await runV2On(replicaDb, ftsExpr);
+      } catch {
+        // Fall back to primary DB on transient replica session failure
+      }
+    }
+    return runV2On(db, ftsExpr);
+  };
+  try {
+    const strict = await runV2(match);
+    if (strict.length > 0) return strict;
+    const relaxed = sanitizeFtsQueryRelaxed(query);
+    if (relaxed) return await runV2(relaxed);
+    return strict;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such table:\s*search_fts_v2|no such table:\s*search_docs/i.test(msg)) {
+      throw err;
+    }
+  }
+  const legacyOwnerClause =
     "(owner_user_id = ?2 OR (owner_user_id = ?3 AND source NOT IN ('amare', 'gmail', 'drive')))";
   if (sources && sources.length > 0) {
     const placeholders = sources.map((_, idx) => `?${idx + 4}`).join(", ");
     const limitParam = `?${sources.length + 4}`;
     const rows = await db
       .prepare(
-        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${ownerClause} AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
+        `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${legacyOwnerClause} AND source IN (${placeholders}) ORDER BY ts DESC LIMIT ${limitParam}`,
       )
       .bind(match, actorUserId, WORKSPACE_USER_ID, ...sources, cap)
       .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();
@@ -285,7 +583,7 @@ export async function queryFts(db: D1Database, query: string, sources?: string[]
   }
   const rows = await db
     .prepare(
-      `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${ownerClause} ORDER BY ts DESC LIMIT ?4`,
+      `SELECT doc_key, source, ref_id, container, author, ts, title, substr(body, 1, 280) as snippet FROM search_fts WHERE search_fts MATCH ?1 AND ${legacyOwnerClause} ORDER BY ts DESC LIMIT ?4`,
     )
     .bind(match, actorUserId, WORKSPACE_USER_ID, cap)
     .all<{ doc_key: string; source: string; ref_id: string; container: string; author: string; ts: string; title: string; snippet: string }>();
@@ -333,6 +631,13 @@ export function diffCheckoutState(
   prev: { pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>>; splitTests?: Array<Record<string, string>> } | null,
   cur: { pages: Array<Record<string, string>>; offers: Array<Record<string, string>>; splitTests: Array<Record<string, string>> },
 ) {
+  const VOLATILE_COL_RE = /(visitors|views|orders|revenue|conv|conversion|updated|last seen|captured)/i;
+  const stableRowKey = (row: Record<string, string>) => {
+    const entries = Object.entries(row)
+      .filter(([k]) => !VOLATILE_COL_RE.test(k))
+      .sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(entries);
+  };
   const splitDeltas = cur.splitTests.map((row) => {
     const name = pickCol(row, "Test");
     const status = pickCol(row, "Status");
@@ -357,22 +662,22 @@ export function diffCheckoutState(
     };
   });
 
-  const prevOfferSet = new Set((prev?.offers || []).map((o) => JSON.stringify(o)));
-  const curOfferSet = new Set(cur.offers.map((o) => JSON.stringify(o)));
+  const prevOfferSet = new Set((prev?.offers || []).map(stableRowKey));
+  const curOfferSet = new Set(cur.offers.map(stableRowKey));
   const allChangedOffers = prev
-    ? cur.offers.filter((o) => !prevOfferSet.has(JSON.stringify(o)))
+    ? cur.offers.filter((o) => !prevOfferSet.has(stableRowKey(o)))
     : [];
   const removedOffersCount = prev
-    ? (prev.offers || []).filter((o) => !curOfferSet.has(JSON.stringify(o))).length
+    ? (prev.offers || []).filter((o) => !curOfferSet.has(stableRowKey(o))).length
     : 0;
 
-  const prevPageSet = new Set((prev?.pages || []).map((p) => JSON.stringify(p)));
-  const curPageSet = new Set(cur.pages.map((p) => JSON.stringify(p)));
+  const prevPageSet = new Set((prev?.pages || []).map(stableRowKey));
+  const curPageSet = new Set(cur.pages.map(stableRowKey));
   const allChangedPages = prev
-    ? cur.pages.filter((p) => !prevPageSet.has(JSON.stringify(p)))
+    ? cur.pages.filter((p) => !prevPageSet.has(stableRowKey(p)))
     : [];
   const removedPagesCount = prev
-    ? (prev.pages || []).filter((p) => !curPageSet.has(JSON.stringify(p))).length
+    ? (prev.pages || []).filter((p) => !curPageSet.has(stableRowKey(p))).length
     : 0;
 
   // Count before slicing so summaries always reflect true change volume (SE-24)
@@ -391,7 +696,15 @@ export function diffWordPressPages(
   prev: Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }> | null,
   cur: Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>,
 ) {
-  if (!prev || prev.length === 0) return { added: [] as typeof cur, modified: [] as typeof cur, removedCount: 0 };
+  if (!prev || prev.length === 0) return { added: [] as typeof cur, modified: [] as typeof cur, addedTotal: 0, modifiedTotal: 0, removedCount: 0 };
+  const normTitle = (t: string | undefined) =>
+    String(t || "")
+      .replace(/&amp;/g, "&")
+      .replace(/&#038;/g, "&")
+      .replace(/&#8211;|&#8212;|&ndash;|&mdash;/g, "-")
+      .replace(/&#8217;|&#039;|&apos;/g, "'")
+      .replace(/&quot;/g, '"')
+      .trim();
   const byId = new Map(prev.map((p) => [String(p.id ?? p.slug ?? ""), p]));
   const added: typeof cur = [];
   const modified: typeof cur = [];
@@ -399,11 +712,11 @@ export function diffWordPressPages(
     const key = String(p.id ?? p.slug ?? "");
     const old = byId.get(key);
     if (!old) added.push(p);
-    else if (old.modified !== p.modified || old.title !== p.title || old.status !== p.status) modified.push(p);
+    else if (old.modified !== p.modified || normTitle(old.title) !== normTitle(p.title) || old.status !== p.status) modified.push(p);
   }
   const curIds = new Set(cur.map((p) => String(p.id ?? p.slug ?? "")));
   const removedCount = prev.filter((p) => !curIds.has(String(p.id ?? p.slug ?? ""))).length;
-  return { added: added.slice(0, 20), modified: modified.slice(0, 20), removedCount };
+  return { added: added.slice(0, 20), modified: modified.slice(0, 20), addedTotal: added.length, modifiedTotal: modified.length, removedCount };
 }
 
 export function extractAskCandidates(items: Array<{ id: string; source: string; ref: string; author: string; text: string; ts: string }>) {

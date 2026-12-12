@@ -1,6 +1,6 @@
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders, humanPause } from "../shared/human.js";
-import { normalizeIsoUtc, upsertFtsDocs } from "../shared/intelligence.js";
+import { deleteFtsDocKeys, normalizeIsoUtc, upsertFtsDocs } from "../shared/intelligence.js";
 import { scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -495,6 +495,33 @@ export class MondayConnector {
 
     for (let i = 0; i < stmts.length; i += 80) {
       await this.db.batch(stmts.slice(i, i + 80));
+    }
+
+    // Immediately index newly ingested active Monday items into search_docs/FTS5 v2 so searches never lag
+    const boardNameById = new Map((clean.boards || []).map((b) => [String(b.id), String(b.name || b.id)]));
+    const liveItems = (clean.items || []).filter((it) => it.id && it.boardId && !it.deleted && !it.archived);
+    if (liveItems.length > 0) {
+      await upsertFtsDocs(
+        this.db,
+        liveItems.map((it) => {
+          const gTitle = typeof it.group === "object" && it.group ? String(it.group.title || "") : typeof it.group === "string" ? it.group : "";
+          return {
+            docKey: `monday:${it.id}`,
+            ownerUserId: WORKSPACE_USER_ID,
+            source: "monday",
+            refId: String(it.id),
+            container: boardNameById.get(String(it.boardId)) || String(it.boardId),
+            author: String(it.creator || ""),
+            ts: normalizeIsoUtc(it.updatedAt ?? null) || now,
+            title: String(it.name || it.id),
+            body: [it.name || "", gTitle, it.creator || "", JSON.stringify(it.columnValues || {})].join(" "),
+          };
+        }),
+      ).catch(() => {});
+    }
+    const removedItems = (clean.items || []).filter((it) => it.id && (it.deleted || it.archived)).map((it) => `monday:${it.id}`);
+    if (removedItems.length > 0) {
+      await deleteFtsDocKeys(this.db, removedItems).catch(() => {});
     }
 
     return { boards: boardCount, items: itemCount };

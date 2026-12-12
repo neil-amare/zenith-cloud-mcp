@@ -17,6 +17,7 @@ export class KlaviyoConnector {
     private readonly userId: string = WORKSPACE_USER_ID,
     private readonly allowSharedWrite = false,
     private readonly authPortalUrl = "",
+    private readonly kv?: KVNamespace,
   ) {}
 
   async api(
@@ -86,14 +87,20 @@ export class KlaviyoConnector {
   async paginateAll<T = Record<string, unknown>>(
     path: string,
     params?: Record<string, string | number>,
-    maxPages = 25,
+    maxPages = 50,
   ): Promise<{ items: T[]; pagesFetched: number; complete: boolean; hasNext: boolean }> {
     const items: T[] = [];
     let nextUrl: string | null = path;
     let nextParams = params;
     let pagesFetched = 0;
     let hasNext = false;
+    const seenUrls = new Set<string>();
     while (nextUrl && pagesFetched < maxPages) {
+      if (seenUrls.has(nextUrl)) {
+        hasNext = true;
+        break;
+      }
+      seenUrls.add(nextUrl);
       const res = (await this.api(nextUrl, nextParams ? { params: nextParams } : {})) as {
         data?: T[];
         links?: { next?: string | null };
@@ -108,22 +115,34 @@ export class KlaviyoConnector {
     return { items, pagesFetched, complete: !hasNext, hasNext };
   }
 
-  async listLists() {
+  async listLists(opts: { bypassCache?: boolean } = {}) {
+    const cacheKey = `cache:klaviyo:lists:${this.userId}`;
+    if (!opts.bypassCache && this.kv) {
+      const cached = await this.kv.get(cacheKey, "json").catch(() => null);
+      if (cached) return cached as { count: number; pagesFetched: number; complete: boolean; lists: Array<{ id: string; name: string | undefined; updated: string | null }> };
+    }
     const paged = await this.paginateAll<{ id: string; attributes?: { name?: string; created?: string; updated?: string } }>("/api/lists/");
-    return {
+    const out = {
       count: paged.items.length,
       pagesFetched: paged.pagesFetched,
       complete: paged.complete,
       lists: paged.items.map((l) => ({ id: l.id, name: l.attributes?.name, updated: normalizeIsoUtc(l.attributes?.updated) })),
     };
+    if (this.kv && paged.complete) await this.kv.put(cacheKey, JSON.stringify(out), { expirationTtl: 180 }).catch(() => {});
+    return out;
   }
 
-  async listCampaigns(channel: "email" | "sms" = "email") {
+  async listCampaigns(channel: "email" | "sms" = "email", opts: { bypassCache?: boolean } = {}) {
+    const cacheKey = `cache:klaviyo:campaigns:${this.userId}:${channel}`;
+    if (!opts.bypassCache && this.kv) {
+      const cached = await this.kv.get(cacheKey, "json").catch(() => null);
+      if (cached) return cached as { count: number; pagesFetched: number; complete: boolean; campaigns: Array<{ id: string; name: string | undefined; status: string | undefined; sendTime: string | null; updated: string | null }> };
+    }
     const paged = await this.paginateAll<{ id: string; attributes?: { name?: string; status?: string; send_time?: string; updated_at?: string } }>(
       "/api/campaigns/",
       { filter: `equals(messages.channel,'${channel}')` },
     );
-    return {
+    const out = {
       count: paged.items.length,
       pagesFetched: paged.pagesFetched,
       complete: paged.complete,
@@ -135,6 +154,8 @@ export class KlaviyoConnector {
         updated: normalizeIsoUtc(c.attributes?.updated_at),
       })),
     };
+    if (this.kv && paged.complete) await this.kv.put(cacheKey, JSON.stringify(out), { expirationTtl: 180 }).catch(() => {});
+    return out;
   }
 
   async getCampaign(campaignId: string) {
@@ -143,9 +164,14 @@ export class KlaviyoConnector {
     });
   }
 
-  async listFlows() {
+  async listFlows(opts: { bypassCache?: boolean } = {}) {
+    const cacheKey = `cache:klaviyo:flows:${this.userId}`;
+    if (!opts.bypassCache && this.kv) {
+      const cached = await this.kv.get(cacheKey, "json").catch(() => null);
+      if (cached) return cached as { count: number; pagesFetched: number; complete: boolean; flows: Array<{ id: string; name: string | undefined; status: string | undefined; archived: boolean | undefined; trigger: string | undefined; updated: string | null }> };
+    }
     const paged = await this.paginateAll<{ id: string; attributes?: { name?: string; status?: string; archived?: boolean; trigger_type?: string; updated?: string } }>("/api/flows/");
-    return {
+    const out = {
       count: paged.items.length,
       pagesFetched: paged.pagesFetched,
       complete: paged.complete,
@@ -158,18 +184,27 @@ export class KlaviyoConnector {
         updated: normalizeIsoUtc(f.attributes?.updated),
       })),
     };
+    if (this.kv && paged.complete) await this.kv.put(cacheKey, JSON.stringify(out), { expirationTtl: 180 }).catch(() => {});
+    return out;
   }
 
   async updateFlowStatus(flowId: string, status: "draft" | "manual" | "live") {
-    return this.api(`/api/flows/${encodeURIComponent(flowId)}/`, {
+    const res = await this.api(`/api/flows/${encodeURIComponent(flowId)}/`, {
       method: "PATCH",
       body: { data: { type: "flow", id: flowId, attributes: { status } } },
     });
+    if (this.kv) await this.kv.delete(`cache:klaviyo:flows:${this.userId}`).catch(() => {});
+    return res;
   }
 
-  async listSegments() {
+  async listSegments(opts: { bypassCache?: boolean } = {}) {
+    const cacheKey = `cache:klaviyo:segments:${this.userId}`;
+    if (!opts.bypassCache && this.kv) {
+      const cached = await this.kv.get(cacheKey, "json").catch(() => null);
+      if (cached) return cached as { count: number; pagesFetched: number; complete: boolean; segments: Array<{ id: string; name: string | undefined; active: boolean | undefined; updated: string | null }> };
+    }
     const paged = await this.paginateAll<{ id: string; attributes?: { name?: string; is_active?: boolean; updated?: string } }>("/api/segments/");
-    return {
+    const out = {
       count: paged.items.length,
       pagesFetched: paged.pagesFetched,
       complete: paged.complete,
@@ -180,6 +215,8 @@ export class KlaviyoConnector {
         updated: normalizeIsoUtc(s.attributes?.updated),
       })),
     };
+    if (this.kv && paged.complete) await this.kv.put(cacheKey, JSON.stringify(out), { expirationTtl: 180 }).catch(() => {});
+    return out;
   }
 
   async listMetrics() {
