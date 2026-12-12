@@ -460,7 +460,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (tabParam === "site-health") {
         return Response.redirect(`${this.env.ISSUER}/site-health`, 302);
       }
-      if (tabParam === "migration" || tabParam === "page-speed") {
+      if (tabParam === "migration") {
+        return Response.redirect(`${this.env.ISSUER}/page-speed?view=migration`, 302);
+      }
+      if (tabParam === "page-speed") {
         return Response.redirect(`${this.env.ISSUER}/page-speed`, 302);
       }
       if (!user) {
@@ -482,7 +485,9 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
               : "shared";
       const query = url.searchParams.get("q") || "";
       const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
+      const tasksOffset = Number(url.searchParams.get("tasksOffset") || 0);
       const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
+      const eventsOffset = Number(url.searchParams.get("eventsOffset") || 0);
       // Team Monitor never loads Watchdog payloads on refresh, Website Health and Page Speed have their own routes
       const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
         hours,
@@ -490,7 +495,9 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         scope,
         query,
         tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
+        tasksOffset: Number.isFinite(tasksOffset) ? tasksOffset : 0,
         eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
+        eventsOffset: Number.isFinite(eventsOffset) ? eventsOffset : 0,
         siteHealth: null,
       });
       return renderMonitorPage({
@@ -536,6 +543,13 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       });
     }
 
+    // Dedicated Migration tracker shortcut route -> points cleanly to /page-speed?view=migration
+    if (url.pathname === "/migration" && request.method === "GET") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=${encodeURIComponent("/page-speed?view=migration")}`, 302);
+      return Response.redirect(`${this.env.ISSUER}/page-speed?view=migration`, 302);
+    }
+
     if (url.pathname === "/api/site-health" && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -562,14 +576,18 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
               : "shared";
       const query = url.searchParams.get("q") || "";
       const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
+      const tasksOffset = Number(url.searchParams.get("tasksOffset") || 0);
       const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
+      const eventsOffset = Number(url.searchParams.get("eventsOffset") || 0);
       const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
         hours,
         todayPh,
         scope,
         query,
         tasksLimit: Number.isFinite(tasksLimit) ? tasksLimit : 60,
+        tasksOffset: Number.isFinite(tasksOffset) ? tasksOffset : 0,
         eventsLimit: Number.isFinite(eventsLimit) ? eventsLimit : 80,
+        eventsOffset: Number.isFinite(eventsOffset) ? eventsOffset : 0,
         siteHealth: null,
       });
       const { generatedAt: _g, generatedAtPh: _gp, ...stable } = snapshot;
@@ -642,6 +660,124 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         .bind(id, user.id, label, queryJson, now)
         .run();
       return Response.json({ ok: true, view: { id, label, queryJson, createdAt: now } });
+    }
+
+    // Per-user Monitor preferences: role view, English/Filipino wording, opt-in digest & quiet hours (strictly scoped to signed-in user)
+    if (url.pathname === "/monitor/prefs" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as {
+        roleView?: string;
+        lang?: string;
+        digestOptIn?: boolean;
+        digestChannel?: string;
+        quietStartPh?: string;
+        quietEndPh?: string;
+      } | null;
+      const roleView = ["all", "marketing", "design", "engineering", "leadership"].includes(String(body?.roleView || "")) ? String(body?.roleView) : "all";
+      const lang = body?.lang === "tl" ? "tl" : "en";
+      const digestOptIn = body?.digestOptIn ? 1 : 0;
+      const digestChannel = ["none", "portal_preview", "email"].includes(String(body?.digestChannel || "")) ? String(body?.digestChannel) : (digestOptIn ? "portal_preview" : "none");
+      const hmOk = (v: string | undefined, fallback: string) => (v && /^\d{1,2}:\d{2}$/.test(v.trim()) ? v.trim() : fallback);
+      const quietStartPh = hmOk(body?.quietStartPh, "21:00");
+      const quietEndPh = hmOk(body?.quietEndPh, "08:00");
+      const now = new Date().toISOString();
+      await this.env.DB
+        .prepare(
+          `INSERT INTO monitor_user_prefs (user_id, role_view, lang, digest_opt_in, digest_channel, quiet_start_ph, quiet_end_ph, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+           ON CONFLICT(user_id) DO UPDATE SET
+             role_view = excluded.role_view,
+             lang = excluded.lang,
+             digest_opt_in = excluded.digest_opt_in,
+             digest_channel = excluded.digest_channel,
+             quiet_start_ph = excluded.quiet_start_ph,
+             quiet_end_ph = excluded.quiet_end_ph,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(user.id, roleView, lang, digestOptIn, digestChannel, quietStartPh, quietEndPh, now)
+        .run();
+      return Response.json({ ok: true, prefs: { roleView, lang, digestOptIn: Boolean(digestOptIn), digestChannel, quietStartPh, quietEndPh } });
+    }
+
+    // Ask ownership, backup, approver, reminder, escalation & handoff metadata (with correction audit)
+    if (url.pathname === "/monitor/asks/meta" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as {
+        askId?: string;
+        assigneeEmail?: string | null;
+        backupEmail?: string | null;
+        approverEmail?: string | null;
+        reminderAt?: string | null;
+        escalateAt?: string | null;
+        handoffNote?: string | null;
+      } | null;
+      const askId = String(body?.askId || "").trim().slice(0, 140);
+      if (!askId) return Response.json({ ok: false, error: "missing askId" }, { status: 400 });
+      const askRow = await this.env.DB
+        .prepare("SELECT id, status FROM open_asks WHERE id = ?1 AND owner_user_id IN (?2, ?3)")
+        .bind(askId, user.id, WORKSPACE_USER_ID)
+        .first<{ id: string; status: string }>()
+        .catch(() => null);
+      if (!askRow) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
+      const existing = await this.env.DB
+        .prepare("SELECT assignee_email, backup_email, approver_email, reminder_at, escalate_at, handoff_note FROM ask_workflow_meta WHERE ask_id = ?1")
+        .bind(askId)
+        .first<{ assignee_email: string | null; backup_email: string | null; approver_email: string | null; reminder_at: string | null; escalate_at: string | null; handoff_note: string | null }>()
+        .catch(() => null);
+      const cleanStr = (v: string | null | undefined, max: number) => (v === undefined ? undefined : v === null || !v.trim() ? null : v.trim().slice(0, max));
+      const nextAssignee = cleanStr(body?.assigneeEmail, 120) !== undefined ? cleanStr(body?.assigneeEmail, 120)! : (existing?.assignee_email ?? null);
+      const nextBackup = cleanStr(body?.backupEmail, 120) !== undefined ? cleanStr(body?.backupEmail, 120)! : (existing?.backup_email ?? null);
+      const nextApprover = cleanStr(body?.approverEmail, 120) !== undefined ? cleanStr(body?.approverEmail, 120)! : (existing?.approver_email ?? null);
+      const nextReminder = cleanStr(body?.reminderAt, 40) !== undefined ? cleanStr(body?.reminderAt, 40)! : (existing?.reminder_at ?? null);
+      const nextEscalate = cleanStr(body?.escalateAt, 40) !== undefined ? cleanStr(body?.escalateAt, 40)! : (existing?.escalate_at ?? null);
+      const nextNote = cleanStr(body?.handoffNote, 300) !== undefined ? cleanStr(body?.handoffNote, 300)! : (existing?.handoff_note ?? null);
+      const now = new Date().toISOString();
+      await this.env.DB
+        .prepare(
+          `INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, approver_email, reminder_at, escalate_at, handoff_note, updated_by, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+           ON CONFLICT(ask_id) DO UPDATE SET
+             assignee_email = excluded.assignee_email,
+             backup_email = excluded.backup_email,
+             approver_email = excluded.approver_email,
+             reminder_at = excluded.reminder_at,
+             escalate_at = excluded.escalate_at,
+             handoff_note = excluded.handoff_note,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(askId, nextAssignee, nextBackup, nextApprover, nextReminder, nextEscalate, nextNote, user.email, now)
+        .run();
+      await this.env.DB
+        .prepare("INSERT INTO ask_corrections (ask_id, actor_email, action, prev_status, next_status, note, created_at) VALUES (?1, ?2, 'workflow_meta', ?3, ?3, ?4, ?5)")
+        .bind(askId, user.email, askRow.status, `assignee=${nextAssignee || "none"}; backup=${nextBackup || "none"}${nextNote ? `; note=${nextNote}` : ""}`, now)
+        .run()
+        .catch(() => {});
+      return Response.json({ ok: true, askId, assigneeEmail: nextAssignee, backupEmail: nextBackup, approverEmail: nextApprover, reminderAt: nextReminder, escalateAt: nextEscalate, handoffNote: nextNote });
+    }
+
+    // Split or regroup a mistakenly grouped topic item
+    if (url.pathname === "/monitor/topics/override" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as { itemKey?: string; topicId?: string; split?: boolean } | null;
+      const itemKey = String(body?.itemKey || "").trim().slice(0, 140);
+      if (!itemKey) return Response.json({ ok: false, error: "missing itemKey" }, { status: 400 });
+      const now = new Date().toISOString();
+      await this.env.DB
+        .prepare(
+          `INSERT INTO monitor_topic_overrides (item_key, topic_id, split_flag, updated_by, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(item_key) DO UPDATE SET topic_id = excluded.topic_id, split_flag = excluded.split_flag, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+        )
+        .bind(itemKey, String(body?.topicId || "").trim().slice(0, 100), body?.split ? 1 : 0, user.email, now)
+        .run();
+      return Response.json({ ok: true, itemKey, split: Boolean(body?.split) });
     }
 
     if (url.pathname === "/monitor/site-health/verify" && request.method === "POST") {

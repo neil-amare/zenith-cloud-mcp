@@ -599,7 +599,6 @@ export function SetupPage({ data }: { data: SetupData }) {
       <main id="main" className="shell min-w-0">
         <Hero data={data} />
         <PromptsSection data={data} />
-        <CompareSection data={data} />
         <ConnectSection data={data} />
         <ConnectedSection data={data} />
         <MonitorSection data={data} />

@@ -257,6 +257,9 @@ function monitor(empty: boolean): PortalData {
     todayPh: false,
     scope: "shared",
     query: "",
+    parsedQueryTokens: [],
+    tasksOffset: 0,
+    eventsOffset: 0,
     todaySummary: empty ? "All monitored team work looks clear right now." : "2 campaigns are live. 1 campaign is still a draft inside its scheduled window.",
     counts: {
       healthySources: empty ? 2 : 6,
@@ -325,6 +328,10 @@ function monitor(empty: boolean): PortalData {
           { owner: "Jo Reyes", tasks: 5, ready: 1, inProgress: 4 },
           { owner: "Unassigned", tasks: 3, ready: 0, inProgress: 3 },
         ],
+    topicGroups: [],
+    prefs: { roleView: "all", lang: "en", digestOptIn: false, digestChannel: "none", quietStartPh: "21:00", quietEndPh: "08:00" },
+    quietHoursActive: false,
+    safeRecap: { audience: "Shared team (meeting-safe)", includedPrivateCount: 0, text: "Zenith Team Shift Recap" },
     savedViews: [],
     stats: {
       cmsPages: 96,

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
 import { liveSources } from "../src/auth/html.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
+import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
 import { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
 import { WORKSPACE_USER_ID } from "../src/shared/users.js";
@@ -321,7 +322,7 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(emptyQuery.counts.overdueItems).toBe(0);
   });
 
-  it("paginates beyond 400 tasks without stalling on hasMore", async () => {
+  it("paginates past 2,100 tasks using offset without losing items", async () => {
     const { sqlite, db } = makeSqliteD1("migrations");
     openDbs.push(sqlite);
     const now = Date.parse("2026-12-12T12:00:00.000Z");
@@ -329,15 +330,77 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const cols = JSON.stringify([{ id: "status", title: "Status", type: "status" }]);
     sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES ('b_many', 'Many', 'active', 'public', ?, ?)").run(cols, nowIso);
     const ins = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, updated_at, columns_json, captured_at) VALUES (?, 'b_many', ?, 'G', ?, ?, ?)");
-    for (let i = 0; i < 501; i++) {
+    for (let i = 0; i < 2105; i++) {
       ins.run(`m_${i}`, `Task ${i}`, nowIso, JSON.stringify({ status: "In Progress" }), nowIso);
     }
-    const p1 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 400, nowMs: now });
-    expect(p1.tasks).toHaveLength(400);
+    const p1 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 500, tasksOffset: 0, nowMs: now });
+    expect(p1.tasks).toHaveLength(500);
     expect(p1.tasksHasMore).toBe(true);
-    const p2 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 600, nowMs: now });
-    expect(p2.tasks).toHaveLength(501);
+    const p2 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 500, tasksOffset: 2000, nowMs: now });
+    expect(p2.tasks).toHaveLength(105);
     expect(p2.tasksHasMore).toBe(false);
+  });
+
+  it("supports natural-language/Taglish query filters, cross-source topic grouping with split override, preferences, and meeting-safe recap", async () => {
+    const parsed = parseNaturalMonitorQuery("source:monday owner:Mika overdue walang date lp-1");
+    expect(parsed.source).toBe("monday");
+    expect(parsed.owner).toBe("mika");
+    expect(parsed.onlyOverdue).toBe(true);
+    expect(parsed.onlyNoDate).toBe(true);
+    expect(parsed.text).toBe("lp-1");
+
+    const grouped = buildTopicGroups([
+      { itemKey: "ask:1", kind: "ask", source: "pumble", title: "Can we publish lp-1 today?", container: "#campaigns", owner: "Ana", status: "open", atPh: "", link: null, isPrivate: false },
+      { itemKey: "camp:1", kind: "campaign", source: "cms", title: "Campaign lp-1", explicitSlug: "lp-1", owner: "CMS", status: "Running", atPh: "", link: "https://promo.tryzenith.ph/lp-1/", isPrivate: false },
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].hasConflict).toBe(true);
+    const afterSplit = buildTopicGroups(
+      [
+        { itemKey: "ask:1", kind: "ask", source: "pumble", title: "Can we publish lp-1 today?", container: "#campaigns", owner: "Ana", status: "open", atPh: "", link: null, isPrivate: false },
+        { itemKey: "camp:1", kind: "campaign", source: "cms", title: "Campaign lp-1", explicitSlug: "lp-1", owner: "CMS", status: "Running", atPh: "", link: "https://promo.tryzenith.ph/lp-1/", isPrivate: false },
+      ],
+      new Map([["ask:1", { topicId: "slug:lp-1", splitFlag: true }]]),
+    );
+    expect(afterSplit).toHaveLength(0);
+
+    const recap = buildSafeSharedRecap({
+      generatedAtPh: "Dec 12, 2026 8:30 PM PHT",
+      todaySummary: "4 campaigns are live.",
+      openAsks: [
+        { owner: "Ana", container: "#general", text: "Shared approval needed", isPrivate: false, assigneeEmail: "mika@example.test" },
+        { owner: "Alex", container: "DM", text: "Private salary message", isPrivate: true },
+      ],
+      overdueTasks: [],
+      activeCampaigns: [],
+    });
+    expect(recap.includedPrivateCount).toBe(0);
+    expect(recap.text).toContain("Shared approval needed");
+    expect(recap.text).not.toContain("Private salary message");
+
+    // 10:30 PM PH (14:30 UTC) is inside 21:00..08:00 quiet hours; 10:30 AM PH (02:30 UTC) is outside
+    expect(isWithinQuietHoursPh(Date.parse("2026-12-12T14:30:00.000Z"), "21:00", "08:00")).toBe(true);
+    expect(isWithinQuietHoursPh(Date.parse("2026-12-12T02:30:00.000Z"), "21:00", "08:00")).toBe(false);
+
+    // End-to-end snapshot check with Filipino prefs and ask workflow metadata
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T14:30:00.000Z");
+    const nowIso = new Date(now).toISOString();
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES ('u1', 'u1@example.test', 'Test User', 'h', 's', 'member', ?)").run(nowIso);
+    sqlite.prepare("INSERT INTO monitor_user_prefs (user_id, role_view, lang, digest_opt_in, digest_channel, quiet_start_ph, quiet_end_ph, updated_at) VALUES ('u1', 'marketing', 'tl', 1, 'portal_preview', '21:00', '08:00', ?)").run(nowIso);
+    sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('a_wf', '__workspace__', 'pumble', '#campaigns', 'Urgent: approve lp-1 price?', 'Ana', 'open', ?, ?)").run(nowIso, nowIso);
+    sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, handoff_note, updated_by, updated_at) VALUES ('a_wf', 'u1@example.test', 'backup@example.test', 'Confirm before 9pm', 'u1@example.test', ?)").run(nowIso);
+    const snap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: now });
+    expect(snap.prefs.lang).toBe("tl");
+    expect(snap.quietHoursActive).toBe(true);
+    expect(snap.todaySummary).toContain("mahalagang tanong");
+    expect(snap.openAsks[0]?.relation).toBe("assigned_to_me");
+    expect(snap.openAsks[0]?.backupEmail).toBe("backup@example.test");
+    // Shared view stays strictly default English and never leaks personal prefs
+    const sharedSnap = await buildMonitorSnapshot(db, "u1", { scope: "shared", nowMs: now });
+    expect(sharedSnap.prefs.lang).toBe("en");
+    expect(sharedSnap.prefs.digestOptIn).toBe(false);
   });
 
   it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {

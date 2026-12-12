@@ -837,6 +837,7 @@ function AskCard({
   busy,
   onItemState,
   onAskStatus,
+  onAskMeta,
 }: {
   ask: MonitorAskView;
   isNew: boolean;
@@ -844,6 +845,7 @@ function AskCard({
   busy?: boolean;
   onItemState?: (ask: MonitorAskView, patch: { reviewed?: boolean; followed?: boolean; snoozedUntil?: string | null }) => void;
   onAskStatus?: (ask: MonitorAskView, nextStatus: "answered" | "open") => void;
+  onAskMeta?: (ask: MonitorAskView, action: "take" | "assign" | "remind") => void;
 }) {
   const isOpen = ask.status === "open";
   const severity = (ask as MonitorAskView & { severity?: string }).severity;
@@ -890,9 +892,12 @@ function AskCard({
           )}
           {ask.relation && ask.relation !== "team" && ask.relation !== "private" && (
             <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">
-              {ask.relation === "mentioned" ? "Mentioned you" : ask.relation === "following" ? "Following" : "Asked by you"}
+              {ask.relation === "assigned_to_me" ? "Assigned to you" : ask.relation === "mentioned" ? "Mentioned you" : ask.relation === "following" ? "Following" : "Asked by you"}
             </Badge>
           )}
+          {ask.assigneeEmail && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Owner: {ask.assigneeEmail}</Badge>}
+          {ask.backupEmail && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Backup: {ask.backupEmail}</Badge>}
+          {ask.reminderAt && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Reminder set</Badge>}
           {ask.reviewed && <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">Reviewed</Badge>}
           {isSnoozed && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Snoozed</Badge>}
           {!isOpen && (
@@ -912,7 +917,8 @@ function AskCard({
             </a>
           )}
         </div>
-        {(onItemState || onAskStatus) && (
+        {ask.handoffNote && <p className="text-xs text-zinc-600">Handoff: {ask.handoffNote}</p>}
+        {(onItemState || onAskStatus || onAskMeta) && (
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-1">
             {onItemState && (
               <>
@@ -951,6 +957,34 @@ function AskCard({
               >
                 {isOpen ? "Confirm answered" : "Still waiting"}
               </button>
+            )}
+            {onAskMeta && isOpen && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAskMeta(ask, "take")}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  Take
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAskMeta(ask, "assign")}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  Assign / Backup
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAskMeta(ask, "remind")}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  Remind 2h
+                </button>
+              </>
             )}
           </div>
         )}
@@ -2414,6 +2448,19 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [ackingId, setAckingId] = React.useState<string | null>(null);
   const [busyAskId, setBusyAskId] = React.useState<string | null>(null);
   const [savingView, setSavingView] = React.useState(false);
+  const [extraTasks, setExtraTasks] = React.useState<MonitorTaskView[]>([]);
+  const [extraEvents, setExtraEvents] = React.useState<MonitorEventView[]>([]);
+  const [tasksHasMoreState, setTasksHasMoreState] = React.useState<boolean>(Boolean(data.snapshot.tasksHasMore));
+  const [eventsHasMoreState, setEventsHasMoreState] = React.useState<boolean>(Boolean(data.snapshot.eventsHasMore));
+  const [loadingMore, setLoadingMore] = React.useState<"tasks" | "events" | null>(null);
+  const [recapOpen, setRecapOpen] = React.useState(false);
+  const [prefsOpen, setPrefsOpen] = React.useState(false);
+  const [savingPrefs, setSavingPrefs] = React.useState(false);
+  const [roleView, setRoleView] = React.useState<"all" | "marketing" | "design" | "engineering" | "leadership">(data.snapshot.prefs?.roleView || "all");
+  const [lang, setLang] = React.useState<"en" | "tl">(data.snapshot.prefs?.lang || "en");
+  const [digestOptIn, setDigestOptIn] = React.useState<boolean>(Boolean(data.snapshot.prefs?.digestOptIn));
+  const [quietStartPh, setQuietStartPh] = React.useState<string>(data.snapshot.prefs?.quietStartPh || "21:00");
+  const [quietEndPh, setQuietEndPh] = React.useState<string>(data.snapshot.prefs?.quietEndPh || "08:00");
   const [lastCheckedMs, setLastCheckedMs] = React.useState<number>(() => Date.parse(data.snapshot.generatedAt));
   const nowMs = useNow(30_000);
 
@@ -2493,6 +2540,17 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       setSnap(next);
       setScope(next.scope);
       setScopeSwitching(false);
+      setExtraTasks([]);
+      setExtraEvents([]);
+      setTasksHasMoreState(Boolean(next.tasksHasMore));
+      setEventsHasMoreState(Boolean(next.eventsHasMore));
+      if (next.prefs && next.scope === "personal") {
+        setRoleView(next.prefs.roleView);
+        setLang(next.prefs.lang);
+        setDigestOptIn(next.prefs.digestOptIn);
+        setQuietStartPh(next.prefs.quietStartPh);
+        setQuietEndPh(next.prefs.quietEndPh);
+      }
       setLastCheckedMs(Date.now());
       setRefreshError(null);
       if (!silent) toast.success("Updated with the latest data");
@@ -2610,6 +2668,125 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     }
   }, [reloadAfterAction]);
 
+  const handleAskMeta = React.useCallback(async (ask: MonitorAskView, action: "take" | "assign" | "remind") => {
+    setBusyAskId(ask.id);
+    try {
+      if (action === "take") {
+        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, assigneeEmail: data.user.email });
+        toast.success("Assigned to you");
+      } else if (action === "assign") {
+        const assignee = window.prompt("Assignee email (leave blank to keep current)", ask.assigneeEmail || data.user.email);
+        if (assignee === null) { setBusyAskId(null); return; }
+        const backup = window.prompt("Backup owner email (optional)", ask.backupEmail || "");
+        if (backup === null) { setBusyAskId(null); return; }
+        const note = window.prompt("Handoff note (optional)", ask.handoffNote || "");
+        if (note === null) { setBusyAskId(null); return; }
+        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, assigneeEmail: assignee, backupEmail: backup, handoffNote: note });
+        toast.success("Saved owner and handoff details");
+      } else {
+        const reminderAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+        const escalateAt = new Date(Date.now() + 6 * 3600_000).toISOString();
+        await postMonitorAction("/monitor/asks/meta", { askId: ask.id, reminderAt, escalateAt });
+        toast.success("Reminder set for 2 hours, backup escalation at 6 hours");
+      }
+      await reloadAfterAction();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not save ask owner");
+    } finally {
+      setBusyAskId(null);
+    }
+  }, [data.user.email, reloadAfterAction]);
+
+  const handleSplitTopicItem = React.useCallback(async (itemKey: string, topicId: string) => {
+    try {
+      await postMonitorAction("/monitor/topics/override", { itemKey, topicId, split: true });
+      await reloadAfterAction();
+      toast.success("Removed item from topic group");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update topic group");
+    }
+  }, [reloadAfterAction]);
+
+  const handleSavePrefs = React.useCallback(async (next?: Partial<{ roleView: "all" | "marketing" | "design" | "engineering" | "leadership"; lang: "en" | "tl"; digestOptIn: boolean; quietStartPh: string; quietEndPh: string }>) => {
+    const effRole = next?.roleView ?? roleView;
+    const effLang = next?.lang ?? lang;
+    const effDigest = next?.digestOptIn ?? digestOptIn;
+    const effStart = next?.quietStartPh ?? quietStartPh;
+    const effEnd = next?.quietEndPh ?? quietEndPh;
+    setRoleView(effRole);
+    setLang(effLang);
+    setDigestOptIn(effDigest);
+    setQuietStartPh(effStart);
+    setQuietEndPh(effEnd);
+    if (effRole === "marketing") setCategory("campaigns");
+    else if (effRole === "design") setCategory("landing_pages");
+    else if (effRole === "engineering") setCategory("engineering");
+    else setCategory("all");
+    setSavingPrefs(true);
+    try {
+      await postMonitorAction("/monitor/prefs", {
+        roleView: effRole,
+        lang: effLang,
+        digestOptIn: effDigest,
+        digestChannel: effDigest ? "portal_preview" : "none",
+        quietStartPh: effStart,
+        quietEndPh: effEnd,
+      });
+      await reloadAfterAction();
+      toast.success("Saved preferences");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not save preferences");
+    } finally {
+      setSavingPrefs(false);
+    }
+  }, [digestOptIn, lang, quietEndPh, quietStartPh, reloadAfterAction, roleView]);
+
+  const handleLoadMoreTasks = React.useCallback(async () => {
+    if (loadingMore) return;
+    setLoadingMore("tasks");
+    try {
+      const offset = snap.tasks.length + extraTasks.length;
+      const qs = new URLSearchParams({ hours: String(selectedHours), scope, tasksLimit: "100", tasksOffset: String(offset), eventsLimit: "20" });
+      if (todayOnly) qs.set("today", "1");
+      if (query.trim()) qs.set("q", query.trim());
+      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const page = (await res.json()) as MonitorSnapshot;
+      setExtraTasks((prev) => {
+        const seen = new Set([...snap.tasks.map((t) => t.id), ...prev.map((t) => t.id)]);
+        return [...prev, ...page.tasks.filter((t) => !seen.has(t.id))];
+      });
+      setTasksHasMoreState(Boolean(page.tasksHasMore));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not load more tasks");
+    } finally {
+      setLoadingMore(null);
+    }
+  }, [extraTasks.length, loadingMore, query, scope, selectedHours, snap.tasks, todayOnly]);
+
+  const handleLoadMoreEvents = React.useCallback(async () => {
+    if (loadingMore) return;
+    setLoadingMore("events");
+    try {
+      const offset = snap.events.length + extraEvents.length;
+      const qs = new URLSearchParams({ hours: String(selectedHours), scope, tasksLimit: "20", eventsLimit: "100", eventsOffset: String(offset) });
+      if (todayOnly) qs.set("today", "1");
+      if (query.trim()) qs.set("q", query.trim());
+      const res = await fetch(`/api/monitor/snapshot?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const page = (await res.json()) as MonitorSnapshot;
+      setExtraEvents((prev) => {
+        const seen = new Set([...snap.events.map((e) => e.id), ...prev.map((e) => e.id)]);
+        return [...prev, ...page.events.filter((e) => !seen.has(e.id))];
+      });
+      setEventsHasMoreState(Boolean(page.eventsHasMore));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not load more updates");
+    } finally {
+      setLoadingMore(null);
+    }
+  }, [extraEvents.length, loadingMore, query, scope, selectedHours, snap.events, todayOnly]);
+
   const verifyAll = React.useCallback(async () => {
     if (verifying) return;
     setVerifying(true);
@@ -2664,7 +2841,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const mine = snap.scope === "personal";
   const scopedOpenAsks = scopeMatchesPayload ? snap.openAsks : [];
   const scopedAnswered = scopeMatchesPayload ? snap.answeredAsks : [];
-  const scopedTasks = scopeMatchesPayload ? snap.tasks : [];
+  const scopedTasks = scopeMatchesPayload ? [...snap.tasks, ...extraTasks] : [];
   const scopedCalendar = scopeMatchesPayload ? (snap.calendarItems || []) : [];
 
   const q = query.trim().toLowerCase();
@@ -2676,7 +2853,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const openAsks = scopedOpenAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
   const answeredAsks = scopedAnswered.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
   const tasks = scopedTasks.filter((t) => catOk(t.category) && textOk(t.name, t.boardName, t.groupTitle, t.owner, t.status));
-  const events = (scopeMatchesPayload ? snap.events : []).filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
+  const events = (scopeMatchesPayload ? [...snap.events, ...extraEvents] : []).filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
   const calendarItems = scopedCalendar.filter((c) => catOk(c.category) && textOk(c.title, c.subtitle, c.owner, c.status));
   const campaigns = snap.campaigns.filter((c) => catOk("campaigns") && textOk(c.slug, c.landingPage, c.status, c.endsAt));
   const splits = snap.splits.filter((s) => catOk("checkout") && textOk(s.name, s.leader, s.status));
@@ -2826,14 +3003,91 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" size="xs" variant="outline" onClick={() => setRecapOpen((v) => !v)} className={RING}>
+                  {recapOpen ? "Hide shift recap" : "Shift recap preview"}
+                </Button>
+                <Button type="button" size="xs" variant="outline" onClick={() => setPrefsOpen((v) => !v)} className={RING}>
+                  {lang === "tl" ? "Taglish" : "English"} · Prefs
+                </Button>
                 <Button asChild size="xs" variant="outline">
                   <a href="/site-health">Website health</a>
                 </Button>
                 <Button asChild size="xs" variant="outline">
-                  <a href="/page-speed">Page speed &amp; migration</a>
+                  <a href="/page-speed">Page speed</a>
+                </Button>
+                <Button asChild size="xs" variant="outline">
+                  <a href="/page-speed?view=migration">Migration</a>
                 </Button>
               </div>
             </div>
+            {recapOpen && snap.safeRecap && (
+              <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-zinc-900">Meeting-safe shift recap ({snap.safeRecap.audience})</span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(snap.safeRecap.text);
+                      toast.success("Copied shared shift recap. Nothing was sent automatically.");
+                    }}
+                    className={RING}
+                  >
+                    Copy recap text
+                  </Button>
+                </div>
+                <p className="mt-1 text-[11.5px] text-zinc-600">0 private messages or personal inbox items included. Review before pasting anywhere.</p>
+                <pre className="mt-2 max-h-56 overflow-auto rounded-md border border-zinc-200 bg-white p-2.5 font-mono text-[11.5px] whitespace-pre-wrap text-zinc-800">{snap.safeRecap.text}</pre>
+              </div>
+            )}
+            {prefsOpen && (
+              <div className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-medium text-zinc-800">Role focus</span>
+                    <select
+                      value={roleView}
+                      onChange={(e) => void handleSavePrefs({ roleView: e.target.value as "all" | "marketing" | "design" | "engineering" | "leadership" })}
+                      className={cn("h-7 rounded border border-zinc-300 bg-white px-2 text-xs", RING)}
+                    >
+                      <option value="all">All team work</option>
+                      <option value="marketing">Marketing (Campaigns)</option>
+                      <option value="design">Design (Landing pages)</option>
+                      <option value="engineering">Engineering</option>
+                      <option value="leadership">Leadership</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-medium text-zinc-800">Wording</span>
+                    <select
+                      value={lang}
+                      onChange={(e) => void handleSavePrefs({ lang: e.target.value === "tl" ? "tl" : "en" })}
+                      className={cn("h-7 rounded border border-zinc-300 bg-white px-2 text-xs", RING)}
+                    >
+                      <option value="en">English</option>
+                      <option value="tl">Filipino / Taglish</option>
+                    </select>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={digestOptIn}
+                      onChange={(e) => void handleSavePrefs({ digestOptIn: e.target.checked })}
+                    />
+                    <span>Opt-in daily digest preview (no auto-sending)</span>
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-zinc-600">
+                    Quiet hours PH:
+                    <input type="time" value={quietStartPh} onChange={(e) => setQuietStartPh(e.target.value)} className="h-7 rounded border border-zinc-300 bg-white px-1.5 text-xs" />
+                    to
+                    <input type="time" value={quietEndPh} onChange={(e) => setQuietEndPh(e.target.value)} className="h-7 rounded border border-zinc-300 bg-white px-1.5 text-xs" />
+                    <Button type="button" size="xs" variant="outline" disabled={savingPrefs} onClick={() => void handleSavePrefs()} className={RING}>Save</Button>
+                  </span>
+                </div>
+                {snap.quietHoursActive && <p className="mt-1.5 text-[11.5px] text-zinc-600">Quiet hours are active right now in Philippine time.</p>}
+              </div>
+            )}
           </div>
 
           <nav aria-label="Today at a glance" className="mt-4 flex min-w-0 flex-wrap items-center gap-1.5">
@@ -2998,6 +3252,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 {mine && <Badge variant="outline">Mine: asks, tasks, calendar</Badge>}
                 {category !== "all" && <Badge variant="outline">{CATEGORY_LABEL[category]}</Badge>}
                 {q && <Badge variant="outline" className="max-w-[60%]"><span className="truncate">"{query.trim()}"</span></Badge>}
+                {(snap.parsedQueryTokens || []).map((tok) => (
+                  <Badge key={tok} variant="secondary" className="text-[11px]">{tok}</Badge>
+                ))}
                 <button
                   type="button"
                   onClick={() => {
@@ -3091,6 +3348,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                           busy={busyAskId === a.id}
                           onItemState={scope === "personal" ? (it, p) => void handleItemState(it, p) : undefined}
                           onAskStatus={(it, nextStatus) => void handleAskStatus(it, nextStatus)}
+                          onAskMeta={(it, act) => void handleAskMeta(it, act)}
                         />
                       ))}
                     </ul>
@@ -3151,6 +3409,51 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     </CollapsibleContent>
                   </Collapsible>
                 )}
+
+                {(snap.topicGroups || []).length > 0 && (
+                  <div className={PANEL}>
+                    <PanelHeader
+                      title="Grouped topics across tools"
+                      description="Related asks, tasks, campaigns, and updates matched by verified slug or campaign ID. Split any item that does not belong."
+                      icon={<Sparkles />}
+                      right={<Badge variant="outline" className="tabular-nums">{snap.topicGroups.length}</Badge>}
+                    />
+                    <ul className="divide-y divide-zinc-100">
+                      {snap.topicGroups.map((tg) => (
+                        <li key={tg.topicId} className="space-y-2 px-4 py-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-xs font-semibold text-zinc-950">{tg.title}</span>
+                              <Badge variant="secondary" className="text-[11px]">{tg.sources.join(", ")}</Badge>
+                              {tg.hasConflict && <Badge variant="warning" className="text-[11px]">Status conflict</Badge>}
+                            </div>
+                            <span className="text-xs text-zinc-600">{tg.items.length} linked items</span>
+                          </div>
+                          {tg.conflictNote && <p className="text-xs text-amber-800">{tg.conflictNote}</p>}
+                          <ul className="space-y-1 pl-2">
+                            {tg.items.map((it) => (
+                              <li key={it.itemKey} className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-700">
+                                <span className="min-w-0 flex-1 break-words">
+                                  <span className="font-medium text-zinc-900">[{it.source}]</span> {it.title} ({it.status})
+                                  {it.link && (
+                                    <a href={it.link} target="_blank" rel="noreferrer" className="ml-1.5 text-zinc-600 underline hover:text-zinc-950">Source</a>
+                                  )}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSplitTopicItem(it.itemKey, tg.topicId)}
+                                  className={cn("shrink-0 cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[11px] text-zinc-600 hover:bg-zinc-50 hover:text-zinc-950", RING)}
+                                >
+                                  Split
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </TabsContent>
 
               <TabsContent value="site-health" className="mt-3 min-w-0">
@@ -3175,13 +3478,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   total={snap.counts.activeTasks}
                   todayKey={snap.manilaDate}
                   hasFilter={narrowed}
-                  hasMore={snap.tasksHasMore}
-                  loadingMore={refreshing}
-                  onLoadMore={() => {
-                    const nextLim = Math.min(2000, tasksLimit + 100);
-                    setTasksLimit(nextLim);
-                    void fetchFresh(selectedHours, true, { tasksLimit: nextLim });
-                  }}
+                  hasMore={tasksHasMoreState}
+                  loadingMore={loadingMore === "tasks"}
+                  onLoadMore={() => void handleLoadMoreTasks()}
                 />
               </TabsContent>
 
@@ -3191,13 +3490,9 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   total={snap.counts.eventsInWindow}
                   hours={snap.windowHours}
                   hasFilter={hasFilter}
-                  hasMore={snap.eventsHasMore}
-                  loadingMore={refreshing}
-                  onLoadMore={() => {
-                    const nextLim = Math.min(2000, eventsLimit + 100);
-                    setEventsLimit(nextLim);
-                    void fetchFresh(selectedHours, true, { eventsLimit: nextLim });
-                  }}
+                  hasMore={eventsHasMoreState}
+                  loadingMore={loadingMore === "events"}
+                  onLoadMore={() => void handleLoadMoreEvents()}
                 />
               </TabsContent>
 

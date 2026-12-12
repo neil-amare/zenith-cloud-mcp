@@ -27,6 +27,7 @@ const NAV = [
   { href: "/monitor", page: "monitor", label: "Team Monitor", icon: Activity },
   { href: "/site-health", page: "site-health", label: "Website Health", icon: Globe },
   { href: "/page-speed", page: "page-speed", label: "Page Speed", icon: Gauge },
+  { href: "/page-speed?view=migration", page: "migration", label: "Migration", icon: Share2 },
 ] as const;
 
 function NavLink({ href, active, children, className }: { href: string; active?: boolean; children: React.ReactNode; className?: string }) {
@@ -35,7 +36,7 @@ function NavLink({ href, active, children, className }: { href: string; active?:
       href={href}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "inline-flex h-8 shrink-0 items-center rounded-md px-2.5 text-[13.5px] whitespace-nowrap text-zinc-500 transition-colors outline-none hover:text-zinc-950 focus-visible:bg-zinc-100 focus-visible:text-zinc-950",
+        "inline-flex min-h-[36px] shrink-0 items-center rounded-md px-2.5 text-[13.5px] whitespace-nowrap text-zinc-600 transition-colors outline-none hover:text-zinc-950 focus-visible:bg-zinc-100 focus-visible:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-900",
         active && "font-medium text-zinc-950",
         className,
       )}
@@ -62,7 +63,7 @@ function MenuLinks({ active }: { active: ActivePage }) {
     <>
       {NAV.map(({ href, page, label, icon: Icon }) => (
         <DropdownMenuItem key={page} asChild>
-          <a href={href} aria-current={active === page ? "page" : undefined}>
+          <a href={href} aria-current={active === page ? "page" : undefined} className="min-h-[36px]">
             <Icon />
             {label}
           </a>
@@ -186,7 +187,7 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
 
         <nav aria-label="Primary" className="flex min-w-0 items-center gap-0.5">
           {NAV.map(({ href, page, label }) => (
-            <NavLink key={page} href={href} active={active === page} className="hidden lg:inline-flex">
+            <NavLink key={page} href={href} active={page === "migration" ? false : active === page} className="hidden lg:inline-flex">
               {label}
             </NavLink>
           ))}

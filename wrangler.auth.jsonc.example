@@ -45,6 +45,6 @@
   "assets": {
     "directory": "./dist/web",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/setup", "/monitor", "/monitor/*", "/site-health", "/page-speed", "/benchmarks", "/login", "/signup", "/logout", "/connections", "/connections/*", "/connect/*", "/tokens/*", "/admin/*", "/authorize", "/authorize/*", "/oauth/*", "/reset-password", "/api/*", "/install.mjs", "/health", "/logo.svg", "/.well-known/*"]
+    "run_worker_first": ["/", "/setup", "/monitor", "/monitor/*", "/site-health", "/page-speed", "/migration", "/benchmarks", "/login", "/signup", "/logout", "/connections", "/connections/*", "/connect/*", "/tokens/*", "/admin/*", "/authorize", "/authorize/*", "/oauth/*", "/reset-password", "/api/*", "/install.mjs", "/health", "/logo.svg", "/.well-known/*"]
   }
 }
