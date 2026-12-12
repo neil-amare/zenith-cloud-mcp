@@ -3,7 +3,8 @@ import { deleteFtsDocKeys, normalizeIsoUtc, resolvePumbleMentions, upsertFtsDocs
 import { extractLinks, scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { sharedPumbleChannelSql } from "../shared/syncScope.js";
-import { WORKSPACE_USER_ID } from "../shared/users.js";
+import { verifyAndLinkPersonalPumble } from "../shared/identityLinks.js";
+import { getUserById, WORKSPACE_USER_ID } from "../shared/users.js";
 import { getCredential, putCredential, resolveCredentialForActor } from "../shared/vault.js";
 
 export interface PumbleCreds {
@@ -64,9 +65,26 @@ export class PumbleConnector {
     private readonly authPortalUrl = "",
   ) {}
 
-  async refreshAuthToken(): Promise<PumbleCreds | null> {
-    const cred = await resolveCredentialForActor<PumbleCreds>(this.db, this.vaultKey, "pumble", this.userId, "read");
+  async refreshAuthToken(ownerId = this.userId): Promise<PumbleCreds | null> {
+    const cred = await getCredential<PumbleCreds>(this.db, this.vaultKey, "pumble", ownerId, {
+      allowWorkspaceFallback: false, bypassCache: true,
+    });
     if (!cred?.data) return null;
+    const save = async (updated: PumbleCreds, refreshVia: string) => {
+      if (ownerId !== WORKSPACE_USER_ID) {
+        const user = await getUserById(this.db, ownerId);
+        if (user?.status !== "active") return null;
+        const check = await verifyAndLinkPersonalPumble(this.db, {
+          userId: ownerId, expectedEmail: user.email, apiBaseUrl: this.apiBaseUrl, cred: updated,
+        });
+        if (!check.ok) return null;
+        updated.selfUserId = check.externalId;
+      }
+      await putCredential(this.db, this.vaultKey, "pumble", "session_vault", updated, {
+        ...cred.meta, refreshedAt: new Date().toISOString(), refreshVia,
+      }, null, ownerId);
+      return updated;
+    };
     const sso = cred.data.ssoToken;
     const cookieHdr = cred.data.cookieHeader || (sso ? `Sso-Token=${sso}` : "");
     if (!cookieHdr && !cred.data.refreshToken) return null;
@@ -144,8 +162,7 @@ export class PumbleConnector {
         const nextRefresh = (data?.refreshToken as string | undefined) || cred.data.refreshToken;
         if (nextAuth && nextAuth !== cred.data.authToken) {
           const updated: PumbleCreds = { ...cred.data, authToken: nextAuth, refreshToken: nextRefresh };
-          await putCredential(this.db, this.vaultKey, "pumble", "session_vault", updated, { ...cred.meta, refreshedAt: new Date().toISOString(), refreshVia: c.tag }, null, cred.userId);
-          return updated;
+          return save(updated, c.tag);
         }
       } catch {
         // try next refresh path
@@ -155,8 +172,8 @@ export class PumbleConnector {
     // Last resort: use Cloudflare Browser Run on app.pumble.com with saved Sso-Token / cookies to mint a fresh AuthToken
     if (this.browserBinding && (sso || cookieHdr)) {
       try {
-        const refreshed = await this.refreshViaBrowser(cred.data, cred.userId);
-        if (refreshed) return refreshed;
+        const refreshed = await this.refreshViaBrowser(cred.data);
+        if (refreshed) return save(refreshed, "browser_run");
       } catch {
         // fall through
       }
@@ -164,7 +181,7 @@ export class PumbleConnector {
     return null;
   }
 
-  private async refreshViaBrowser(cred: PumbleCreds, targetUserId: string): Promise<PumbleCreds | null> {
+  private async refreshViaBrowser(cred: PumbleCreds): Promise<PumbleCreds | null> {
     if (!this.browserBinding) return null;
     const { launch } = await import("@cloudflare/playwright");
     const browser = await launch(this.browserBinding as never);
@@ -240,7 +257,6 @@ export class PumbleConnector {
         refreshToken: nextRefresh || cred.refreshToken,
         cookieHeader: mergedCookieHeader,
       };
-      await putCredential(this.db, this.vaultKey, "pumble", "session_vault", updated, { refreshedAt: new Date().toISOString(), refreshVia: "browser_run" }, null, targetUserId);
       return updated;
     } finally {
       await browser.close().catch(() => {});
@@ -285,7 +301,7 @@ export class PumbleConnector {
       res = await runOnce(cred.data);
     }
     if (res.status === 401 || res.status === 403) {
-      const refreshed = await this.refreshAuthToken();
+      const refreshed = await this.refreshAuthToken(cred.userId);
       if (refreshed) res = await runOnce(refreshed);
     }
     const raw = await res.text();

@@ -61,9 +61,55 @@ export interface ProviderIdentityCheckResult {
   email?: string;
   name?: string;
   error?: string;
+  expired?: boolean;
 }
 
-/** Verify a personal Monday credential directly against Monday /v2 me and link only on exact verified email match. */
+export async function confirmProviderIdentity(
+  db: D1Database,
+  args: {
+    userId: string;
+    service: "monday" | "pumble";
+    workspaceRef?: string;
+    expectedEmail: string;
+    externalId: string;
+    externalEmail: string;
+    displayName: string;
+  },
+): Promise<ProviderIdentityCheckResult> {
+  const { userId, service, workspaceRef = "" } = args;
+  const externalId = args.externalId.trim();
+  const email = args.externalEmail.trim().toLowerCase();
+  const expected = args.expectedEmail.trim().toLowerCase();
+  if (!externalId || !email || !expected || !userId || userId === WORKSPACE_USER_ID || (service === "pumble" && !workspaceRef)) {
+    return { ok: false, linked: false, error: "The provider did not confirm the required account details." };
+  }
+  if (email === expected) {
+    const saved = await upsertVerifiedIdentityLink(db, {
+      userId, service, workspaceRef, externalId, externalEmail: email, displayName: args.displayName,
+    });
+    if (!saved) return { ok: false, linked: false, error: "Could not save the verified account link." };
+  } else {
+    // A roster match alone cannot authorize a different sign-in email.
+    const alias = await db.prepare(
+      `UPDATE user_identity_links SET updated_at = ?1
+       WHERE user_id = ?2 AND service = ?3 AND workspace_ref = ?4
+         AND external_id = ?5 AND lower(external_email) = ?6
+         AND status = 'confirmed' AND verified_by = 'admin_confirmed'
+         AND NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = ?6 AND id <> ?2)
+         AND NOT EXISTS (
+           SELECT 1 FROM user_identity_links other WHERE other.user_id <> ?2
+           AND other.service = ?3 AND other.status = 'confirmed'
+           AND (other.external_id = ?5 OR lower(other.external_email) = ?6)
+         )
+       RETURNING external_id`,
+    ).bind(new Date().toISOString(), userId, service, workspaceRef, externalId, email).first();
+    if (!alias) {
+      return { ok: false, linked: false, error: "Sign in with your Zenith email or the account approved for this workspace." };
+    }
+  }
+  return { ok: true, linked: true, externalId, email, name: args.displayName || email };
+}
+
 export async function verifyAndLinkPersonalMonday(
   db: D1Database,
   args: {
@@ -97,51 +143,30 @@ export async function verifyAndLinkPersonalMonday(
     signal: AbortSignal.timeout(12_000),
   }).catch(() => null);
   if (!res || !res.ok) {
-    return { ok: false, linked: false, error: `Monday session rejected (${res ? `HTTP ${res.status}` : "network error"})` };
+    return { ok: false, linked: false, expired: res?.status === 401, error: `Monday session rejected (${res ? `HTTP ${res.status}` : "network error"})` };
   }
   const json = (await res.json().catch(() => null)) as { data?: { me?: { id?: string | number; name?: string; email?: string } }; errors?: unknown[] } | null;
   const me = json?.data?.me;
   if (!me?.id || (Array.isArray(json?.errors) && json.errors.length > 0)) {
     return { ok: false, linked: false, error: "Monday session did not return a verified user identity" };
   }
-  const providerId = String(me.id).trim();
-  const providerEmail = String(me.email || "").trim().toLowerCase();
-  const providerName = String(me.name || "").trim();
-  const expected = args.expectedEmail.trim().toLowerCase();
-  if (!providerEmail || providerEmail !== expected) {
-    return {
-      ok: false,
-      linked: false,
-      externalId: providerId,
-      email: providerEmail || undefined,
-      name: providerName || undefined,
-      error: providerEmail
-        ? "Signed-in Monday account email does not match your Zenith account. Identity was not linked."
-        : "Monday did not return a verified email address. Identity was not linked.",
-    };
-  }
-  const saved = await upsertVerifiedIdentityLink(db, {
+  return confirmProviderIdentity(db, {
     userId: args.userId,
+    expectedEmail: args.expectedEmail,
     service: "monday",
-    externalId: providerId,
-    externalEmail: providerEmail,
-    displayName: providerName,
-    verifiedBy: "provider_api",
+    externalId: String(me.id),
+    externalEmail: String(me.email || ""),
+    displayName: String(me.name || "").trim(),
   });
-  if (!saved) {
-    return { ok: false, linked: false, error: "Monday session verified, but saving the identity link failed. Try again." };
-  }
-  return { ok: true, linked: true, externalId: providerId, email: providerEmail, name: providerName || providerEmail };
 }
 
-/** Verify a personal Pumble credential directly against Pumble workspaceUsers/me and link only on exact verified email match. Never trusts submitted IDs. */
 export async function verifyAndLinkPersonalPumble(
   db: D1Database,
   args: {
     userId: string;
     expectedEmail: string;
     apiBaseUrl?: string;
-    cred: { workspaceId?: string; authToken?: string; cookieHeader?: string } | null;
+    cred: { workspaceId?: string; apiKey?: string; authToken?: string; cookieHeader?: string } | null;
     fetchImpl?: typeof fetch;
   },
 ): Promise<ProviderIdentityCheckResult> {
@@ -149,9 +174,10 @@ export async function verifyAndLinkPersonalPumble(
     return { ok: false, linked: false, error: "Personal user account required" };
   }
   const ws = String(args.cred?.workspaceId || "").trim();
+  const apiKey = args.cred?.apiKey?.trim();
   const authToken = String(args.cred?.authToken || "").trim();
   const cookieHeader = String(args.cred?.cookieHeader || "").trim();
-  if (!args.cred || !ws || (!authToken && !cookieHeader)) {
+  if (!args.cred || !ws || (!apiKey && !authToken && !cookieHeader)) {
     return { ok: false, linked: false, error: "No personal Pumble login saved. Connect your own Pumble account first." };
   }
   const apiBase = (args.apiBaseUrl || "https://api-ga.pumble.com").replace(/\/+$/, "");
@@ -159,13 +185,14 @@ export async function verifyAndLinkPersonalPumble(
   const res = await f(`${apiBase}/workspaces/${encodeURIComponent(ws)}/workspaceUsers/me`, {
     headers: {
       ...humanHeaders("https://app.pumble.com"),
+      ...(apiKey ? { ApiKey: apiKey } : {}),
       ...(authToken ? { authtoken: authToken } : {}),
       ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     },
     signal: AbortSignal.timeout(12_000),
   }).catch(() => null);
   if (!res || !res.ok) {
-    return { ok: false, linked: false, error: `Pumble session rejected (${res ? `HTTP ${res.status}` : "network error"})` };
+    return { ok: false, linked: false, expired: res?.status === 401, error: `Pumble session rejected (${res ? `HTTP ${res.status}` : "network error"})` };
   }
   const raw = (await res.json().catch(() => null)) as {
     id?: string;
@@ -175,36 +202,13 @@ export async function verifyAndLinkPersonalPumble(
     workspaceUser?: { id?: string; email?: string; name?: string; displayName?: string };
   } | null;
   const userObj = raw?.workspaceUser || raw;
-  const providerId = String(userObj?.id || raw?.id || "").trim();
-  const providerEmail = String(userObj?.email || raw?.email || "").trim().toLowerCase();
-  const providerName = String(userObj?.displayName || userObj?.name || raw?.displayName || raw?.name || "").trim();
-  if (!providerId) {
-    return { ok: false, linked: false, error: "Pumble did not return a verified workspace user ID" };
-  }
-  const expected = args.expectedEmail.trim().toLowerCase();
-  if (!providerEmail || providerEmail !== expected) {
-    return {
-      ok: false,
-      linked: false,
-      externalId: providerId,
-      email: providerEmail || undefined,
-      name: providerName || undefined,
-      error: providerEmail
-        ? "Signed-in Pumble account email does not match your Zenith account. Identity was not linked."
-        : "Pumble did not return a verified email address. Identity was not linked.",
-    };
-  }
-  const saved = await upsertVerifiedIdentityLink(db, {
+  return confirmProviderIdentity(db, {
     userId: args.userId,
+    expectedEmail: args.expectedEmail,
     service: "pumble",
     workspaceRef: ws,
-    externalId: providerId,
-    externalEmail: providerEmail,
-    displayName: providerName,
-    verifiedBy: "provider_api",
+    externalId: String(userObj?.id || ""),
+    externalEmail: String(userObj?.email || ""),
+    displayName: String(userObj?.displayName || userObj?.name || "").trim(),
   });
-  if (!saved) {
-    return { ok: false, linked: false, error: "Pumble session verified, but saving the identity link failed. Try again." };
-  }
-  return { ok: true, linked: true, externalId: providerId, email: providerEmail, name: providerName || providerEmail };
 }

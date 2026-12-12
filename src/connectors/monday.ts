@@ -1,10 +1,10 @@
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders, humanPause } from "../shared/human.js";
 import { deleteFtsDocKeys, normalizeIsoUtc, safeJsonParse, upsertFtsDocs } from "../shared/intelligence.js";
-import { upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
+import { confirmProviderIdentity } from "../shared/identityLinks.js";
 import { scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
-import { WORKSPACE_USER_ID } from "../shared/users.js";
+import { getUserById, WORKSPACE_USER_ID } from "../shared/users.js";
 import { getCredential, putCredential, resolveCredentialForActor } from "../shared/vault.js";
 
 const BOARD_SYNC_VERSION = "2026-04";
@@ -191,21 +191,16 @@ export class MondayConnector {
       });
       const page = await context.newPage();
       await page.goto(`${baseUrl}/auth/login_monday`, { waitUntil: "domcontentloaded", timeout: 25_000 });
-      await humanPause(700, 1200);
-      const emailInp = page.locator('input[type="email"], input[name="email"], input#user_email').first();
-      if ((await emailInp.count()) > 0) {
-        await emailInp.fill(email);
-        const nextBtn = page.locator('button[type="submit"], button:has-text("Next")').first();
-        if ((await nextBtn.count()) > 0) await nextBtn.click();
-        await humanPause(900, 1400);
-      }
+      const emailInp = page.locator('input[type="email"], input[name="email"], input#user_email, input[placeholder="Email"]').first();
       const pwInp = page.locator('input[type="password"]').first();
-      if ((await pwInp.count()) > 0) {
-        await pwInp.fill(password);
-        const submitBtn = page.locator('button[type="submit"]').first();
-        if ((await submitBtn.count()) > 0) await submitBtn.click();
-        await humanPause(2600, 3600);
+      await emailInp.waitFor({ state: "visible", timeout: 12_000 });
+      await emailInp.fill(email);
+      if (!await pwInp.isVisible()) {
+        await page.locator('button[type="submit"], button:has-text("Next")').first().click({ timeout: 5000 });
       }
+      await pwInp.fill(password, { timeout: 10_000 });
+      await page.locator('button[type="submit"], button:has-text("Log in")').first().click({ timeout: 5000 });
+      await page.waitForURL(url => !url.pathname.startsWith("/auth/"), { timeout: 10_000 }).catch(() => {});
       const cookies = await context.cookies([baseUrl, "https://monday.com", "https://auth.monday.com"]);
       const relevant = cookies.filter((c) => /monday\.com$/i.test(c.domain) && c.name && c.value);
       if (relevant.length === 0) return { ok: false, error: "No Monday session cookies returned (check email/password or if your account uses Google Sign-In)" };
@@ -224,10 +219,18 @@ export class MondayConnector {
       if (!verifyJson?.data?.me?.id || (Array.isArray(verifyJson.errors) && verifyJson.errors.length > 0)) {
         return { ok: false, error: "Monday login did not complete (wrong password, 2FA, or Google Sign-In required). Use Browser Session Sync below if you sign in with Google." };
       }
-      const providerEmail = String(verifyJson.data.me.email || "").trim().toLowerCase();
-      const expected = String(expectedAccountEmail || "").trim().toLowerCase();
-      if (this.userId !== WORKSPACE_USER_ID && expected && (!providerEmail || providerEmail !== expected)) {
-        return { ok: false, error: "Signed-in Monday account email does not match your Zenith account." };
+      const me = verifyJson.data.me;
+      const identityLinked = this.userId !== WORKSPACE_USER_ID;
+      if (identityLinked) {
+        const check = await confirmProviderIdentity(this.db, {
+          userId: this.userId,
+          expectedEmail: expectedAccountEmail || "",
+          service: "monday",
+          externalId: String(me.id),
+          externalEmail: me.email || "",
+          displayName: me.name || "",
+        });
+        if (!check.ok) return { ok: false, error: check.error };
       }
       const updated: MondayCreds = { email, password, baseUrl, cookieHeader, csrfToken: undefined };
       await putCredential(
@@ -240,17 +243,6 @@ export class MondayConnector {
         null,
         this.userId,
       );
-      let identityLinked = false;
-      if (this.userId !== WORKSPACE_USER_ID && providerEmail && (!expected || providerEmail === expected)) {
-        identityLinked = await upsertVerifiedIdentityLink(this.db, {
-          userId: this.userId,
-          service: "monday",
-          externalId: String(verifyJson.data.me.id),
-          externalEmail: providerEmail,
-          displayName: verifyJson.data.me.name || "",
-          verifiedBy: "provider_api",
-        });
-      }
       return { ok: true, userName: verifyJson.data.me.name || email, identityLinked };
     } finally {
       await browser.close().catch(() => {});
@@ -258,66 +250,19 @@ export class MondayConnector {
   }
 
   private async reLoginViaBrowserImpl(): Promise<MondayCreds | null> {
-    if (!this.browserBinding) return null;
     const cred = await resolveCredentialForActor<MondayCreds>(this.db, this.vaultKey, "monday", this.userId, "read");
-    if (!cred?.data.email || !cred?.data.password) return null;
-    const baseUrl = (cred.data.baseUrl || this.defaultBaseUrl).replace(/\/+$/, "");
-    const { launch } = await import("@cloudflare/playwright");
-    const browser = await launch(this.browserBinding as never);
-    try {
-      const context = await browser.newContext({
-        viewport: { width: 1366, height: 900 },
-        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      });
-      const page = await context.newPage();
-      await page.goto(`${baseUrl}/auth/login_monday`, { waitUntil: "domcontentloaded", timeout: 25_000 });
-      await humanPause(700, 1200);
-      const emailInp = page.locator('input[type="email"], input[name="email"], input#user_email').first();
-      if ((await emailInp.count()) > 0) {
-        await emailInp.fill(cred.data.email);
-        const nextBtn = page.locator('button[type="submit"], button:has-text("Next")').first();
-        if ((await nextBtn.count()) > 0) await nextBtn.click();
-        await humanPause(900, 1400);
-      }
-      const pwInp = page.locator('input[type="password"]').first();
-      if ((await pwInp.count()) > 0) {
-        await pwInp.fill(cred.data.password);
-        const submitBtn = page.locator('button[type="submit"]').first();
-        if ((await submitBtn.count()) > 0) await submitBtn.click();
-        await humanPause(2500, 3500);
-      }
-      const cookies = await context.cookies([baseUrl, "https://monday.com", "https://auth.monday.com"]);
-      const relevant = cookies.filter((c) => /monday\.com$/i.test(c.domain) && c.name && c.value);
-      if (relevant.length === 0) return null;
-      const map = new Map<string, string>();
-      for (const c of relevant) map.set(c.name, c.value);
-      const cookieHeader = [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
-      // Verify the cookie represents a signed-in session before saving over vault
-      const verifyRes = await fetch(`${baseUrl}/v2`, {
-        method: "POST",
-        headers: humanHeaders(baseUrl, { Cookie: cookieHeader, "Content-Type": "application/json", "api-version": "2025-04" }),
-        body: JSON.stringify({ query: "query { me { id name } }" }),
-        signal: AbortSignal.timeout(15_000),
-      }).catch(() => null);
-      const verifyJson = verifyRes && verifyRes.ok ? ((await verifyRes.json().catch(() => null)) as { data?: { me?: { id?: string } }; errors?: unknown[] } | null) : null;
-      if (!verifyJson?.data?.me?.id || (Array.isArray(verifyJson.errors) && verifyJson.errors.length > 0)) {
-        return null;
-      }
-      const updated: MondayCreds = { ...cred.data, cookieHeader, csrfToken: undefined };
-      await putCredential(
-        this.db,
-        this.vaultKey,
-        "monday",
-        "session_cookie",
-        updated,
-        { ...cred.meta, reLoggedAt: new Date().toISOString(), cookieCount: relevant.length },
-        null,
-        cred.userId,
-      );
-      return updated;
-    } finally {
-      await browser.close().catch(() => {});
-    }
+    if (!cred?.data.email || !cred.data.password) return null;
+    const owner = cred.userId === WORKSPACE_USER_ID ? null : await getUserById(this.db, cred.userId);
+    if (cred.userId !== WORKSPACE_USER_ID && owner?.status !== "active") return null;
+    const connector = cred.userId === this.userId ? this : new MondayConnector(
+      this.db, this.vaultKey, this.defaultBaseUrl, this.browserBinding, cred.userId, this.authPortalUrl,
+    );
+    const result = await connector.loginWithCredentials(cred.data.email, cred.data.password, owner?.email);
+    if (!result.ok) return null;
+    const renewed = await getCredential<MondayCreds>(this.db, this.vaultKey, "monday", cred.userId, {
+      allowWorkspaceFallback: false, bypassCache: true,
+    });
+    return renewed?.data ?? null;
   }
 
   async webRequest(path: string, opts: { method?: string; body?: unknown; extraHeaders?: Record<string, string>; mode?: "read" | "write" } = {}) {

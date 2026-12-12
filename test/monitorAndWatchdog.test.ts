@@ -688,6 +688,37 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     ]);
   });
 
+  it("requires an approved alias, the live provider ID, email, user and workspace on every login", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const add = sqlite.prepare("INSERT INTO user_identity_links (user_id,service,workspace_ref,external_id,external_email,verified_by,updated_at) VALUES ('user',?,?,?,?,?,?)");
+    const email = "alias@example.org";
+    add.run("monday", "", "42", email, "admin_confirmed", new Date().toISOString());
+    add.run("pumble", "ws", "p1", email, "user_confirmed", new Date().toISOString());
+    const base = { userId: "user", expectedEmail: "primary@example.org" };
+    const checkMonday = (id: string, address: string, userId = "user") => verifyAndLinkPersonalMonday(db, {
+      ...base, userId, baseUrl: "https://tryzenith.monday.com", cred: { apiToken: "fixture" },
+      fetchImpl: async () => Response.json({ data: { me: { id, email: address } } }),
+    });
+    const checkPumble = (workspaceId: string, id: string) => verifyAndLinkPersonalPumble(db, {
+      ...base, cred: { workspaceId, authToken: "fixture" },
+      fetchImpl: async () => Response.json({ workspaceUser: { id, email } }),
+    });
+    expect((await checkMonday("42", email, "other")).ok).toBe(false);
+    expect((await checkMonday("43", email)).ok).toBe(false);
+    expect((await checkMonday("42", "other@example.org")).ok).toBe(false);
+    expect((await checkMonday("42", email.toUpperCase())).ok).toBe(true);
+    expect((await checkMonday("42", email)).ok).toBe(true);
+    expect((await checkPumble("ws", "p1")).ok).toBe(false);
+    sqlite.exec("UPDATE user_identity_links SET verified_by='admin_confirmed' WHERE service='pumble'");
+    expect((await checkPumble("another", "p1")).ok).toBe(false);
+    expect((await checkPumble("ws", "other")).ok).toBe(false);
+    expect((await checkPumble("ws", "p1")).ok).toBe(true);
+    sqlite.exec("UPDATE user_identity_links SET status='revoked'");
+    expect((await checkMonday("42", email)).ok).toBe(false);
+    expect((await checkPumble("ws", "p1")).ok).toBe(false);
+  });
+
   it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {
     const now = Date.parse("2026-12-12T12:00:00.000Z");
     const stale14h = new Date(now - 14 * 3600_000).toISOString();
