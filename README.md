@@ -1,6 +1,6 @@
 # Zenith Cloud MCP
 
-Official multi-user Cloudflare Workers MCP gateway for the Zenith team. Syncs 9 workspace sources in the background every 5 minutes (Pumble, Monday, Amare Work, Zenith CMS, WordPress, Amare Checkout, Klaviyo, Gmail, Google Drive) and serves every AI tool over Streamable HTTP + OAuth 2.1 with Philippine Time (`Asia/Manila`, GMT+8) defaults.
+Official multi-user Cloudflare Workers MCP gateway for the Zenith team. Runs background sync on Cloudflare cron during Manila work hours (chat every 5 min, CMS/Monday/WordPress/Klaviyo/Google every 30 min, Amare Checkout every 4 hr) and serves every AI tool over Streamable HTTP + OAuth 2.1 with Philippine Time (`Asia/Manila`, GMT+8) defaults.
 
 - **Team rollout proposal**: [PROPOSAL.md](./PROPOSAL.md)
 - **Multi-user architecture & schema**: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
@@ -23,11 +23,11 @@ npx wrangler kv namespace create ZENITH_MCP_KV
 npx wrangler r2 bucket create zenith-cloud-mcp-artifacts
 ```
 
-3. Apply all 7 D1 migrations in order:
+3. Apply all 9 D1 migrations in order:
 
 ```bash
-for f in migrations/0001_init.sql migrations/0002_intelligence.sql migrations/0003_always_on_sync.sql migrations/0004_locks_and_reliability.sql migrations/0005_amare_pumble_reliability.sql migrations/0006_multi_user.sql migrations/0007_fts_and_feed_isolation.sql; do
-  npx wrangler d1 execute zenith-cloud-mcp --remote --file="$f"
+for f in migrations/0001_init.sql migrations/0002_intelligence.sql migrations/0003_always_on_sync.sql migrations/0004_locks_and_reliability.sql migrations/0005_amare_pumble_reliability.sql migrations/0006_multi_user.sql migrations/0007_fts_and_feed_isolation.sql migrations/0008_v2_turbo_search_and_indexes.sql migrations/0009_multi_user_isolation_and_sessions.sql; do
+  npx wrangler d1 execute zenith-cloud-mcp --remote -c wrangler.mcp.jsonc --file="$f"
 done
 ```
 

@@ -250,7 +250,7 @@ export class MondayConnector {
       const freshCsrf = await this.fetchCsrfToken(baseUrl, cred.data.cookieHeader);
       if (freshCsrf && freshCsrf !== csrfToken) {
         csrfToken = freshCsrf;
-        await putCredential(this.db, this.vaultKey, "monday", "session_cookie", { ...cred.data, csrfToken }, cred.meta, cred.expiresAt);
+        await putCredential(this.db, this.vaultKey, "monday", "session_cookie", { ...cred.data, csrfToken }, cred.meta, cred.expiresAt, cred.userId);
         res = await send(csrfToken);
       }
     }
@@ -539,6 +539,13 @@ export class MondayConnector {
     } else {
       const init = await this.webRequest("/leftpane/initial_entities");
       leftBoards = ((init.data as { boards?: Array<Record<string, unknown>> } | null)?.boards || []).filter((b) => b.id && !b.deleted);
+    }
+    // On shared __workspace__ sync, skip private boards so personal boards never leak to teammates
+    if (this.userId === WORKSPACE_USER_ID && !boardIds?.length) {
+      leftBoards = leftBoards.filter((b) => {
+        const kind = String(b.board_kind || b.kind || "").toLowerCase();
+        return kind !== "private";
+      });
     }
     const boards: MondayIngestPayload["boards"] = [];
     const items: MondayIngestPayload["items"] = [];

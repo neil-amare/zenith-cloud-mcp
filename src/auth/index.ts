@@ -32,11 +32,25 @@ import { PumbleConnector } from "../connectors/pumble.js";
 import { WordPressConnector } from "../connectors/wordpress.js";
 import { ZenithCmsConnector } from "../connectors/zenithCms.js";
 import { GitHubAmareConnector } from "../connectors/githubAmare.js";
-import { getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
+import { deleteCredential, getCredential, listVaultSummaries, logAudit, putCredential, type ServiceId } from "../shared/vault.js";
 import { AmareWorkConnector, type AmareWorkWebCreds } from "../connectors/amareWork.js";
 import { MondayConnector } from "../connectors/monday.js";
+import { CheckoutConnector } from "../connectors/checkout.js";
 import { renderInstallerScript } from "./installerScript.js";
 import { renderConnectionsPage, renderConsentPage, renderLoginPage, renderResetPasswordPage, renderSetupWizardPage, renderSignupPage } from "./html.js";
+
+const SERVICE_LABELS: Record<string, string> = {
+  zenith_cms: "Zenith CMS",
+  amare_work_web: "Amare Work",
+  amare_work_oauth: "Amare Work OAuth",
+  monday: "Monday.com",
+  pumble: "Pumble",
+  google_workspace: "Google Workspace",
+  wordpress: "WordPress",
+  checkout: "Amare Checkout",
+  klaviyo_amare: "Klaviyo",
+  github_amare: "GitHub",
+};
 
 export interface AuthEnv {
   BRAND_NAME?: string;
@@ -88,9 +102,9 @@ function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
-async function createSessionCookie(env: AuthEnv, userId: string): Promise<string> {
+async function createSessionCookie(env: AuthEnv, userId: string, sessionVersion = 1): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
-  const payload = `${userId}.${exp}`;
+  const payload = `${userId}.${exp}.${sessionVersion}`;
   const sig = await hmacSign(env.SESSION_SECRET, payload);
   return `${SESSION_COOKIE}=${encodeURIComponent(payload + "." + sig)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`;
 }
@@ -99,14 +113,20 @@ async function getSignedInUser(req: Request, env: AuthEnv): Promise<UserRecord |
   const raw = parseCookies(req)[SESSION_COOKIE];
   if (!raw) return null;
   const parts = raw.split(".");
-  if (parts.length !== 3) return null;
-  const [userId, expStr, sig] = parts;
+  if (parts.length !== 3 && parts.length !== 4) return null;
+  const userId = parts[0];
+  const expStr = parts[1];
+  const svStr = parts.length === 4 ? parts[2] : "1";
+  const sig = parts.length === 4 ? parts[3] : parts[2];
   const exp = Number(expStr);
+  const cookieSv = Number(svStr);
   if (!userId || !Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return null;
-  const valid = await hmacVerify(env.SESSION_SECRET, `${userId}.${expStr}`, sig);
+  const signedPayload = parts.length === 4 ? `${userId}.${expStr}.${svStr}` : `${userId}.${expStr}`;
+  const valid = await hmacVerify(env.SESSION_SECRET, signedPayload, sig);
   if (!valid) return null;
   const user = await getUserById(env.DB, userId);
   if (!user || user.status !== "active") return null;
+  if (user.sessionVersion !== cookieSv) return null;
   return user;
 }
 
@@ -189,10 +209,14 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const tok = url.searchParams.get("token") || "";
       const raw = tok ? await this.env.OAUTH_KV.get(`pwreset:${tok}`) : null;
       if (!raw) {
-        return renderLoginPage({ brand, next: "/connections", allowedDomains, error: "Reset link expired or already used. Ask your admin for a new reset link." });
+        return renderResetPasswordPage({
+          brand,
+          expired: true,
+          adminContact: (this.env.ADMIN_EMAILS || "neil.d@amaregroup.ph").split(",")[0].trim(),
+        });
       }
-      const info = JSON.parse(raw) as { userId: string; email: string };
-      return renderResetPasswordPage({ brand, token: tok, email: info.email });
+      const info = JSON.parse(raw) as { userId: string; email: string; expiresAt?: string };
+      return renderResetPasswordPage({ brand, token: tok, email: info.email, expiresAt: info.expiresAt });
     }
     if (url.pathname === "/reset-password" && request.method === "POST") {
       const form = await request.formData();
@@ -200,16 +224,20 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const password = String(form.get("password") || "");
       const raw = tok ? await this.env.OAUTH_KV.get(`pwreset:${tok}`) : null;
       if (!raw) {
-        return renderLoginPage({ brand, next: "/connections", allowedDomains, error: "Reset link expired or already used." });
+        return renderResetPasswordPage({
+          brand,
+          expired: true,
+          adminContact: (this.env.ADMIN_EMAILS || "neil.d@amaregroup.ph").split(",")[0].trim(),
+        });
       }
-      const info = JSON.parse(raw) as { userId: string; email: string };
+      const info = JSON.parse(raw) as { userId: string; email: string; expiresAt?: string };
       if (password.length < 10) {
-        return renderResetPasswordPage({ brand, token: tok, email: info.email, error: "Password must be at least 10 characters." });
+        return renderResetPasswordPage({ brand, token: tok, email: info.email, expiresAt: info.expiresAt, error: "Password must be at least 10 characters." });
       }
       await this.env.OAUTH_KV.delete(`pwreset:${tok}`);
       await updateUserPassword(this.env.DB, info.userId, password);
       await logAudit(this.env.DB, info.email, "auth", "password_reset_complete", true, 0);
-      return renderLoginPage({ brand, next: "/connections", allowedDomains, info: `Password updated for ${info.email}. Sign in with your new password.` });
+      return renderLoginPage({ brand, next: "/connections", allowedDomains, email: info.email, info: `Password updated for ${info.email}. Sign in with your new password.` });
     }
 
     // CORS preflight for browser one-click session sync (Pumble / Google-SSO Monday)
@@ -251,7 +279,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         return Response.json({ ok: false, error: "Import code expired or already used. Generate a new one on /connections." }, { status: 401, headers: corsHeaders });
       }
       await this.env.OAUTH_KV.delete(`session:import:${code}`);
-      const pending = JSON.parse(pendingRaw) as { userId: string; email: string; scope: "personal" | "workspace" };
+      const pending = JSON.parse(pendingRaw) as { userId: string; email: string; scope: "personal" | "workspace"; service?: "pumble" | "monday" };
+      if (pending.service && pending.service !== body.service) {
+        return Response.json({ ok: false, error: `This sync bookmark is for ${pending.service}, not ${body.service}.` }, { status: 400, headers: corsHeaders });
+      }
       const targetUserId = pending.scope === "workspace" ? WORKSPACE_USER_ID : pending.userId;
       if (body.service === "pumble") {
         const workspaceId = String(body.workspaceId || this.env.PUMBLE_WORKSPACE_ID || "").trim();
@@ -344,11 +375,21 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     // Signup
     if (url.pathname === "/signup" && request.method === "GET") {
+      const inviteToken = url.searchParams.get("invite") || "";
+      let invitedEmail: string | undefined;
+      if (inviteToken) {
+        const invRaw = await this.env.OAUTH_KV.get(`invite:${inviteToken}`);
+        if (invRaw) {
+          try { invitedEmail = (JSON.parse(invRaw) as { email?: string }).email; } catch {}
+        }
+      }
       return renderSignupPage({
         brand,
         next: sanitizeNextPath(url.searchParams.get("next")),
         allowedDomains,
-        requireInvite: Boolean(this.env.TEAM_INVITE_CODE),
+        requireInvite: Boolean(this.env.TEAM_INVITE_CODE) || !inviteToken,
+        inviteToken: inviteToken || undefined,
+        email: invitedEmail,
       });
     }
     if (url.pathname === "/signup" && request.method === "POST") {
@@ -356,29 +397,60 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (rl.blocked) return new Response("Too many attempts. Try again later.", { status: 429 });
       const form = await request.formData();
       const name = String(form.get("name") || "").trim();
-      const email = normalizeEmail(String(form.get("email") || ""));
+      let email = normalizeEmail(String(form.get("email") || ""));
       const password = String(form.get("password") || "");
       const inviteCode = String(form.get("inviteCode") || "").trim();
+      const inviteToken = String(form.get("inviteToken") || "").trim();
       const safeNext = sanitizeNextPath(String(form.get("next") || "/connections"));
 
+      let verifiedByInvite = false;
+      let invitedRole: "admin" | "member" = "member";
+      if (inviteToken) {
+        const invRaw = await this.env.OAUTH_KV.get(`invite:${inviteToken}`);
+        if (!invRaw) {
+          return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: true, email, name, error: "This invite link expired or was already used. Ask an admin for a fresh invite link." });
+        }
+        const inv = JSON.parse(invRaw) as { email: string; role?: "admin" | "member" };
+        email = normalizeEmail(inv.email);
+        invitedRole = inv.role === "admin" ? "admin" : "member";
+        verifiedByInvite = true;
+      }
+
       if (!isAllowedEmail(email, allowedDomains)) {
-        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: `Email must belong to ${allowedDomains}.` });
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), email, name, error: `Email must end with @${allowedDomains.split(",")[0].trim()}.` });
       }
       if (password.length < 10) {
-        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: "Password must be at least 10 characters." });
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), inviteToken: inviteToken || undefined, email, name, error: "Password must be at least 10 characters." });
       }
-      if (this.env.TEAM_INVITE_CODE && !timingSafeEqual(inviteCode, this.env.TEAM_INVITE_CODE)) {
-        await recordLoginFailure(request, this.env.OAUTH_KV);
-        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: true, error: "Invalid team invite code." });
+      if (!verifiedByInvite) {
+        const existingUsersCount = await this.env.DB.prepare("SELECT COUNT(*) as c FROM users").first<{ c: number }>().catch(() => ({ c: 1 }));
+        const hasAnyUsers = Number(existingUsersCount?.c || 0) > 0;
+        if (this.env.TEAM_INVITE_CODE) {
+          if (!timingSafeEqual(inviteCode, this.env.TEAM_INVITE_CODE)) {
+            await recordLoginFailure(request, this.env.OAUTH_KV);
+            return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: true, email, name, error: "Invalid team invite code." });
+          }
+        } else if (hasAnyUsers) {
+          return renderSignupPage({
+            brand,
+            next: safeNext,
+            allowedDomains,
+            requireInvite: true,
+            email,
+            name,
+            error: "New accounts require an invite link from a Zenith admin so nobody can spoof a company email. Ask your admin on Pumble for your invite link.",
+          });
+        }
       }
       const existing = await getUserByEmail(this.env.DB, email);
       if (existing) {
-        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), error: "An account with this email already exists. Sign in instead." });
+        return renderSignupPage({ brand, next: safeNext, allowedDomains, requireInvite: Boolean(this.env.TEAM_INVITE_CODE), email, name, error: "An account with this email already exists. Sign in instead." });
       }
-      const role = isAdminEmail(email, this.env.ADMIN_EMAILS) ? "admin" : "member";
+      if (inviteToken) await this.env.OAUTH_KV.delete(`invite:${inviteToken}`).catch(() => {});
+      const role = verifiedByInvite ? invitedRole : isAdminEmail(email, this.env.ADMIN_EMAILS) ? "admin" : "member";
       const user = await createUser(this.env.DB, { email, name, password, role });
-      this.ctx.waitUntil(logAudit(this.env.DB, user.email, "auth", "user_signup", true, 0, { role }));
-      const cookie = await createSessionCookie(this.env, user.id);
+      this.ctx.waitUntil(logAudit(this.env.DB, user.email, "auth", "user_signup", true, 0, { role, verifiedByInvite }));
+      const cookie = await createSessionCookie(this.env, user.id, user.sessionVersion);
       return new Response(null, { status: 302, headers: { Location: safeNext, "Set-Cookie": cookie } });
     }
 
@@ -398,12 +470,12 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (!ok || !user) {
         await recordLoginFailure(request, this.env.OAUTH_KV);
         this.ctx.waitUntil(logAudit(this.env.DB, email || "anonymous", "auth", "user_login", false, 0));
-        return renderLoginPage({ brand, next: safeNext, allowedDomains, error: "Invalid email or password." });
+        return renderLoginPage({ brand, next: safeNext, allowedDomains, email, error: "Invalid email or password." });
       }
       await clearLoginFailures(request, this.env.OAUTH_KV);
       await touchUserLogin(this.env.DB, user.id);
       this.ctx.waitUntil(logAudit(this.env.DB, user.email, "auth", "user_login", true, 0));
-      const cookie = await createSessionCookie(this.env, user.id);
+      const cookie = await createSessionCookie(this.env, user.id, user.sessionVersion);
       return new Response(null, { status: 302, headers: { Location: safeNext, "Set-Cookie": cookie } });
     }
 
@@ -439,7 +511,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return renderConsentPage({
         brand,
         mcpUrl: this.env.MCP_SERVER_URL,
-        userEmail: user.email,
+        user,
         handle: tx.handle,
         clientName: desc.clientName || authRequest.clientId,
         redirectHost,
@@ -459,17 +531,25 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         const denied = await oauth.denyConsent(request, handle);
         return new Response(null, { status: 302, headers: { Location: denied.redirectTo } });
       }
+      const accessMode = String(form.get("accessMode") || "custom");
       const selectedScopes = form.getAll("scope").map(String).filter((s) => (ALL_SCOPES as readonly string[]).includes(s));
-      const grantedScopes = selectedScopes.length ? selectedScopes : ["mcp:full"];
+      let grantedScopes: string[];
+      if (accessMode === "full") {
+        grantedScopes = [...ALL_SCOPES];
+      } else if (accessMode === "readonly") {
+        grantedScopes = ["mcp:read", "pumble:read", "monday:read", "wp:read", "cms:read", "amare:read", "checkout:read"];
+      } else {
+        grantedScopes = selectedScopes.length ? selectedScopes : ["mcp:read"];
+      }
       const approved = await oauth.approveConsent(request, handle);
       const { redirectTo } = await oauth.completeAuthorization({
         request: approved.request,
         userId: user.id,
         metadata: { approvedAt: new Date().toISOString(), clientId: approved.request.clientId, email: user.email },
         scope: grantedScopes,
-        props: { userId: user.id, email: user.email, role: user.role, scopes: grantedScopes },
+        props: { userId: user.id, email: user.email, role: user.role, scopes: grantedScopes, sessionVersion: user.sessionVersion },
       });
-      await logAudit(this.env.DB, user.email, "auth", "oauth_consent_approve", true, 0, { clientId: approved.request.clientId });
+      await logAudit(this.env.DB, user.email, "auth", "oauth_consent_approve", true, 0, { clientId: approved.request.clientId, accessMode, scopesCount: grantedScopes.length });
       return new Response(null, { status: 302, headers: { Location: redirectTo } });
     }
 
@@ -510,35 +590,14 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const label = String(form.get("label") || "agent-cli").trim();
       const minted = await mintUserApiToken(this.env.DB, user.id, label);
       await logAudit(this.env.DB, user.email, "auth", "token_create", true, 0, { label, prefix: minted.prefix });
-      const [vault, tokens] = await Promise.all([
-        listVaultSummaries(this.env.DB, user.id),
-        listUserApiTokens(this.env.DB, user.id),
-      ]);
-      const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
-      const importCode = randomToken(18);
+      // Post-Redirect-Get with a 60s 1-time KV reveal nonce so refresh never double-mints a token
+      const revealNonce = randomToken(18);
       await this.env.OAUTH_KV.put(
-        `session:import:${importCode}`,
-        JSON.stringify({ userId: user.id, email: user.email, scope: "personal" }),
-        { expirationTtl: 600 },
-      ).catch(() => {});
-      return renderConnectionsPage({
-        brand,
-        issuer: this.env.ISSUER,
-        mcpUrl: this.env.MCP_SERVER_URL,
-        wpUrl: this.env.WORDPRESS_BASE_URL || "https://lp.tryzenith.ph",
-        cmsUrl: this.env.ZENITH_CMS_URL || "https://promo.tryzenith.ph",
-        awUrl: awBase,
-        checkoutUrl: this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph",
-        pumbleWorkspaceId: this.env.PUMBLE_WORKSPACE_ID || "",
-        user,
-        editingScope: "personal",
-        vault,
-        tokens,
-        teamUsers,
-        googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
-        importCode,
-        newToken: minted.token,
-      });
+        `reveal:${user.id}:${revealNonce}`,
+        JSON.stringify({ kind: "token", label: minted.label, value: minted.token }),
+        { expirationTtl: 90 },
+      );
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&reveal=${revealNonce}`, 302);
     }
 
     if (url.pathname === "/tokens/revoke" && request.method === "POST") {
@@ -555,7 +614,14 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
     if ((url.pathname === "/" || url.pathname === "/connections") && request.method === "GET") {
       const user = await getSignedInUser(request, this.env);
       if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
-      const reqScope = url.searchParams.get("scope") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const rawScope = url.searchParams.get("scope") || "personal";
+      const reqTab: "personal" | "workspace" | "team" =
+        user.role === "admin" && rawScope === "workspace"
+          ? "workspace"
+          : user.role === "admin" && rawScope === "team"
+            ? "team"
+            : "personal";
+      const reqScope: "personal" | "workspace" = reqTab === "workspace" ? "workspace" : "personal";
       const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
       const [vault, tokens, syncStates] = await Promise.all([
         listVaultSummaries(this.env.DB, targetUserId),
@@ -563,13 +629,31 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         listAllSyncStates(this.env.DB).catch(() => []),
       ]);
       const teamUsers = user.role === "admin" ? await listAllUsers(this.env.DB) : undefined;
-      // Mint a fresh 10-minute one-time import code so the user can 1-click sync Pumble from their browser tab without DevTools or owner perms
-      const importCode = randomToken(18);
-      await this.env.OAUTH_KV.put(
-        `session:import:${importCode}`,
-        JSON.stringify({ userId: user.id, email: user.email, scope: reqScope }),
-        { expirationTtl: 600 },
-      ).catch(() => {});
+      // Mint separate 10-minute 1-time import codes for Pumble and Monday so syncing one does not invalidate the other
+      const pumbleImportCode = randomToken(18);
+      const mondayImportCode = randomToken(18);
+      await Promise.all([
+        this.env.OAUTH_KV.put(
+          `session:import:${pumbleImportCode}`,
+          JSON.stringify({ userId: user.id, email: user.email, scope: reqScope, service: "pumble" }),
+          { expirationTtl: 600 },
+        ).catch(() => {}),
+        this.env.OAUTH_KV.put(
+          `session:import:${mondayImportCode}`,
+          JSON.stringify({ userId: user.id, email: user.email, scope: reqScope, service: "monday" }),
+          { expirationTtl: 600 },
+        ).catch(() => {}),
+      ]);
+      // Consume 1-time reveal payload (new PAT, admin password reset link, or admin team invite link)
+      const revealNonce = url.searchParams.get("reveal") || "";
+      let revealItem: { kind: "token" | "reset_link" | "invite_link"; label: string; value: string } | undefined;
+      if (revealNonce) {
+        const rawReveal = await this.env.OAUTH_KV.get(`reveal:${user.id}:${revealNonce}`);
+        if (rawReveal) {
+          await this.env.OAUTH_KV.delete(`reveal:${user.id}:${revealNonce}`).catch(() => {});
+          try { revealItem = JSON.parse(rawReveal) as { kind: "token" | "reset_link" | "invite_link"; label: string; value: string }; } catch {}
+        }
+      }
       return renderConnectionsPage({
         brand,
         issuer: this.env.ISSUER,
@@ -580,16 +664,39 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         checkoutUrl: this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph",
         pumbleWorkspaceId: this.env.PUMBLE_WORKSPACE_ID || "",
         user,
+        activeTab: reqTab,
         editingScope: reqScope,
         vault,
         tokens,
         teamUsers,
         syncStates,
         googleOAuthReady: Boolean(this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET),
-        importCode,
+        pumbleImportCode,
+        mondayImportCode,
+        smsPending: url.searchParams.get("sms") === "sent",
+        revealItem,
         flash: url.searchParams.get("flash") || undefined,
         error: url.searchParams.get("error") || undefined,
       });
+    }
+
+    // Disconnect a saved credential from the active vault scope
+    if (url.pathname === "/connections/disconnect" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/connections`, 302);
+      const form = await request.formData();
+      const reqScope = String(form.get("vaultScope") || "personal") === "workspace" && user.role === "admin" ? "workspace" : "personal";
+      const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
+      const service = String(form.get("service") || "") as ServiceId;
+      if (service) {
+        await deleteCredential(this.env.DB, service, targetUserId);
+        if (service === "amare_work_web") {
+          await deleteCredential(this.env.DB, "amare_work_oauth", targetUserId).catch(() => {});
+        }
+        await logAudit(this.env.DB, user.email, service, "portal_disconnect_credential", true, 0, { scope: reqScope });
+      }
+      const label = SERVICE_LABELS[service] || service;
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Disconnected ${label}`)}`, 302);
     }
 
     // Live 1-click Test Connection per service right from /connections
@@ -615,7 +722,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         } else if (service === "amare_work_web") {
           const aw = new AmareWorkConnector(this.env.DB, this.env.VAULT_KEY, awBase, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
           const st = await aw.status(false);
-          if (!st.webAlive) throw new Error("Web session expired — send a fresh SMS code");
+          if (!st.webAlive) throw new Error("Web session expired, send a fresh SMS code");
           summary = `Amare Work live as ${(st.me as { user?: { name?: string } } | null)?.user?.name || user.email}`;
         } else if (service === "monday") {
           const mon = new MondayConnector(this.env.DB, this.env.VAULT_KEY, this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
@@ -640,6 +747,11 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           const gd = new GoogleDirectConnector(this.env.DB, this.env.VAULT_KEY, this.env.GOOGLE_CLIENT_ID, this.env.GOOGLE_CLIENT_SECRET, targetUserId, this.env.ISSUER);
           const prof = await gd.getProfile();
           summary = `Google Workspace live as ${prof.emailAddress}`;
+        } else if (service === "checkout") {
+          const chk = new CheckoutConnector(this.env.DB, this.env.VAULT_KEY, this.env.BROWSER, this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph", "zenith", targetUserId, this.env.ISSUER);
+          const st = await chk.status();
+          if (!st.configured) throw new Error("No Checkout Admin credentials saved");
+          summary = `Amare Checkout ready (${st.snapshots.length > 0 ? `${st.snapshots.length} snapshots live` : "credentials stored"})`;
         } else if (service === "github_amare") {
           const gh = new GitHubAmareConnector(this.env.DB, this.env.VAULT_KEY, targetUserId);
           const st = await gh.status();
@@ -653,11 +765,42 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await logAudit(this.env.DB, user.email, service, "portal_test_connection", false, 0, { scope: reqScope, error: msg });
-        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Test failed (${service}): ${msg}`)}`, 302);
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`Test failed (${SERVICE_LABELS[service] || service}): ${msg}`)}`, 302);
       }
     }
 
-    // Admin 1-time password reset link generator (30-min TTL, no email server needed)
+    // Admin 1-time invite link generator (7-day TTL, proves teammate email ownership without an SMTP server)
+    if (url.pathname === "/admin/users/invite-link" && request.method === "POST") {
+      const user = await getSignedInUser(request, this.env);
+      if (!user || user.role !== "admin") return new Response("Forbidden", { status: 403 });
+      const form = await request.formData();
+      const email = normalizeEmail(String(form.get("email") || ""));
+      const role = String(form.get("role") || "member") === "admin" ? "admin" : "member";
+      if (!isAllowedEmail(email, allowedDomains)) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=team&error=${encodeURIComponent(`Invite email must belong to ${allowedDomains}`)}`, 302);
+      }
+      const existing = await getUserByEmail(this.env.DB, email);
+      if (existing) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=team&error=${encodeURIComponent(`${email} already has an account`)}`, 302);
+      }
+      const invToken = randomToken(24);
+      await this.env.OAUTH_KV.put(
+        `invite:${invToken}`,
+        JSON.stringify({ email, role, invitedBy: user.email }),
+        { expirationTtl: 7 * 86400 },
+      );
+      const link = `${this.env.ISSUER}/signup?invite=${invToken}`;
+      const revealNonce = randomToken(18);
+      await this.env.OAUTH_KV.put(
+        `reveal:${user.id}:${revealNonce}`,
+        JSON.stringify({ kind: "invite_link", label: `7-day invite link for ${email}`, value: link }),
+        { expirationTtl: 120 },
+      );
+      await logAudit(this.env.DB, user.email, "auth", "admin_mint_invite_link", true, 0, { email, role });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=team&reveal=${revealNonce}`, 302);
+    }
+
+    // Admin 1-time password reset link generator (30-min TTL, delivered via 1-time KV reveal box instead of URL query string)
     if (url.pathname === "/admin/users/reset-link" && request.method === "POST") {
       const user = await getSignedInUser(request, this.env);
       if (!user || user.role !== "admin") return new Response("Forbidden", { status: 403 });
@@ -665,17 +808,24 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const targetUserId = String(form.get("targetUserId") || "").trim();
       const target = targetUserId ? await getUserById(this.env.DB, targetUserId) : null;
       if (!target) {
-        return Response.redirect(`${this.env.ISSUER}/connections?error=${encodeURIComponent("User not found")}`, 302);
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=team&error=${encodeURIComponent("User not found")}`, 302);
       }
       const resetToken = randomToken(24);
+      const expiresAt = new Date(Date.now() + 1800_000).toISOString();
       await this.env.OAUTH_KV.put(
         `pwreset:${resetToken}`,
-        JSON.stringify({ userId: target.id, email: target.email }),
+        JSON.stringify({ userId: target.id, email: target.email, expiresAt }),
         { expirationTtl: 1800 },
       );
       const link = `${this.env.ISSUER}/reset-password?token=${resetToken}`;
+      const revealNonce = randomToken(18);
+      await this.env.OAUTH_KV.put(
+        `reveal:${user.id}:${revealNonce}`,
+        JSON.stringify({ kind: "reset_link", label: `30-min reset link for ${target.email}`, value: link }),
+        { expirationTtl: 120 },
+      );
       await logAudit(this.env.DB, user.email, "auth", "admin_mint_reset_link", true, 0, { targetEmail: target.email });
-      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent(`30-min reset link for ${target.email}: ${link}`)}`, 302);
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=team&reveal=${revealNonce}`, 302);
     }
 
     // Hosted Monday direct browser login (email + password -> Cloudflare Browser Run captures + verifies session cookie; zero owner API perms needed)
@@ -889,7 +1039,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         });
         await logAudit(this.env.DB, user.email, "auth", "admin_update_user", true, 0, { targetUserId, role: roleRaw || undefined, status: statusRaw || undefined });
       }
-      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent("Updated team member access")}`, 302);
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=team&flash=${encodeURIComponent("Updated team member access")}`, 302);
     }
 
     // Official Direct Google OAuth 2.0 (Gmail + Google Drive + Docs + Sheets, zero third-party middleware)
@@ -957,6 +1107,17 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       }
       const tok = (await tokRes.json()) as { access_token: string; refresh_token?: string; expires_in?: number; scope?: string };
       const expMs = Date.now() + (tok.expires_in ?? 3600) * 1000;
+      // Verify actual Google account email from Gmail profile before saving
+      let verifiedEmail = pending.email;
+      try {
+        const profRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
+          headers: { Authorization: `Bearer ${tok.access_token}`, Accept: "application/json" },
+        });
+        if (profRes.ok) {
+          const prof = (await profRes.json()) as { emailAddress?: string };
+          if (prof.emailAddress) verifiedEmail = prof.emailAddress;
+        }
+      } catch {}
       await putCredential(
         this.env.DB,
         this.env.VAULT_KEY,
@@ -966,15 +1127,15 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           access_token: tok.access_token,
           refresh_token: tok.refresh_token,
           expires_at_ms: expMs,
-          email: pending.email,
+          email: verifiedEmail,
           scope: tok.scope,
         },
-        { email: pending.email, connectedAt: new Date().toISOString() },
+        { email: verifiedEmail, connectedAt: new Date().toISOString() },
         new Date(expMs).toISOString(),
         pending.userId,
       );
-      await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0);
-      return Response.redirect(`${this.env.ISSUER}/connections?flash=${encodeURIComponent(`Connected Google Workspace (Gmail & Drive) for ${pending.email}`)}`, 302);
+      await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail });
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace as ${verifiedEmail}`)}`, 302);
     }
 
     if (url.pathname === "/connections/save" && request.method === "POST") {
@@ -1030,7 +1191,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         }, { username }, null, targetUserId);
       }
       await logAudit(this.env.DB, user.email, service, "portal_save_credential", true, 0, { scope: reqScope });
-      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Saved ${service} (${reqScope})`)}`, 302);
+      const friendly = SERVICE_LABELS[service] || service;
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Saved ${friendly}`)}`, 302);
     }
 
     // Per-user Amare Work 1-click SMS login + headless OAuth renewal
@@ -1069,7 +1231,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         JSON.stringify({ cookieHeader: m2.header, email, password, targetUserId }),
         { expirationTtl: 600 },
       );
-      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent("SMS code sent. Enter the 6-digit code below.")}`, 302);
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&sms=sent&flash=${encodeURIComponent("SMS code sent. Enter the 6-digit code below.")}`, 302);
     }
 
     if (url.pathname === "/connect/amare-work/sms-verify" && request.method === "POST") {

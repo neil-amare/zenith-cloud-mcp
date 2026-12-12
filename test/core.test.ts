@@ -1190,5 +1190,99 @@ describe("accuracy & completeness fixes", () => {
     const second = await resolveCredentialForActor<{ username: string }>(fake.db, key, "wordpress", "usr_alice", "read");
     expect(second?.data.username).toBe("v2");
   });
+
+  it("enforces read-only OAuth scopes on write tools and blocks cross-user private R2 artifact reads", async () => {
+    const { handleMcpRequest, resetMcpHandlerCaches } = await import("../src/mcp/handler.js");
+    resetMcpHandlerCaches();
+    const fake = createFakeDb();
+    const env = {
+      AUTH_SERVER_URL: "https://zenith-auth.zeian.cc",
+      MCP_SERVER_URL: "https://zenith-mcp.zeian.cc/mcp",
+      WORDPRESS_BASE_URL: "https://lp.tryzenith.ph",
+      ZENITH_CMS_URL: "https://promo.tryzenith.ph/_emdash/api/mcp",
+      AMARE_WORK_BASE_URL: "https://work.amaregroup.ph",
+      AMARE_CHECKOUT_URL: "https://app.amaregroup.ph",
+      AMARE_CHECKOUT_BRAND: "zenith",
+      MONDAY_BASE_URL: "https://tryzenith.monday.com",
+      PUMBLE_API_BASE_URL: "https://api-ga.pumble.com",
+      DB: fake.db,
+      ARTIFACTS: {
+        list: async () => ({ objects: [], truncated: false }),
+        get: async (k: string) => ({ size: 12, text: async () => `secret:${k}` }),
+        put: async () => null,
+      } as unknown as R2Bucket,
+      VAULT_KEY: "test-master-vault-key-32-chars!!",
+    };
+    const readOnlyActor = {
+      userId: "usr_bob",
+      actor: "bob@amaregroup.ph",
+      email: "bob@amaregroup.ph",
+      role: "member" as const,
+      scopes: ["mcp:read"],
+    };
+    // Write tool must be blocked for read-only OAuth grant
+    const writeRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenith_sync_run", arguments: {} } }),
+      }),
+      env,
+      readOnlyActor,
+    );
+    const writeBody = (await writeRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(writeBody.result.isError).toBe(true);
+    expect(writeBody.result.content[0].text).toContain("read-only");
+
+    // Cross-user private artifact read must be blocked
+    const artRes = await handleMcpRequest(
+      new Request("https://zenith-mcp.zeian.cc/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "gateway_artifact_get", arguments: { key: "users/usr_alice/digests/private.json" } },
+        }),
+      }),
+      env,
+      readOnlyActor,
+    );
+    const artBody = (await artRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(artBody.result.isError).toBe(true);
+    expect(artBody.result.content[0].text).toContain("Forbidden");
+  });
+
+  it("renders syntactically valid Pumble and Monday bookmarklet scripts with distinct codes and zero em dashes", async () => {
+    const { renderConnectionsPage } = await import("../src/auth/html.js");
+    const res = renderConnectionsPage({
+      brand: "Zenith",
+      issuer: "https://zenith-auth.zeian.cc",
+      mcpUrl: "https://zenith-mcp.zeian.cc/mcp",
+      wpUrl: "https://lp.tryzenith.ph",
+      cmsUrl: "https://promo.tryzenith.ph",
+      awUrl: "https://work.amaregroup.ph",
+      checkoutUrl: "https://app.amaregroup.ph",
+      user: { id: "usr_test", email: "neil.d@amaregroup.ph", name: "Neil", role: "admin", status: "active", sessionVersion: 1, createdAt: "2026-12-12T00:00:00Z", lastLoginAt: null },
+      activeTab: "personal",
+      editingScope: "personal",
+      vault: [],
+      tokens: [],
+      googleOAuthReady: false,
+      pumbleImportCode: "pum_code_123",
+      mondayImportCode: "mon_code_456",
+    });
+    const html = await res.text();
+    expect(html).not.toMatch(/[\u2014\u2013]/);
+    expect(html).not.toContain("__workspace__");
+    const hrefs = [...html.matchAll(/href="(javascript:[^"]+)"/g)].map((m) => decodeURIComponent(m[1].slice("javascript:".length)));
+    expect(hrefs.length).toBe(2);
+    for (const js of hrefs) {
+      expect(() => new Function(js)).not.toThrow();
+    }
+    expect(hrefs.some((s) => s.includes("pum_code_123"))).toBe(true);
+    expect(hrefs.some((s) => s.includes("mon_code_456"))).toBe(true);
+  });
 });
 

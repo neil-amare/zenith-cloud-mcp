@@ -5,7 +5,7 @@ import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.
 import { sha256Hex, timingSafeEqual } from "../shared/crypto.js";
 import { listAllSyncStates, rebuildFtsFromStore, updateSyncState } from "../shared/intelligence.js";
 import { attachPhTimestamps, formatPhDateStamp } from "../shared/timePh.js";
-import { listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
+import { getUserById, listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
 import {
   rebuildCloudDigest,
   runSyncSources,
@@ -30,6 +30,7 @@ export interface AuthProps {
   email?: string;
   role?: "admin" | "member";
   scopes: string[];
+  sessionVersion?: number;
 }
 
 export interface McpEnv extends GatewayDepsEnv {
@@ -167,11 +168,21 @@ function createResourceServer(env: McpEnv) {
       const cacheKey = await sha256Hex(`${resource}:${token}`);
       const nowMs = Date.now();
       const hit = tokenVerifyCache.get(cacheKey);
-      if (hit && hit.expiresAtMs > nowMs) return hit.result;
-      const result = await e.AUTH_SERVER.validateToken(resource, token);
+      const result = hit && hit.expiresAtMs > nowMs
+        ? hit.result
+        : await e.AUTH_SERVER.validateToken(resource, token);
       if (result) {
+        const uid = (result.props as AuthProps | undefined)?.userId || result.userId;
+        if (uid && uid !== WORKSPACE_USER_ID) {
+          const u = await getUserById(e.DB, uid).catch(() => null);
+          const tokenSv = (result.props as AuthProps | undefined)?.sessionVersion;
+          if (!u || u.status !== "active" || (typeof tokenSv === "number" && u.sessionVersion !== tokenSv)) {
+            tokenVerifyCache.delete(cacheKey);
+            return null;
+          }
+        }
         if (tokenVerifyCache.size > 256) tokenVerifyCache.clear();
-        tokenVerifyCache.set(cacheKey, { expiresAtMs: nowMs + TOKEN_VERIFY_TTL_MS, result });
+        tokenVerifyCache.set(cacheKey, { expiresAtMs: nowMs + 15_000, result });
       }
       return result;
     },
@@ -180,10 +191,11 @@ function createResourceServer(env: McpEnv) {
         const userId = ctx.props?.userId || ctx.auth.userId || WORKSPACE_USER_ID;
         const email = ctx.props?.email;
         const role = ctx.props?.role || "member";
+        const scopes = Array.isArray(ctx.props?.scopes) ? ctx.props.scopes : ctx.auth.scope;
         return handleMcpRequest(
           request,
           e,
-          { userId, actor: email || userId, email, role },
+          { userId, actor: email || userId, email, role, scopes },
           (p) => ctx.waitUntil(p),
         );
       },
@@ -343,7 +355,13 @@ export default {
     // Per-user private background sync (strictly scoped by owner_user_id so no cross-user data leaks)
     if (runChat) {
       const amareUsers = await listActiveUsersWithService(env.DB, ["amare_work_web", "amare_work_oauth"]).catch(() => []);
-      for (const u of amareUsers.slice(0, 15)) {
+      const batchSize = 15;
+      const tickBucket = Math.floor(now.getTime() / (5 * 60_000));
+      const startIdx = amareUsers.length > batchSize ? (tickBucket * batchSize) % amareUsers.length : 0;
+      const amareBatch = amareUsers.length <= batchSize
+        ? amareUsers
+        : [...amareUsers.slice(startIdx), ...amareUsers.slice(0, startIdx)].slice(0, batchSize);
+      for (const u of amareBatch) {
         const userDeps = createEngineDeps(env, u.id);
         const uRes = await runSyncSources(userDeps, ["amare"], { refreshLive: true, useLease: true }).catch(() => ({} as Record<string, Record<string, unknown>>));
         // Check 30-day Amare Work SMS deadline alert for this user (0..3 days remaining)
@@ -375,7 +393,13 @@ export default {
 
     if (runHourly) {
       const googleUsers = await listActiveUsersWithService(env.DB, ["google_workspace"]).catch(() => []);
-      for (const u of googleUsers.slice(0, 15)) {
+      const batchSize = 15;
+      const hourBucket = Math.floor(now.getTime() / (30 * 60_000));
+      const startIdx = googleUsers.length > batchSize ? (hourBucket * batchSize) % googleUsers.length : 0;
+      const googleBatch = googleUsers.length <= batchSize
+        ? googleUsers
+        : [...googleUsers.slice(startIdx), ...googleUsers.slice(0, startIdx)].slice(0, batchSize);
+      for (const u of googleBatch) {
         const userDeps = createEngineDeps(env, u.id);
         await runSyncSources(userDeps, ["gmail", "drive"], { refreshLive: true, useLease: true }).catch(() => {});
       }

@@ -30,6 +30,7 @@ export interface ActorContext {
   actor: string;
   email?: string;
   role: "admin" | "member";
+  scopes?: string[];
 }
 
 export interface GatewayDepsEnv {
@@ -407,15 +408,26 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
     beforeId: z.number().int().positive().optional(),
   }, async ({ limit, beforeId }) => {
     const cap = limit ?? 30;
-    const rows = beforeId
-      ? await env.DB
-          .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT ?2")
-          .bind(beforeId, cap + 1)
-          .all<{ id: number }>()
-      : await env.DB
-          .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log ORDER BY id DESC LIMIT ?1")
-          .bind(cap + 1)
-          .all<{ id: number }>();
+    const isAdmin = ctxActor.role === "admin";
+    const rows = isAdmin
+      ? (beforeId
+          ? await env.DB
+              .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT ?2")
+              .bind(beforeId, cap + 1)
+              .all<{ id: number }>()
+          : await env.DB
+              .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log ORDER BY id DESC LIMIT ?1")
+              .bind(cap + 1)
+              .all<{ id: number }>())
+      : (beforeId
+          ? await env.DB
+              .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log WHERE actor = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3")
+              .bind(ctxActor.actor, beforeId, cap + 1)
+              .all<{ id: number }>()
+          : await env.DB
+              .prepare("SELECT id, ts, actor, service, action, ok, duration_ms FROM audit_log WHERE actor = ?1 ORDER BY id DESC LIMIT ?2")
+              .bind(ctxActor.actor, cap + 1)
+              .all<{ id: number }>());
     const truncated = rows.results.length > cap;
     const events = truncated ? rows.results.slice(0, cap) : rows.results;
     const nextBeforeId = truncated ? events[events.length - 1]?.id ?? null : null;
@@ -427,9 +439,17 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.string().optional(),
   }, async ({ prefix, limit, cursor }) => {
-    const listed = await env.ARTIFACTS.list({ prefix: prefix || "digests/", limit: limit ?? 30, ...(cursor ? { cursor } : {}) });
+    const requestedPrefix = prefix || "digests/";
+    // Never let a user list another user's private artifact folder
+    if (requestedPrefix.startsWith("users/") && !requestedPrefix.startsWith(`users/${ctxActor.userId}/`) && ctxActor.role !== "admin") {
+      return { objects: [], truncated: false, nextCursor: null, error: "Forbidden prefix" };
+    }
+    const listed = await env.ARTIFACTS.list({ prefix: requestedPrefix, limit: limit ?? 30, ...(cursor ? { cursor } : {}) });
+    const visible = listed.objects.filter(
+      (o) => !o.key.startsWith("users/") || o.key.startsWith(`users/${ctxActor.userId}/`),
+    );
     return {
-      objects: listed.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
+      objects: visible.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
       truncated: listed.truncated,
       nextCursor: listed.truncated ? listed.cursor : null,
     };
@@ -439,6 +459,9 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
     key: z.string(),
     maxChars: z.number().int().optional(),
   }, async ({ key, maxChars }) => {
+    if (key.startsWith("users/") && !key.startsWith(`users/${ctxActor.userId}/`) && ctxActor.role !== "admin") {
+      throw new Error("Forbidden: cannot read another teammate's private sync artifact");
+    }
     const obj = await env.ARTIFACTS.get(key);
     if (!obj) return { found: false, key };
     const text = await obj.text();
@@ -456,12 +479,16 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
     const picked: SyncSourceName[] = sources?.length ? sources : [...ALL_SYNC_SOURCES];
     const kw = keyword || "zenith";
     const results = await runSyncSources(deps, picked, { keyword: kw, refreshLive: refreshLive !== false, maxGmailPages, useLease: true });
+    const hasPrivateSources = picked.some((s) => s === "gmail" || s === "drive" || s === "amare");
+    const isPersonalRun = ctxActor.userId !== WORKSPACE_USER_ID && hasPrivateSources;
     const digest = await rebuildCloudDigest(deps, 24);
     const ranAt = new Date().toISOString();
     const allComplete = picked.every((s) => results[s]?.status === "complete");
     const isFull = picked.length === ALL_SYNC_SOURCES.length && allComplete;
     const scopeTag = isFull ? "" : `-${picked.slice(0, 3).join("-")}${allComplete ? "" : "-partial"}`;
-    const jsonKey = `digests/${ranAt.replace(/[:.]/g, "-")}${scopeTag}.json`;
+    // Store private runs under users/<userId>/digests/... so personal Gmail/Drive/Amare data never lands in shared digests/
+    const keyPrefix = isPersonalRun ? `users/${ctxActor.userId}/digests` : "digests";
+    const jsonKey = `${keyPrefix}/${ranAt.replace(/[:.]/g, "-")}${scopeTag}.json`;
     await env.ARTIFACTS.put(jsonKey, JSON.stringify({ ranAt, keyword: kw, sources: picked, results }, null, 2));
     if (env.CACHE_KV) {
       await env.CACHE_KV.put("search:version", String(Date.now())).catch(() => {});
@@ -473,6 +500,7 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
       ranAt,
       keyword: kw,
       scoped: !isFull,
+      privateArtifact: isPersonalRun,
       artifactKey: jsonKey,
       markdownKey: digest.markdownKey,
       dailyKey: digest.dailyKey,
@@ -600,6 +628,30 @@ async function dispatchSingleRpc(
         id: rpc.id,
         error: { code: -32602, message: `Unknown tool: ${toolName}` },
       });
+    }
+    // Enforce OAuth read-only consent when the client explicitly opted into read-only scopes
+    if (!entry.readOnly && Array.isArray(ctxActor.scopes) && ctxActor.scopes.length > 0) {
+      const scopes = new Set(ctxActor.scopes);
+      const allowsWrite =
+        scopes.has("mcp:full") ||
+        scopes.has("mcp:write") ||
+        scopes.has(`${entry.service}:write`) ||
+        scopes.has(`${entry.service}:full`) ||
+        (entry.service === "wordpress" && scopes.has("wp:write")) ||
+        (entry.service === "zenith_cms" && scopes.has("cms:write")) ||
+        (entry.service === "amare_work" && scopes.has("amare:write")) ||
+        (entry.service === "browser" && scopes.has("browser:full")) ||
+        (entry.service === "composio" && scopes.has("composio:full"));
+      if (!allowsWrite) {
+        return JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{ type: "text", text: `Error (${toolName}): This OAuth connection was granted read-only access. Re-authorize with Full access to run write tools.` }],
+            isError: true,
+          },
+        });
+      }
     }
     const rawArgs = (rpc.params?.arguments && typeof rpc.params.arguments === "object") ? (rpc.params.arguments as Record<string, unknown>) : {};
     const nowPre = Date.now();

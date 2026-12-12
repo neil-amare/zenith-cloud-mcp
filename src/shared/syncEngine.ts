@@ -74,6 +74,11 @@ export interface SyncEngineDeps {
 
 const OVERLAP_MS = 15 * 60_000;
 
+function scopedSyncStateKey(base: "amare" | "gmail" | "drive", ownerUserId?: string): string {
+  const uid = ownerUserId || WORKSPACE_USER_ID;
+  return uid === WORKSPACE_USER_ID ? base : `${base}:${uid}`;
+}
+
 function formatManila(ts: number | string | null | undefined): string {
   return formatPhTime(ts) || "-";
 }
@@ -314,8 +319,10 @@ export async function syncPumbleSource(deps: SyncEngineDeps, refreshLive = true)
 }
 
 export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) {
+  const amareStateKey = scopedSyncStateKey("amare", deps.ownerUserId);
   const prevRow = await deps.db
-    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = 'amare'")
+    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
+    .bind(amareStateKey)
     .first<{ cursor_meta_json: string | null }>();
   const prevMeta = safeJsonParse<{ newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
   const rawPrevMs = prevMeta.newestAt ? Date.parse(prevMeta.newestAt) : 0;
@@ -387,10 +394,11 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
       asks.map((a) => ({ ...a, ownerUserId: deps.ownerUserId || WORKSPACE_USER_ID })),
     ).catch(() => {});
   }
-  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs).catch(() => 0);
+  const amareOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
+  const autoCleared = await autoDetectClearedAsks(deps.db, askInputs, amareOwnerUid).catch(() => 0);
 
   if (refreshLive) {
-    await updateSyncState(deps.db, "amare", {
+    await updateSyncState(deps.db, scopedSyncStateKey("amare", amareOwnerUid), {
       status,
       newestAt,
       cursorMeta: {
@@ -575,8 +583,11 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
 }
 
 export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith", maxPages = 4, refreshLive = true) {
+  const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
+  const stateKey = scopedSyncStateKey("gmail", ownerUid);
   const prevRow = await deps.db
-    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = 'gmail'")
+    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
+    .bind(stateKey)
     .first<{ cursor_meta_json: string | null }>();
   const prevMeta = safeJsonParse<{ newestAt?: string; historyIds?: Record<string, string>; perAccountNewest?: Record<string, string>; pendingPageTokens?: Record<string, { token: string; query: string }> }>(prevRow?.cursor_meta_json, {}).value;
   const historyIds: Record<string, string> = { ...(prevMeta.historyIds || {}) };
@@ -593,7 +604,6 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
 
   // Prefer direct official Google OAuth when connected for this user (zero Composio dependency)
   if (deps.googleDirect && (await deps.googleDirect.isConnected().catch(() => false))) {
-    const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
     const now = new Date().toISOString();
     const safePrevIso = clampWatermarkIso(prevMeta.newestAt || null);
     const rawPrevMs = safePrevIso ? Date.parse(safePrevIso) : 0;
@@ -601,10 +611,22 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     const queryStr = `after:${Math.floor(anchorMs / 1000)} -category:promotions -category:social`;
     const prof = await deps.googleDirect.getProfile();
     const acctEmail = prof.emailAddress || ownerUid;
-    const page = await deps.googleDirect.fetchGmailMessages(queryStr, 40);
+    const allMsgs: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }> = [];
+    let pageToken: string | undefined;
+    let pagesFetched = 0;
+    let hitPageCap = false;
+    const pageCap = Math.min(Math.max(maxPages, 1), 6);
+    while (pagesFetched < pageCap) {
+      const page = await deps.googleDirect.fetchGmailMessages(queryStr, 50, pageToken);
+      pagesFetched++;
+      allMsgs.push(...page.messages);
+      if (!page.nextPageToken) break;
+      pageToken = page.nextPageToken;
+      if (pagesFetched >= pageCap) hitPageCap = true;
+    }
     const stmts: D1PreparedStatement[] = [];
     let newestAt = safePrevIso || "";
-    for (const m of page.messages) {
+    for (const m of allMsgs) {
       const next = maxIsoTimestamp(newestAt, m.ts);
       if (next) newestAt = next;
       stmts.push(
@@ -612,7 +634,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
           .prepare(
             `INSERT INTO gmail_messages (id, owner_user_id, thread_id, account_email, sender, subject, snippet, ts, labels_json, is_unread, captured_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
+             ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
           )
           .bind(m.id, ownerUid, m.threadId, acctEmail, m.sender, m.subject, m.snippet, m.ts, JSON.stringify(m.labels), m.isUnread ? 1 : 0, now),
       );
@@ -620,11 +642,11 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     for (let i = 0; i < stmts.length; i += 60) {
       await deps.db.batch(stmts.slice(i, i + 60));
     }
-    if (page.messages.length > 0) {
+    if (allMsgs.length > 0) {
       await upsertFtsDocs(
         deps.db,
-        page.messages.map((m) => ({
-          docKey: `gmail:${m.id}`,
+        allMsgs.map((m) => ({
+          docKey: `gmail:${ownerUid}:${m.id}`,
           ownerUserId: ownerUid,
           source: "gmail",
           refId: m.id,
@@ -638,7 +660,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     }
     const inserted = await recordChangeFeed(
       deps.db,
-      page.messages.map((m) => ({
+      allMsgs.map((m) => ({
         ts: m.ts,
         ownerUserId: ownerUid,
         source: "gmail",
@@ -648,29 +670,30 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
         actor: m.sender,
         title: m.subject,
         summary: m.snippet || m.subject,
-        dedupeKey: `gmail:${m.id}`,
+        dedupeKey: `gmail:${ownerUid}:${m.id}`,
       })),
     );
     if (prof.historyId) historyIds[acctEmail.toLowerCase()] = prof.historyId;
-    await updateSyncState(deps.db, "gmail", {
-      status: "complete",
+    const directStatus = hitPageCap ? ("partial" as const) : ("complete" as const);
+    await updateSyncState(deps.db, stateKey, {
+      status: directStatus,
       newestAt: newestAt || null,
       cursorMeta: { historyIds },
-      fetchedCount: page.messages.length,
-      pagesFetched: 1,
-      summary: { mode: "google_direct_oauth", query: queryStr, accountsChecked: 1, messagesMatched: page.messages.length, feedInserted: inserted },
-      lastError: null,
+      fetchedCount: allMsgs.length,
+      pagesFetched,
+      summary: { mode: "google_direct_oauth", query: queryStr, accountsChecked: 1, messagesMatched: allMsgs.length, feedInserted: inserted, hitPageCap },
+      lastError: hitPageCap ? "Gmail direct sync hit page cap" : null,
     });
     return {
-      status: "complete" as const,
+      status: directStatus,
       mode: "google_direct_oauth",
       query: queryStr,
       accountsChecked: 1,
-      messagesMatched: page.messages.length,
-      pagesFetched: 1,
+      messagesMatched: allMsgs.length,
+      pagesFetched,
       newestAt: newestAt || null,
       newCount: inserted,
-      newMessages: page.messages.slice(0, 20),
+      newMessages: allMsgs.slice(0, 20),
     };
   }
 
@@ -799,7 +822,6 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     }),
   );
 
-  const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
   const stmts: D1PreparedStatement[] = [];
   for (const m of collected) {
     stmts.push(
@@ -807,7 +829,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
         .prepare(
           `INSERT INTO gmail_messages (id, owner_user_id, thread_id, account_email, sender, subject, snippet, ts, labels_json, is_unread, captured_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-           ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
+           ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, labels_json = excluded.labels_json, is_unread = excluded.is_unread, captured_at = excluded.captured_at`,
         )
         .bind(m.id, ownerUid, m.threadId, m.accountEmail, m.sender, m.subject, m.snippet, m.ts, JSON.stringify(m.labels), m.isUnread ? 1 : 0, now),
     );
@@ -819,7 +841,7 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     await upsertFtsDocs(
       deps.db,
       collected.map((m) => ({
-        docKey: `gmail:${m.id}`,
+        docKey: `gmail:${ownerUid}:${m.id}`,
         ownerUserId: ownerUid,
         source: "gmail",
         refId: m.id,
@@ -843,12 +865,12 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
       actor: m.sender,
       title: m.subject,
       summary: m.snippet || m.subject,
-      dedupeKey: `gmail:${m.id}`,
+      dedupeKey: `gmail:${ownerUid}:${m.id}`,
     })),
   );
 
   const status = anyPartial ? "partial" : "complete";
-  await updateSyncState(deps.db, "gmail", {
+  await updateSyncState(deps.db, stateKey, {
     status,
     newestAt: newestAt || null,
     cursorMeta: { historyIds, perAccountNewest, pendingPageTokens },
@@ -873,8 +895,11 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
 }
 
 export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", refreshLive = true) {
+  const driveOwner = deps.ownerUserId || WORKSPACE_USER_ID;
+  const driveState = scopedSyncStateKey("drive", driveOwner);
   const prevRow = await deps.db
-    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = 'drive'")
+    .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
+    .bind(driveState)
     .first<{ cursor_meta_json: string | null }>();
   const prevMeta = safeJsonParse<{ changeTokens?: Record<string, string>; newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
   const changeTokens: Record<string, string> = { ...(prevMeta.changeTokens || {}) };
@@ -890,58 +915,81 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   // Prefer direct official Google OAuth for Drive when connected for this user
   if (deps.googleDirect && (await deps.googleDirect.isConnected().catch(() => false))) {
     const driveOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
+    const driveStateKey = scopedSyncStateKey("drive", driveOwnerUid);
     const now = new Date().toISOString();
     const tokKey = `direct:${driveOwnerUid}`;
     const existingTok = changeTokens[tokKey];
     const upserts: Array<{ id: string; accountEmail: string; name: string; mimeType: string; driveId: string | null; modifiedAt: string; webViewLink: string | null; trashed: boolean }> = [];
     const removedIds: Array<{ id: string; accountEmail: string; name: string; modifiedAt: string }> = [];
     let newestAt = normalizeIsoUtc(prevMeta.newestAt || null) || "";
+    let pagesFetched = 0;
+    let hitPageCap = false;
     const email = (await deps.googleDirect.getProfile().catch(() => ({ emailAddress: driveOwnerUid }))).emailAddress || driveOwnerUid;
     if (existingTok) {
-      const qs = new URLSearchParams({
-        pageToken: existingTok,
-        includeItemsFromAllDrives: "true",
-        supportsAllDrives: "true",
-        includeRemoved: "true",
-        pageSize: "200",
-        fields: "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,driveId,webViewLink,trashed))",
-      });
-      const resp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/changes?${qs}`)) as {
-        newStartPageToken?: string;
-        nextPageToken?: string;
-        changes?: Array<{ fileId?: string; removed?: boolean; file?: { id?: string; name?: string; mimeType?: string; modifiedTime?: string; driveId?: string; webViewLink?: string; trashed?: boolean } }>;
-      };
-      for (const ch of resp.changes || []) {
-        const f = ch.file;
-        const fileId = String(f?.id || ch.fileId || "");
-        if (!fileId) continue;
-        const mod = normalizeIsoUtc(f?.modifiedTime || null) || now;
-        if (mod > newestAt) newestAt = mod;
-        if (ch.removed || f?.trashed) {
-          removedIds.push({ id: fileId, accountEmail: email, name: String(f?.name || fileId), modifiedAt: mod });
-        } else if (f) {
-          upserts.push({ id: fileId, accountEmail: email, name: String(f.name || fileId), mimeType: String(f.mimeType || ""), driveId: f.driveId || null, modifiedAt: mod, webViewLink: f.webViewLink || null, trashed: false });
+      let curTok: string | undefined = existingTok;
+      for (let p = 0; p < 5 && curTok; p++) {
+        const qs = new URLSearchParams({
+          pageToken: curTok,
+          includeItemsFromAllDrives: "true",
+          supportsAllDrives: "true",
+          includeRemoved: "true",
+          pageSize: "500",
+          fields: "newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,mimeType,modifiedTime,driveId,webViewLink,trashed))",
+        });
+        const resp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/changes?${qs}`)) as {
+          newStartPageToken?: string;
+          nextPageToken?: string;
+          changes?: Array<{ fileId?: string; removed?: boolean; file?: { id?: string; name?: string; mimeType?: string; modifiedTime?: string; driveId?: string; webViewLink?: string; trashed?: boolean } }>;
+        };
+        pagesFetched++;
+        for (const ch of resp.changes || []) {
+          const f = ch.file;
+          const fileId = String(f?.id || ch.fileId || "");
+          if (!fileId) continue;
+          const mod = normalizeIsoUtc(f?.modifiedTime || null) || now;
+          if (mod > newestAt) newestAt = mod;
+          if (ch.removed || f?.trashed) {
+            removedIds.push({ id: fileId, accountEmail: email, name: String(f?.name || fileId), modifiedAt: mod });
+          } else if (f) {
+            upserts.push({ id: fileId, accountEmail: email, name: String(f.name || fileId), mimeType: String(f.mimeType || ""), driveId: f.driveId || null, modifiedAt: mod, webViewLink: f.webViewLink || null, trashed: false });
+          }
+        }
+        if (resp.newStartPageToken) {
+          changeTokens[tokKey] = resp.newStartPageToken;
+          curTok = undefined;
+          break;
+        }
+        if (resp.nextPageToken) {
+          changeTokens[tokKey] = resp.nextPageToken;
+          curTok = resp.nextPageToken;
+          if (p === 4) hitPageCap = true;
+        } else {
+          curTok = undefined;
         }
       }
-      if (resp.newStartPageToken) changeTokens[tokKey] = resp.newStartPageToken;
-      else if (resp.nextPageToken) changeTokens[tokKey] = resp.nextPageToken;
     } else {
-      const [tokResp, listResp] = await Promise.all([
-        deps.googleDirect.api("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true") as Promise<{ startPageToken?: string }>,
-        deps.googleDirect.api(`https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
+      const tokResp = (await deps.googleDirect.api("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true")) as { startPageToken?: string };
+      if (tokResp.startPageToken) changeTokens[tokKey] = tokResp.startPageToken;
+      let seedTok: string | undefined;
+      for (let p = 0; p < 5; p++) {
+        const listResp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
           q: `modifiedTime > '${new Date(Date.now() - 14 * 86400_000).toISOString()}' and trashed = false`,
-          pageSize: "200",
+          pageSize: "500",
           includeItemsFromAllDrives: "true",
           supportsAllDrives: "true",
           corpora: "allDrives",
-          fields: "files(id,name,mimeType,modifiedTime,driveId,webViewLink)",
-        })}`) as Promise<{ files?: Array<Record<string, unknown>> }>,
-      ]);
-      if (tokResp.startPageToken) changeTokens[tokKey] = tokResp.startPageToken;
-      for (const f of listResp.files || []) {
-        const mod = normalizeIsoUtc(String(f.modifiedTime || "")) || now;
-        if (mod > newestAt) newestAt = mod;
-        upserts.push({ id: String(f.id || ""), accountEmail: email, name: String(f.name || ""), mimeType: String(f.mimeType || ""), driveId: f.driveId ? String(f.driveId) : null, modifiedAt: mod, webViewLink: f.webViewLink ? String(f.webViewLink) : null, trashed: false });
+          fields: "nextPageToken,files(id,name,mimeType,modifiedTime,driveId,webViewLink)",
+          ...(seedTok ? { pageToken: seedTok } : {}),
+        })}`)) as { files?: Array<Record<string, unknown>>; nextPageToken?: string };
+        pagesFetched++;
+        for (const f of listResp.files || []) {
+          const mod = normalizeIsoUtc(String(f.modifiedTime || "")) || now;
+          if (mod > newestAt) newestAt = mod;
+          upserts.push({ id: String(f.id || ""), accountEmail: email, name: String(f.name || ""), mimeType: String(f.mimeType || ""), driveId: f.driveId ? String(f.driveId) : null, modifiedAt: mod, webViewLink: f.webViewLink ? String(f.webViewLink) : null, trashed: false });
+        }
+        if (!listResp.nextPageToken) break;
+        seedTok = listResp.nextPageToken;
+        if (p === 4) hitPageCap = true;
       }
     }
     const stmts: D1PreparedStatement[] = [];
@@ -952,7 +1000,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
           .prepare(
             `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = 0, captured_at = excluded.captured_at`,
+             ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = 0, captured_at = excluded.captured_at`,
           )
           .bind(f.id, driveOwnerUid, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
       );
@@ -963,35 +1011,44 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
           .prepare(
             `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
              VALUES (?1, ?2, ?3, ?4, '', NULL, ?5, NULL, 1, ?6)
-             ON CONFLICT(id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
+             ON CONFLICT(owner_user_id, id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
           )
           .bind(r.id, driveOwnerUid, r.accountEmail, r.name, r.modifiedAt, now),
       );
-      stmts.push(deps.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`drive:${r.id}`));
     }
     for (let i = 0; i < stmts.length; i += 60) {
       await deps.db.batch(stmts.slice(i, i + 60));
     }
+    if (removedIds.length > 0) {
+      await Promise.all([
+        deleteFtsDocKeys(deps.db, removedIds.flatMap((r) => [`drive:${driveOwnerUid}:${r.id}`, `drive:${r.id}`])).catch(() => {}),
+        recordTombstones(
+          deps.db,
+          removedIds.map((r) => ({ source: "drive", entityType: "file", entityId: `${driveOwnerUid}:${r.id}`, reason: "trashed_or_removed" })),
+        ).catch(() => {}),
+      ]);
+    }
     if (upserts.length > 0) {
       await upsertFtsDocs(
         deps.db,
-        upserts.map((f) => ({ docKey: `drive:${f.id}`, ownerUserId: driveOwnerUid, source: "drive", refId: f.id, container: f.accountEmail, author: "", ts: f.modifiedAt, title: f.name, body: `${f.name} ${f.mimeType} ${f.webViewLink || ""}` })),
+        upserts.map((f) => ({ docKey: `drive:${driveOwnerUid}:${f.id}`, ownerUserId: driveOwnerUid, source: "drive", refId: f.id, container: f.accountEmail, author: "", ts: f.modifiedAt, title: f.name, body: `${f.name} ${f.mimeType} ${f.webViewLink || ""}`, link: f.webViewLink })),
       ).catch(() => {});
     }
     const inserted = await recordChangeFeed(
       deps.db,
-      upserts.slice(0, 100).map((f) => ({ ts: f.modifiedAt, ownerUserId: driveOwnerUid, source: "drive", kind: "file_modified", refId: f.id, container: f.accountEmail, actor: "", title: f.name, summary: f.mimeType, link: f.webViewLink, dedupeKey: `drive:${f.id}:${f.modifiedAt}` })),
+      upserts.slice(0, 100).map((f) => ({ ts: f.modifiedAt, ownerUserId: driveOwnerUid, source: "drive", kind: "file_modified", refId: f.id, container: f.accountEmail, actor: "", title: f.name, summary: f.mimeType, link: f.webViewLink, dedupeKey: `drive:${driveOwnerUid}:${f.id}:${f.modifiedAt}` })),
     );
-    await updateSyncState(deps.db, "drive", {
-      status: "complete",
+    const directStatus = hitPageCap ? ("partial" as const) : ("complete" as const);
+    await updateSyncState(deps.db, driveStateKey, {
+      status: directStatus,
       newestAt: newestAt || null,
       cursorMeta: { changeTokens },
       fetchedCount: upserts.length,
-      pagesFetched: 1,
-      summary: { mode: "google_direct_oauth", accountsChecked: 1, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted },
-      lastError: null,
+      pagesFetched,
+      summary: { mode: "google_direct_oauth", accountsChecked: 1, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted, hitPageCap },
+      lastError: hitPageCap ? "Drive direct sync hit page cap" : null,
     });
-    return { status: "complete" as const, mode: "google_direct_oauth", accountsChecked: 1, totalFiles: upserts.length, removedCount: removedIds.length, newestAt: newestAt || null, newCount: inserted };
+    return { status: directStatus, mode: "google_direct_oauth", accountsChecked: 1, totalFiles: upserts.length, removedCount: removedIds.length, newestAt: newestAt || null, newCount: inserted };
   }
 
   const accts = await deps.composio.listConnectedAccounts("googledrive");
@@ -1157,7 +1214,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         .prepare(
           `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-           ON CONFLICT(id) DO UPDATE SET owner_user_id = excluded.owner_user_id, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
+           ON CONFLICT(owner_user_id, id) DO UPDATE SET account_email = excluded.account_email, name = excluded.name, modified_at = excluded.modified_at, web_view_link = excluded.web_view_link, trashed = excluded.trashed, captured_at = excluded.captured_at`,
         )
         .bind(f.id, driveOwnerUid, f.accountEmail, f.name, f.mimeType, f.driveId, f.modifiedAt, f.webViewLink, 0, now),
     );
@@ -1168,7 +1225,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         .prepare(
           `INSERT INTO drive_files (id, owner_user_id, account_email, name, mime_type, drive_id, modified_at, web_view_link, trashed, captured_at)
            VALUES (?1, ?2, ?3, ?4, '', NULL, ?5, NULL, 1, ?6)
-           ON CONFLICT(id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
+           ON CONFLICT(owner_user_id, id) DO UPDATE SET trashed = 1, modified_at = excluded.modified_at, captured_at = excluded.captured_at`,
         )
         .bind(r.id, driveOwnerUid, r.accountEmail, r.name, r.modifiedAt, now),
     );
@@ -1178,10 +1235,10 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
   }
   if (removedIds.length > 0) {
     await Promise.all([
-      deleteFtsDocKeys(deps.db, removedIds.map((r) => `drive:${r.id}`)).catch(() => {}),
+      deleteFtsDocKeys(deps.db, removedIds.flatMap((r) => [`drive:${driveOwnerUid}:${r.id}`, `drive:${r.id}`])).catch(() => {}),
       recordTombstones(
         deps.db,
-        removedIds.map((r) => ({ source: "drive", entityType: "file", entityId: r.id, reason: "trashed_or_removed" })),
+        removedIds.map((r) => ({ source: "drive", entityType: "file", entityId: `${driveOwnerUid}:${r.id}`, reason: "trashed_or_removed" })),
       ).catch(() => {}),
     ]);
   }
@@ -1191,7 +1248,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
       upserts
         .filter((f) => f.id && !f.trashed)
         .map((f) => ({
-          docKey: `drive:${f.id}`,
+          docKey: `drive:${driveOwnerUid}:${f.id}`,
           ownerUserId: driveOwnerUid,
           source: "drive",
           refId: f.id,
@@ -1200,6 +1257,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
           ts: f.modifiedAt,
           title: f.name,
           body: `${f.name} ${f.mimeType} ${f.webViewLink || ""}`,
+          link: f.webViewLink,
         })),
     ).catch(() => {});
   }
@@ -1215,7 +1273,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
       title: f.name,
       summary: f.mimeType,
       link: f.webViewLink,
-      dedupeKey: `drive:${f.id}:${f.modifiedAt}`,
+      dedupeKey: `drive:${driveOwnerUid}:${f.id}:${f.modifiedAt}`,
     })),
     ...removedIds.slice(0, 80).map((r) => ({
       ts: r.modifiedAt,
@@ -1227,13 +1285,13 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
       actor: "",
       title: r.name,
       summary: "File trashed or removed",
-      dedupeKey: `drive:removed:${r.id}:${r.modifiedAt}`,
+      dedupeKey: `drive:removed:${driveOwnerUid}:${r.id}:${r.modifiedAt}`,
     })),
   ];
   const inserted = await recordChangeFeed(deps.db, feedEvents);
 
   const status = anyPartial ? "partial" : "complete";
-  await updateSyncState(deps.db, "drive", {
+  await updateSyncState(deps.db, driveState, {
     status,
     newestAt: newestAt || null,
     cursorMeta: { changeTokens },

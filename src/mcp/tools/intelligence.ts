@@ -723,6 +723,27 @@ export function registerIntelligenceTools(
       if (!parsed) throw new Error("URL is not a recognized Google Docs, Sheets, or Drive file link");
       const cap = maxChars ?? 12_000;
 
+      // Prefer the user's direct official Google OAuth connection before falling back to Composio
+      if (deps.googleDirect && (await deps.googleDirect.isConnected().catch(() => false))) {
+        try {
+          const meta = (await deps.googleDirect.api(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parsed.id)}?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,webViewLink`,
+          )) as Record<string, unknown>;
+          const mime = String(meta?.mimeType || "");
+          if (parsed.kind === "sheet" || mime === "application/vnd.google-apps.spreadsheet") {
+            const sheet = await deps.googleDirect.readGoogleSheetSummary(parsed.id);
+            return { found: true, mode: "google_direct_oauth", kind: "sheet", metadata: meta, tabs: sheet.sheets, rows: sheet.preview };
+          }
+          if (parsed.kind === "doc" || mime === "application/vnd.google-apps.document") {
+            const doc = await deps.googleDirect.readGoogleDocText(parsed.id);
+            return { found: true, mode: "google_direct_oauth", kind: "doc", metadata: meta, title: doc.title, truncated: doc.text.length > cap, text: doc.text.slice(0, cap) };
+          }
+          return { found: true, mode: "google_direct_oauth", kind: "drive_file", metadata: meta };
+        } catch {
+          // Fall through to Composio fallback if direct access cannot read this file
+        }
+      }
+
       const driveAccts = await deps.composio.listConnectedAccounts("googledrive");
       const activeDrive = driveAccts.accounts.filter((a) => a.status === "ACTIVE" && a.toolkit === "googledrive");
       if (activeDrive.length === 0) throw new Error("No active Google Drive account in Composio");

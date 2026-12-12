@@ -111,13 +111,14 @@ export class GoogleDirectConnector {
     messages: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }>;
     nextPageToken?: string;
   }> {
-    const qs = new URLSearchParams({ q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) });
+    const cap = Math.min(Math.max(maxResults, 1), 100);
+    const qs = new URLSearchParams({ q: query, maxResults: String(cap) });
     if (pageToken) qs.set("pageToken", pageToken);
     const list = (await this.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as {
       messages?: Array<{ id: string; threadId?: string }>;
       nextPageToken?: string;
     };
-    const ids = (list.messages || []).slice(0, 40);
+    const ids = (list.messages || []).slice(0, cap);
     const out: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }> = [];
     for (let i = 0; i < ids.length; i += 8) {
       const batch = ids.slice(i, i + 8);
@@ -151,5 +152,32 @@ export class GoogleDirectConnector {
       out.push(...fetched);
     }
     return { messages: out, nextPageToken: list.nextPageToken };
+  }
+
+  async readGoogleDocText(docId: string): Promise<{ id: string; title: string; text: string }> {
+    const doc = (await this.api(`https://docs.googleapis.com/v1/documents/${encodeURIComponent(docId)}`)) as {
+      title?: string;
+      body?: { content?: Array<{ paragraph?: { elements?: Array<{ textRun?: { content?: string } }> } }> };
+    };
+    const chunks: string[] = [];
+    for (const block of doc.body?.content || []) {
+      for (const el of block.paragraph?.elements || []) {
+        if (el.textRun?.content) chunks.push(el.textRun.content);
+      }
+    }
+    return { id: docId, title: doc.title || docId, text: chunks.join("").slice(0, 30_000) };
+  }
+
+  async readGoogleSheetSummary(sheetId: string): Promise<{ id: string; title: string; sheets: string[]; preview: unknown[][] }> {
+    const meta = (await this.api(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}?fields=properties.title,sheets.properties.title`)) as {
+      properties?: { title?: string };
+      sheets?: Array<{ properties?: { title?: string } }>;
+    };
+    const sheets = (meta.sheets || []).map((s) => s.properties?.title || "").filter(Boolean);
+    const firstSheet = sheets[0] || "Sheet1";
+    const vals = (await this.api(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/${encodeURIComponent(firstSheet)}!A1:Z40`)) as {
+      values?: unknown[][];
+    };
+    return { id: sheetId, title: meta.properties?.title || sheetId, sheets, preview: vals.values || [] };
   }
 }

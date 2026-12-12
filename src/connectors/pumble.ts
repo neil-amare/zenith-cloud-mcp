@@ -593,10 +593,13 @@ export class PumbleConnector {
       throw new Error("Pumble selfUserId missing in vault; cannot discover channels");
     }
     if (cred.data.selfUserId) {
+      const includeDirect = this.userId !== WORKSPACE_USER_ID;
       const [cAll, cMy, cDirect] = await Promise.allSettled([
         this.apiRequest(`/workspaces/${ws}/workspaceUsers/${cred.data.selfUserId}/channels`),
         this.apiRequest(`/workspaces/${ws}/workspaceUsers/${cred.data.selfUserId}/channels/my`),
-        this.apiRequest(`/workspaces/${ws}/workspaceUsers/${cred.data.selfUserId}/channels/direct`),
+        includeDirect
+          ? this.apiRequest(`/workspaces/${ws}/workspaceUsers/${cred.data.selfUserId}/channels/direct`)
+          : Promise.resolve({ data: [] }),
       ]);
       if (cAll.status === "fulfilled") absorbChannelList(cAll.value.data);
       else discoveryErrors.push(`channels: ${String(cAll.reason)}`);
@@ -609,7 +612,13 @@ export class PumbleConnector {
       }
     }
 
-    const channels = [...channelMap.values()].sort((a, b) => b.remoteLastMsgTs - a.remoteLastMsgTs);
+    const rawChannels = [...channelMap.values()];
+    // Shared workspace sync only indexes team channels (never personal 1:1 DMs or self-notes)
+    const channels = (
+      this.userId === WORKSPACE_USER_ID
+        ? rawChannels.filter((ch) => ch.kind !== "direct" && ch.kind !== "self")
+        : rawChannels
+    ).sort((a, b) => b.remoteLastMsgTs - a.remoteLastMsgTs);
     if (channels.length === 0) {
       throw new Error("Pumble channel discovery returned 0 channels");
     }

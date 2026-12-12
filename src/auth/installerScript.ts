@@ -8,7 +8,7 @@ export function renderInstallerScript(mcpUrl: string, issuer: string): string {
 // Zenith Cloud MCP Universal Installer (hosted at ${issuer}/install.mjs)
 // Usage:
 //   node install.mjs --detect-only
-//   ZENITH_MCP_TOKEN=zmcp_... node install.mjs [--keep-legacy] [--cleanup-legacy-folders] [--dry-run]
+//   ZENITH_MCP_TOKEN=zmcp_... node install.mjs [--keep-legacy] [--cleanup-legacy-folders] [--dry-run] [--skip-preflight]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +20,7 @@ const detectOnly = process.argv.includes("--detect-only");
 const dryRun = process.argv.includes("--dry-run");
 const keepLegacy = process.argv.includes("--keep-legacy");
 const cleanupFolders = process.argv.includes("--cleanup-legacy-folders");
+const skipPreflight = process.argv.includes("--skip-preflight");
 
 const LEGACY_KEYS = [
   "pumble", "pumble-reader", "monday", "monday-reader",
@@ -87,6 +88,32 @@ if (!token) {
   process.exit(1);
 }
 
+// Preflight verify the cloud MCP token BEFORE touching any local config or removing legacy servers
+let preflight = { ok: true, status: 0, skipped: skipPreflight };
+if (!skipPreflight && !dryRun) {
+  try {
+    const probe = await fetch(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + token },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenith_onboarding_guide", arguments: {} } }),
+    });
+    const bodyText = await probe.text();
+    let jsonRpcOk = false;
+    try {
+      const parsed = JSON.parse(bodyText);
+      jsonRpcOk = Boolean(parsed && parsed.result && !parsed.error && !parsed.result.isError);
+    } catch {}
+    preflight = { ok: probe.status === 200 && jsonRpcOk, status: probe.status, skipped: false };
+    if (!preflight.ok) {
+      console.error(JSON.stringify({ ok: false, error: "Preflight failed before modifying any files. Verify your ZENITH_MCP_TOKEN and try again.", preflight }, null, 2));
+      process.exit(1);
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ ok: false, error: "Could not reach " + mcpUrl + " during preflight. No local files were modified.", detail: String(err) }, null, 2));
+    process.exit(1);
+  }
+}
+
 const updated = [];
 const removedLegacy = [];
 function backupAndWrite(filePath, nextContent) {
@@ -144,16 +171,6 @@ if (cleanupFolders && !dryRun) {
   }
 }
 
-let liveCheck = "unreachable";
-try {
-  const res = await fetch(mcpUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + token },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenith_onboarding_guide", arguments: {} } }),
-  });
-  liveCheck = "HTTP " + res.status;
-} catch {}
-
-console.log(JSON.stringify({ ok: liveCheck === "HTTP 200", mcpUrl, updatedConfigs: updated, removedLegacyServers: removedLegacy, removedLegacyFolders: removedFolders, liveCheck }, null, 2));
+console.log(JSON.stringify({ ok: preflight.ok, mcpUrl, preflight, updatedConfigs: updated, removedLegacyServers: removedLegacy, removedLegacyFolders: removedFolders }, null, 2));
 `;
 }

@@ -417,13 +417,16 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     docs.push({ docKey: `monday_update:${u.id}`, ownerUserId: WORKSPACE_USER_ID, source: "monday_update", refId: u.item_id, container: u.item_name, author: u.author_name, ts: u.created_at, title: u.item_name, body: u.body.slice(0, 3000) });
   }
   for (const a of awRows.results) {
-    docs.push({ docKey: `amare:${a.id}`, ownerUserId: a.owner_user_id || WORKSPACE_USER_ID, source: "amare", refId: a.id, container: a.conv_name || a.conv_id, author: a.author_name, ts: a.created_at, title: a.conv_name, body: a.body.slice(0, 3000) });
+    const uid = a.owner_user_id || WORKSPACE_USER_ID;
+    docs.push({ docKey: `amare:${uid}:${a.id}`, ownerUserId: uid, source: "amare", refId: a.id, container: a.conv_name || a.conv_id, author: a.author_name, ts: a.created_at, title: a.conv_name, body: a.body.slice(0, 3000) });
   }
   for (const g of gmailRows.results) {
-    docs.push({ docKey: `gmail:${g.id}`, ownerUserId: g.owner_user_id || WORKSPACE_USER_ID, source: "gmail", refId: g.id, container: g.account_email, author: g.sender, ts: g.ts, title: g.subject, body: `${g.subject} ${g.snippet}`.slice(0, 3000) });
+    const uid = g.owner_user_id || WORKSPACE_USER_ID;
+    docs.push({ docKey: `gmail:${uid}:${g.id}`, ownerUserId: uid, source: "gmail", refId: g.id, container: g.account_email, author: g.sender, ts: g.ts, title: g.subject, body: `${g.subject} ${g.snippet}`.slice(0, 3000) });
   }
   for (const d of driveRows.results) {
-    docs.push({ docKey: `drive:${d.id}`, ownerUserId: d.owner_user_id || WORKSPACE_USER_ID, source: "drive", refId: d.id, container: d.account_email, author: "", ts: d.modified_at, title: d.name, body: `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000), link: d.web_view_link });
+    const uid = d.owner_user_id || WORKSPACE_USER_ID;
+    docs.push({ docKey: `drive:${uid}:${d.id}`, ownerUserId: uid, source: "drive", refId: d.id, container: d.account_email, author: "", ts: d.modified_at, title: d.name, body: `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000), link: d.web_view_link });
   }
   for (const p of wpSnap?.payload || []) {
     const id = String(p.id ?? p.slug ?? "");
@@ -954,10 +957,12 @@ export function detectResolutionText(text: string): boolean {
 export async function autoDetectClearedAsks(
   db: D1Database,
   recentMessages: Array<{ id?: string; source: string; ref: string; author: string; text: string; ts: string; threadRootId?: string | null }>,
+  ownerUserId: string = WORKSPACE_USER_ID,
 ): Promise<number> {
   if (recentMessages.length === 0) return 0;
   const openRows = await db
-    .prepare("SELECT id, source, source_ref, ask_text, owner, created_at FROM open_asks WHERE status = 'open' ORDER BY updated_at DESC LIMIT 80")
+    .prepare("SELECT id, source, source_ref, ask_text, owner, created_at FROM open_asks WHERE status = 'open' AND owner_user_id = ?1 ORDER BY updated_at DESC LIMIT 80")
+    .bind(ownerUserId)
     .all<{ id: string; source: string; source_ref: string | null; ask_text?: string | null; owner: string | null; created_at: string }>();
   let marked = 0;
   const now = new Date().toISOString();

@@ -8,6 +8,7 @@ export interface UserRecord {
   name: string;
   role: "admin" | "member";
   status: "active" | "disabled";
+  sessionVersion: number;
   createdAt: string;
   lastLoginAt: string | null;
 }
@@ -49,7 +50,7 @@ export async function verifyPassword(password: string, salt: string, expectedHas
 
 export async function getUserByEmail(db: D1Database, email: string): Promise<(UserRecord & { passwordHash: string; passwordSalt: string; totpSecret: string | null }) | null> {
   const row = await db
-    .prepare("SELECT id, email, name, role, password_hash, password_salt, totp_secret, status, created_at, last_login_at FROM users WHERE email = ?1")
+    .prepare("SELECT id, email, name, role, password_hash, password_salt, totp_secret, status, COALESCE(session_version, 1) as session_version, created_at, last_login_at FROM users WHERE email = ?1")
     .bind(normalizeEmail(email))
     .first<{
       id: string;
@@ -60,6 +61,7 @@ export async function getUserByEmail(db: D1Database, email: string): Promise<(Us
       password_salt: string;
       totp_secret: string | null;
       status: string;
+      session_version: number;
       created_at: string;
       last_login_at: string | null;
     }>();
@@ -70,6 +72,7 @@ export async function getUserByEmail(db: D1Database, email: string): Promise<(Us
     name: row.name,
     role: row.role === "admin" ? "admin" : "member",
     status: row.status === "disabled" ? "disabled" : "active",
+    sessionVersion: Number(row.session_version || 1),
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
     passwordHash: row.password_hash,
@@ -80,9 +83,9 @@ export async function getUserByEmail(db: D1Database, email: string): Promise<(Us
 
 export async function getUserById(db: D1Database, userId: string): Promise<UserRecord | null> {
   const row = await db
-    .prepare("SELECT id, email, name, role, status, created_at, last_login_at FROM users WHERE id = ?1")
+    .prepare("SELECT id, email, name, role, status, COALESCE(session_version, 1) as session_version, created_at, last_login_at FROM users WHERE id = ?1")
     .bind(userId)
-    .first<{ id: string; email: string; name: string; role: string; status: string; created_at: string; last_login_at: string | null }>();
+    .first<{ id: string; email: string; name: string; role: string; status: string; session_version: number; created_at: string; last_login_at: string | null }>();
   if (!row) return null;
   return {
     id: row.id,
@@ -90,6 +93,7 @@ export async function getUserById(db: D1Database, userId: string): Promise<UserR
     name: row.name,
     role: row.role === "admin" ? "admin" : "member",
     status: row.status === "disabled" ? "disabled" : "active",
+    sessionVersion: Number(row.session_version || 1),
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
   };
@@ -112,7 +116,7 @@ export async function createUser(
     )
     .bind(id, email, name, role, hash, salt, now)
     .run();
-  return { id, email, name, role, status: "active", createdAt: now, lastLoginAt: null };
+  return { id, email, name, role, status: "active", sessionVersion: 1, createdAt: now, lastLoginAt: null };
 }
 
 export async function touchUserLogin(db: D1Database, userId: string): Promise<void> {
@@ -121,14 +125,15 @@ export async function touchUserLogin(db: D1Database, userId: string): Promise<vo
 
 export async function listAllUsers(db: D1Database): Promise<UserRecord[]> {
   const rows = await db
-    .prepare("SELECT id, email, name, role, status, created_at, last_login_at FROM users ORDER BY created_at ASC LIMIT 200")
-    .all<{ id: string; email: string; name: string; role: string; status: string; created_at: string; last_login_at: string | null }>();
+    .prepare("SELECT id, email, name, role, status, COALESCE(session_version, 1) as session_version, created_at, last_login_at FROM users ORDER BY created_at ASC LIMIT 200")
+    .all<{ id: string; email: string; name: string; role: string; status: string; session_version: number; created_at: string; last_login_at: string | null }>();
   return rows.results.map((r) => ({
     id: r.id,
     email: r.email,
     name: r.name,
     role: r.role === "admin" ? "admin" : "member",
     status: r.status === "disabled" ? "disabled" : "active",
+    sessionVersion: Number(r.session_version || 1),
     createdAt: r.created_at,
     lastLoginAt: r.last_login_at,
   }));
@@ -143,9 +148,11 @@ export async function updateUserAccess(
     await db.prepare("UPDATE users SET role = ?1 WHERE id = ?2").bind(patch.role, targetUserId).run();
   }
   if (patch.status) {
-    await db.prepare("UPDATE users SET status = ?1 WHERE id = ?2").bind(patch.status, targetUserId).run();
     if (patch.status === "disabled") {
+      await db.prepare("UPDATE users SET status = 'disabled', session_version = COALESCE(session_version, 1) + 1 WHERE id = ?1").bind(targetUserId).run();
       await db.prepare("UPDATE user_api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL").bind(new Date().toISOString(), targetUserId).run();
+    } else {
+      await db.prepare("UPDATE users SET status = 'active' WHERE id = ?1").bind(targetUserId).run();
     }
   }
 }
@@ -193,7 +200,7 @@ export async function resolveUserByApiToken(db: D1Database, rawToken: string): P
   const tokenHash = await sha256Hex(rawToken);
   const row = await db
     .prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.status, u.created_at, u.last_login_at, t.id as token_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, COALESCE(u.session_version, 1) as session_version, u.created_at, u.last_login_at, t.id as token_id
        FROM user_api_tokens t
        JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.status = 'active'`,
@@ -205,6 +212,7 @@ export async function resolveUserByApiToken(db: D1Database, rawToken: string): P
       name: string;
       role: string;
       status: string;
+      session_version: number;
       created_at: string;
       last_login_at: string | null;
       token_id: string;
@@ -217,6 +225,7 @@ export async function resolveUserByApiToken(db: D1Database, rawToken: string): P
     name: row.name,
     role: row.role === "admin" ? "admin" : "member",
     status: "active",
+    sessionVersion: Number(row.session_version || 1),
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
   };
@@ -224,9 +233,15 @@ export async function resolveUserByApiToken(db: D1Database, rawToken: string): P
 export async function updateUserPassword(db: D1Database, userId: string, newPassword: string): Promise<void> {
   const { hash, salt } = await hashPassword(newPassword);
   await db
-    .prepare("UPDATE users SET password_hash = ?1, password_salt = ?2 WHERE id = ?3")
+    .prepare("UPDATE users SET password_hash = ?1, password_salt = ?2, session_version = COALESCE(session_version, 1) + 1 WHERE id = ?3")
     .bind(hash, salt, userId)
     .run();
+  // Revoke existing personal API tokens on password reset so compromised tokens cannot survive
+  await db
+    .prepare("UPDATE user_api_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL")
+    .bind(new Date().toISOString(), userId)
+    .run()
+    .catch(() => {});
 }
 
 export async function listActiveUsersWithService(
@@ -241,7 +256,8 @@ export async function listActiveUsersWithService(
        FROM users u
        JOIN user_credentials c ON c.user_id = u.id
        WHERE u.status = 'active' AND c.service IN (${placeholders})
-       LIMIT 50`,
+       ORDER BY u.id ASC
+       LIMIT 200`,
     )
     .bind(...services)
     .all<{ id: string; email: string }>();
