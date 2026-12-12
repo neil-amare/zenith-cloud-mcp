@@ -1,8 +1,8 @@
 import type { VaultSummary } from "../shared/vault.js";
 import type { UserRecord } from "../shared/users.js";
 import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
+import { syncIsCurrent } from "../shared/syncScope.js";
 import {
-  BENCH,
   PORTAL_DATA_ELEMENT_ID,
   SERVICE_CATALOG,
   type BenchmarksData,
@@ -220,11 +220,9 @@ export function renderSetupWizardPage(opts: {
   issuer: string;
   mcpUrl: string;
   user: UserRecord | null;
-  vault: VaultSummary[];
   googleOAuthReady: boolean;
-  liveCounts?: Partial<LiveCountsView>;
+  liveCounts: LiveCountsView;
 }): Response {
-  const lc = opts.liveCounts || {};
   const data: SetupData = {
     page: "setup",
     brand: opts.brand,
@@ -232,17 +230,7 @@ export function renderSetupWizardPage(opts: {
     mcpUrl: opts.mcpUrl,
     user: opts.user ? portalUser(opts.user) : null,
     googleOAuthReady: opts.googleOAuthReady,
-    liveCounts: {
-      healthySources: lc.healthySources ?? 9,
-      totalSources: lc.totalSources ?? 9,
-      checkoutPages: lc.checkoutPages ?? Number(BENCH.checkoutPages),
-      checkoutOffers: lc.checkoutOffers ?? Number(BENCH.checkoutOffers),
-      cmsPages: lc.cmsPages ?? Number(BENCH.cmsPages),
-      cmsActive: lc.cmsActive ?? Number(BENCH.cmsActive),
-      klaviyoCampaigns: lc.klaviyoCampaigns ?? Number(BENCH.klaviyoCampaigns),
-      mondayItems: lc.mondayItems ?? Number(BENCH.mondayItems),
-      wpPages: lc.wpPages ?? Number(BENCH.wpPages),
-    },
+    liveCounts: opts.liveCounts,
   };
   return pageShell(`${opts.brand} Cloud MCP`, data);
 }
@@ -269,7 +257,7 @@ const LIVE_SOURCES: ReadonlyArray<{ source: string; name: string; icon: IconId; 
 ];
 
 /** Public freshness rows. Per-teammate sources collapse their per-user rows (`gmail:<uid>`) into the freshest one. */
-function liveSources(states: SyncStateLite[], nowMs: number): LiveSourceView[] {
+export function liveSources(states: SyncStateLite[], nowMs: number): LiveSourceView[] {
   return LIVE_SOURCES.map((def) => {
     const rows = states.filter((s) => s.source === def.source || (def.perTeammate && s.source.startsWith(`${def.source}:`)));
     const freshest = rows.reduce<SyncStateLite | undefined>(
@@ -277,11 +265,15 @@ function liveSources(states: SyncStateLite[], nowMs: number): LiveSourceView[] {
       undefined,
     );
     const ph = freshest?.lastSyncAt ? formatPhTime(freshest.lastSyncAt) : null;
+    const ageMin = freshest?.lastSyncAt && Number.isFinite(Date.parse(freshest.lastSyncAt))
+      ? Math.max(0, Math.round((nowMs - Date.parse(freshest.lastSyncAt)) / 60_000))
+      : null;
+    const isLive = Boolean(freshest && syncIsCurrent({ source: def.source, status: freshest.status, ageMinutes: ageMin }));
     return {
       source: def.source,
       name: def.name,
       icon: def.icon,
-      status: !freshest ? "missing" : freshest.status === "complete" ? "complete" : "partial",
+      status: !freshest ? "missing" : isLive ? "complete" : "partial",
       fetched: def.perTeammate ? null : freshest?.fetchedCount ?? null,
       expected: def.perTeammate ? null : freshest?.expectedCount ?? null,
       perTeammate: Boolean(def.perTeammate),
@@ -446,8 +438,10 @@ export function renderConnectionsPage(opts: {
       )
     : "";
 
-  const services: ServiceView[] = SERVICE_CATALOG.filter((c) => !c.personalOnly || opts.editingScope === "personal").map((c) => {
-    const v = c.id === "amare_work_web" ? (byId.get("amare_work_web") || byId.get("amare_work_oauth")) : byId.get(c.id);
+  const catalog = opts.activeTab === "team" ? [] : SERVICE_CATALOG.filter((c) => !c.personalOnly || opts.editingScope === "personal");
+  const services: ServiceView[] = catalog.map((c) => {
+    const primary = byId.get(c.id);
+    const v = c.id === "amare_work_web" && !primary?.connected ? byId.get("amare_work_oauth") : primary;
     const state: ServiceView["state"] =
       !v || !v.connected ? "missing" : v.scope === "workspace" && opts.editingScope === "personal" ? "shared" : "connected";
 
@@ -462,16 +456,18 @@ export function renderConnectionsPage(opts: {
       const days = Math.round((Date.parse(v.expiresAt) - Date.now()) / 86400_000);
       if (Number.isFinite(days)) {
         const ph = formatPhTime(v.expiresAt) || v.expiresAt;
-        expiry = days <= 3 ? { label: `Renews in ${Math.max(0, days)}d`, ph, warn: true } : { label: `Session valid ~${days}d`, ph, warn: false };
+        const expired = Date.parse(v.expiresAt) <= Date.now();
+        const label = expired ? "Session date passed. Check login" : days < 1 ? "Expires within a day" : "Expires in about " + days + "d";
+        expiry = { label, ph, warn: days <= 3, expired };
       }
     }
 
     let sync: ServiceView["sync"] = null;
     const s = c.syncSrc ? syncBySrc.get(c.syncSrc) : undefined;
-    if (s?.lastSyncAt && state !== "missing") {
-      const ph = formatPhTime(s.lastSyncAt) || s.lastSyncAt;
+    if (s && state !== "missing") {
+      const ph = formatPhTime(s.lastSyncAt) || "No sync time recorded";
       sync = {
-        prefix: opts.editingScope === "workspace" ? "Shared sync" : "Workspace sync",
+        prefix: c.syncSrc === "gmail" ? "Your Gmail sync" : c.syncSrc === "amare" && opts.editingScope === "personal" ? "Your sync" : "Team sync",
         label: formatRelativeAge(s.lastSyncAt) || ph,
         ph,
         failedStatus: s.status !== "complete" ? s.status : null,
@@ -528,7 +524,7 @@ export function renderConnectionsPage(opts: {
       isAdmin && opts.teamUsers
         ? opts.teamUsers.map((u) => {
             const act = opts.teamActivityByEmail?.[u.email.toLowerCase()];
-            const lastIso = act?.lastActiveIso || u.lastLoginAt || null;
+            const lastIso = [act?.lastActiveIso, u.lastLoginAt].filter(Boolean).sort().at(-1) ?? null;
             return {
               id: u.id,
               name: u.name,

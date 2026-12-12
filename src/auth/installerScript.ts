@@ -1,19 +1,19 @@
 /**
  * Serves a zero-clone, cross-platform Node installer at GET /install.mjs so teammates
  * (or their AI coding agents) can run one command to configure Codex, Claude Code,
- * Claude Desktop, Cursor, Devin, OpenCode, and T3 Code without cloning the repo.
+ * Claude Desktop, Cursor, Devin, and OpenCode without cloning the repo.
  */
 export function renderInstallerScript(mcpUrl: string, issuer: string): string {
   return String.raw`#!/usr/bin/env node
 // Zenith Cloud MCP Universal Installer (hosted at ${issuer}/install.mjs)
 // Usage:
 //   node install.mjs --detect-only
-//   ZENITH_MCP_TOKEN=zmcp_... node install.mjs [--keep-legacy] [--cleanup-legacy-folders] [--dry-run] [--skip-preflight]
+//   ZENITH_MCP_TOKEN=zmcp_... node install.mjs [--clients=codex,cursor] [--keep-legacy] [--cleanup-legacy-folders] [--dry-run] [--skip-preflight]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const mcpUrl = (process.env.ZENITH_MCP_URL || "${mcpUrl}").trim();
+const mcpUrl = (process.env.ZENITH_MCP_URL || ${JSON.stringify(mcpUrl)}).trim();
 const token = (process.env.ZENITH_MCP_TOKEN || "").trim();
 const serverName = (process.env.ZENITH_MCP_NAME || "zenith-cloud-mcp").trim();
 const detectOnly = process.argv.includes("--detect-only");
@@ -53,124 +53,151 @@ const LEGACY_PROFILE_DIRS = [
   ...(isMac ? ["zenith-pumble", "zenith-monday", "zenith-checkout", "zenith-amare-work"].map((d) => path.join(home, "Library", "Application Support", d)) : []),
 ];
 
-function detectState() {
-  const clients = [];
-  for (const file of CODEX_FILES) {
-    if (!fs.existsSync(file)) continue;
-    const txt = fs.readFileSync(file, "utf8");
-    const legacyFound = LEGACY_KEYS.filter((k) => new RegExp("\\[mcp_servers\\.(?:\"" + k + "\"|"+ k + ")\\]").test(txt));
-    clients.push({ client: "Codex", file, hasCloud: txt.includes(mcpUrl), legacyFound });
-  }
-  for (const t of JSON_TARGETS) {
-    if (!fs.existsSync(t.file)) continue;
-    try {
-      const data = JSON.parse(fs.readFileSync(t.file, "utf8"));
-      const servers = data[t.rootKey] && typeof data[t.rootKey] === "object" ? data[t.rootKey] : {};
-      clients.push({ client: t.label, file: t.file, hasCloud: JSON.stringify(servers).includes(mcpUrl), legacyFound: LEGACY_KEYS.filter((k) => k in servers) });
-    } catch {
-      clients.push({ client: t.label, file: t.file, parseError: true, legacyFound: [] });
-    }
-  }
-  if (fs.existsSync(T3_SETTINGS)) {
-    const txt = fs.readFileSync(T3_SETTINGS, "utf8");
-    clients.push({ client: "T3 Code", file: T3_SETTINGS, hasCloud: txt.includes(mcpUrl), legacyFound: LEGACY_KEYS.filter((k) => txt.includes('"' + k + '"')) });
-  }
-  return { clients, legacyFoldersFound: LEGACY_PROFILE_DIRS.filter((d) => fs.existsSync(d)) };
-}
-
-const detected = detectState();
-if (detectOnly) {
-  console.log(JSON.stringify({ mode: "detect-only", mcpUrl, ...detected }, null, 2));
-  process.exit(0);
-}
-if (!token) {
-  console.error("Set ZENITH_MCP_TOKEN (create one at ${issuer}/connections) before installing.");
+function fail(message) {
+  console.error(JSON.stringify({ ok: false, error: message }));
   process.exit(1);
 }
 
-// Preflight verify the cloud MCP token BEFORE touching any local config or removing legacy servers
-let preflight = { ok: true, status: 0, skipped: skipPreflight };
-if (!skipPreflight && !dryRun) {
+const targets = [
+  ...CODEX_FILES.map((file) => ({ id: "codex", label: "Codex", file, kind: "toml" })),
+  ...JSON_TARGETS.map((t) => ({ ...t, id: t.label.split(" (")[0].toLowerCase().replaceAll(" ", "-") })),
+];
+const selected = process.argv.find((arg) => arg.startsWith("--clients="))?.slice(10).split(",");
+const allowed = ["--detect-only", "--dry-run", "--keep-legacy", "--cleanup-legacy-folders", "--skip-preflight"];
+const flags = process.argv.slice(2).filter((arg) => !allowed.includes(arg));
+if (flags.length !== (selected ? 1 : 0) || selected?.some((id) => !targets.some((t) => t.id === id))) {
+  fail("Unknown option or client. Run --detect-only for client IDs. Use --clients=codex,cursor to select apps.");
+}
+if (cleanupFolders && (keepLegacy || skipPreflight || selected)) {
+  fail("Folder cleanup requires a verified cutover of all clients without --keep-legacy.");
+}
+if (!/^[a-zA-Z0-9_.-]+$/.test(serverName) || serverName === "__proto__") fail("Invalid server name.");
+
+function codexSections(text) {
+  const sections = text.split(/(?=^[ \t]*\[\[?[^\r\n]+\]\]?[ \t]*(?:#.*)?\r?$)/m);
+  return sections.map((content) => {
+    const match = content.match(/^[ \t]*\[\[?\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*(?:\.|\])/);
+    return { name: match && (match[1] || match[2] || match[3]), content };
+  });
+}
+
+const clients = [];
+const planned = [];
+const removedLegacy = [];
+for (const { id, file, label, kind, rootKey } of targets) {
+  if (selected && !selected.includes(id)) continue;
+  if (!fs.existsSync(file)) continue;
   try {
-    const probe = await fetch(mcpUrl, {
+    const original = fs.readFileSync(file, "utf8");
+    let next, legacyFound, hasCloud;
+    if (kind === "toml") {
+      const sections = codexSections(original);
+      hasCloud = sections.some((s) => s.name && s.content.includes(mcpUrl));
+      legacyFound = LEGACY_KEYS.filter((key) => sections.some((s) => s.name === key));
+      const remove = new Set(keepLegacy ? [serverName] : [serverName, ...legacyFound]);
+      const kept = sections.filter((s) => !remove.has(s.name)).map((s) => s.content).join("");
+      next = [
+        kept.trimEnd(), "", "[mcp_servers." + JSON.stringify(serverName) + "]",
+        "url = " + JSON.stringify(mcpUrl),
+        "http_headers = { Authorization = " + JSON.stringify("Bearer " + token) + " }",
+        "startup_timeout_sec = 20", "tool_timeout_sec = 180", "",
+      ].join(original.includes("\r\n") ? "\r\n" : "\n");
+    } else {
+      const data = JSON.parse(original.replace(/^\uFEFF/, ""));
+      const isObject = (v) => v && typeof v === "object" && !Array.isArray(v);
+      if (!isObject(data) || (rootKey in data && !isObject(data[rootKey]))) throw new Error("Invalid config");
+      const servers = data[rootKey] ??= {};
+      hasCloud = Object.values(servers).some((server) => server?.url === mcpUrl);
+      legacyFound = LEGACY_KEYS.filter((key) => Object.hasOwn(servers, key));
+      if (!keepLegacy) for (const key of legacyFound) delete servers[key];
+      servers[serverName] = {
+        type: kind === "opencode" ? "remote" : "http",
+        url: mcpUrl,
+        headers: { Authorization: "Bearer " + token },
+      };
+      next = JSON.stringify(data, null, 2) + "\n";
+    }
+    clients.push({ id, client: label, file, hasCloud, legacyFound });
+    if (!keepLegacy) for (const key of legacyFound) removedLegacy.push(label + ":" + key);
+    if (original !== next) planned.push({ file, original, next });
+  } catch {
+    clients.push({ id, client: label, file, parseError: true, legacyFound: [] });
+  }
+}
+
+const manual = fs.existsSync(T3_SETTINGS) ? "Use T3 Code's MCP settings to manage this connection." : null;
+const legacyFoldersFound = LEGACY_PROFILE_DIRS.filter((dir) => fs.existsSync(dir));
+if (detectOnly) {
+  if (manual) clients.push({ client: "T3 Code", file: T3_SETTINGS, manual, legacyFound: [] });
+  console.log(JSON.stringify({ mode: "detect-only", mcpUrl, clients, legacyFoldersFound }, null, 2));
+  process.exit(0);
+}
+const unreadable = clients.find((c) => c.parseError);
+if (unreadable) fail("Check the config format before installing: " + unreadable.file);
+const missing = selected?.find((id) => !clients.some((c) => c.id === id));
+if (missing) fail("No existing configuration for " + missing + ". Open the app and set up its config first.");
+if (!clients.length) fail(manual || "No supported configuration found. Open your app first.");
+if (!token && !dryRun) fail("Set ZENITH_MCP_TOKEN after creating a token at ${issuer}/connections.");
+
+const preflight = { ok: false, status: 0, skipped: skipPreflight || dryRun };
+if (!preflight.skipped) {
+  try {
+    const response = await fetch(mcpUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + token },
+      signal: AbortSignal.timeout(20000),
+      headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenith_onboarding_guide", arguments: {} } }),
     });
-    const bodyText = await probe.text();
-    let jsonRpcOk = false;
-    try {
-      const parsed = JSON.parse(bodyText);
-      jsonRpcOk = Boolean(parsed && parsed.result && !parsed.error && !parsed.result.isError);
-    } catch {}
-    preflight = { ok: probe.status === 200 && jsonRpcOk, status: probe.status, skipped: false };
-    if (!preflight.ok) {
-      console.error(JSON.stringify({ ok: false, error: "Preflight failed before modifying any files. Verify your ZENITH_MCP_TOKEN and try again.", preflight }, null, 2));
-      process.exit(1);
-    }
-  } catch (err) {
-    console.error(JSON.stringify({ ok: false, error: "Could not reach " + mcpUrl + " during preflight. No local files were modified.", detail: String(err) }, null, 2));
-    process.exit(1);
-  }
-}
-
-const updated = [];
-const removedLegacy = [];
-function backupAndWrite(filePath, nextContent) {
-  if (dryRun) { updated.push("[dry-run] " + filePath); return; }
-  if (fs.existsSync(filePath)) fs.copyFileSync(filePath, filePath + ".bak-" + Date.now());
-  else fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, nextContent, "utf8");
-  updated.push(filePath);
-}
-
-for (const file of CODEX_FILES) {
-  if (!fs.existsSync(file)) continue;
-  let text = fs.readFileSync(file, "utf8");
-  for (const key of keepLegacy ? [serverName] : [...LEGACY_KEYS, serverName]) {
-    const re = new RegExp("\\n?\\[mcp_servers\\.(?:\"" + key + "\"|"+ key + ")\\][\\s\\S]*?(?=\\n\\[|$)", "g");
-    if (!keepLegacy && key !== serverName && re.test(text)) removedLegacy.push("Codex:" + key);
-    text = text.replace(re, "");
-  }
-  const block = ["", '[mcp_servers."' + serverName + '"]', 'url = "' + mcpUrl + '"', 'http_headers = { Authorization = "Bearer ' + token + '" }', "startup_timeout_sec = 20", "tool_timeout_sec = 180", ""].join("\n");
-  backupAndWrite(file, text.trimEnd() + "\n" + block);
-}
-
-for (const t of JSON_TARGETS) {
-  if (!fs.existsSync(t.file)) continue;
-  const data = JSON.parse(fs.readFileSync(t.file, "utf8"));
-  const servers = data[t.rootKey] && typeof data[t.rootKey] === "object" ? { ...data[t.rootKey] } : {};
-  if (!keepLegacy) {
-    for (const k of LEGACY_KEYS) { if (k in servers) { delete servers[k]; removedLegacy.push(t.label + ":" + k); } }
-  }
-  servers[serverName] = t.kind === "opencode"
-    ? { type: "remote", url: mcpUrl, headers: { Authorization: "Bearer " + token } }
-    : { type: "http", url: mcpUrl, headers: { Authorization: "Bearer " + token } };
-  data[t.rootKey] = servers;
-  backupAndWrite(t.file, JSON.stringify(data, null, 2) + "\n");
-}
-
-if (fs.existsSync(T3_SETTINGS)) {
-  try {
-    const data = JSON.parse(fs.readFileSync(T3_SETTINGS, "utf8"));
-    if (data && typeof data === "object" && data.mcpServers && typeof data.mcpServers === "object") {
-      if (!keepLegacy) {
-        for (const k of LEGACY_KEYS) { if (k in data.mcpServers) { delete data.mcpServers[k]; removedLegacy.push("T3 Code:" + k); } }
-      }
-      data.mcpServers[serverName] = { type: "http", url: mcpUrl, headers: { Authorization: "Bearer " + token } };
-      backupAndWrite(T3_SETTINGS, JSON.stringify(data, null, 2) + "\n");
-    }
+    preflight.status = response.status;
+    const body = await response.json();
+    preflight.ok = response.ok && body.jsonrpc === "2.0" && body.id === 1 &&
+      !body.error && !body.result?.isError && Array.isArray(body.result?.content) &&
+      body.result.content.some((item) => item.type === "text" && item.text?.trim());
   } catch {}
+  if (!preflight.ok) fail("Zenith could not verify this token. Check your connection and token. No files changed.");
 }
 
-const removedFolders = [];
-if (cleanupFolders && !dryRun) {
-  for (const dir of detected.legacyFoldersFound) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    removedFolders.push(dir);
+const updatedConfigs = [];
+const removedLegacyFolders = [];
+if (!dryRun) {
+  const backups = [];
+  const written = [];
+  try {
+    for (const change of planned) {
+      const backup = change.file + ".bak-" + Date.now();
+      fs.copyFileSync(change.file, backup, fs.constants.COPYFILE_EXCL);
+      backups.push({ ...change, backup });
+    }
+    for (const change of backups) {
+      if (fs.readFileSync(change.file, "utf8") !== change.original) throw new Error("Config changed");
+      written.push(change);
+      fs.writeFileSync(change.file, change.next, "utf8");
+      updatedConfigs.push(change.file);
+    }
+  } catch {
+    const restore = [];
+    for (const { file, backup } of written.reverse()) {
+      try { fs.copyFileSync(backup, file); } catch { restore.push(backup); }
+    }
+    fail(restore.length ? "Restore these backups manually: " + restore.join(", ") : "Could not update configs. Previous settings retained.");
+  }
+  if (cleanupFolders && preflight.ok) {
+    for (const dir of legacyFoldersFound) {
+      if (fs.lstatSync(dir).isSymbolicLink() || fs.realpathSync(dir) !== path.resolve(dir)) {
+        fail("Installed. Skipped linked profile folder: " + dir);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      removedLegacyFolders.push(dir);
+    }
   }
 }
 
-console.log(JSON.stringify({ ok: preflight.ok, mcpUrl, preflight, updatedConfigs: updated, removedLegacyServers: removedLegacy, removedLegacyFolders: removedFolders }, null, 2));
+console.log(JSON.stringify({
+  ok: true, mcpUrl, preflight, manual, updatedConfigs,
+  liveCheck: preflight.skipped ? "skipped" : "HTTP " + preflight.status,
+  removedLegacyServers: dryRun ? [] : removedLegacy,
+  removedLegacyFolders,
+  ...(dryRun ? { mode: "dry-run", wouldUpdate: planned.map((p) => p.file), wouldRemoveServers: removedLegacy, wouldRemoveFolders: cleanupFolders ? legacyFoldersFound : [] } : {}),
+}, null, 2));
 `;
 }

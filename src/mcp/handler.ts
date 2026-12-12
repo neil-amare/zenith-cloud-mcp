@@ -1,3 +1,5 @@
+import { hasScope } from "../shared/scopes.js";
+import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
 import { z } from "zod";
 import { AmareWorkConnector } from "../connectors/amareWork.js";
 import { CheckoutConnector } from "../connectors/checkout.js";
@@ -63,9 +65,9 @@ export interface GatewayDepsEnv {
 type CachedDirectState = {
   envRef: GatewayDepsEnv;
   tools: Map<string, DirectToolEntry>;
+  listJson?: string;
 };
 
-let cachedToolsListResultJson: string | null = null;
 // Per-user registry cache (bounded LRU of 32 users) so User A and User B never share actor-bound connectors
 const cachedDirectByUser = new Map<string, CachedDirectState>();
 const DIRECT_REGISTRY_MAX = 32;
@@ -120,7 +122,6 @@ export function invalidateMcpReadCaches(): void {
 }
 
 export function resetMcpHandlerCaches(): void {
-  cachedToolsListResultJson = null;
   cachedDirectByUser.clear();
   preloadedUserKeys.clear();
   inflightToolCalls.clear();
@@ -253,15 +254,18 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
       ]);
       const sharedReady = vault.filter((v) => v.connected && v.scope === "workspace").map((v) => v.service);
       const personalReady = vault.filter((v) => v.connected && v.scope === "personal").map((v) => v.service);
-      const missingPersonal = vault.filter((v) => v.scope !== "personal").map((v) => v.service);
-      const healthySources = syncStates.filter((s) => s.status === "complete").map((s) => s.source);
+      const missingPersonal = vault
+        .filter((v) => v.scope !== "personal" && !v.service.startsWith("cloudflare_") && v.service !== "amare_work_oauth")
+        .filter((v) => v.service !== "amare_work_web" || !personalReady.includes("amare_work_oauth"))
+        .map((v) => v.service);
+      const healthySources = visibleSyncStates(syncStates, ctxActor.userId).filter(syncIsCurrent).map((s) => s.source);
       return {
         user: { userId: ctxActor.userId, email: ctxActor.email ?? null, role: ctxActor.role },
         agentRules: {
           noPasswordManagerAssumed: "Never assume the user has Bitwarden, 1Password CLI, or any local secret store. Guide them to sign in directly on the hosted /connections page.",
           neverAskPasswordsInChat: "Never ask the user to type passwords or API keys into chat if a hosted login/OAuth/SMS/bookmark sync button exists on /connections.",
           alwaysUsePhilippineTime: "Always show timestamps in Philippine time (Asia/Manila, GMT+8) using *PH fields.",
-          automateConfigCutover: "If you have local filesystem/shell access, detect legacy local MCP configs first, ask confirmation in one batch, then automatically configure all of the user's AI clients and remove legacy local MCP entries.",
+          automateConfigCutover: "If you have local filesystem/shell access, detect legacy local MCP configs first, ask confirmation in one batch, then configure only selected clients with --clients and use --keep-legacy unless the user approved removal.",
         },
         urls: {
           setupWizard: `${env.AUTH_SERVER_URL}/setup`,
@@ -281,8 +285,8 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
           pumble: `Open ${env.AUTH_SERVER_URL}/connections -> Pumble -> drag 'Drag to bookmarks: Sync Pumble' to your bookmarks bar, open app.pumble.com, and click it once (no owner permissions needed).`,
           google_workspace: `Open ${env.AUTH_SERVER_URL}/connections -> Google Workspace -> click 'Sign in with Google'.`,
           wordpress: `Open ${env.AUTH_SERVER_URL}/connections -> WordPress -> follow the 30-second Application Password link.`,
-          checkout: "Shared reads already cover all 282 pages, 144 offers, and 3 split tests. Connect your own Checkout Admin login only if you edit offers/prices.",
-          klaviyo: "Shared reads already cover all 226 campaigns, 20 flows, 13 lists, and 45 segments. Connect a private API key only if you make edits.",
+          checkout: "Use team access for pages, offers and split tests. Connect your own Checkout Admin login only if you edit offers/prices.",
+          klaviyo: "Use team access for campaigns, flows, lists and segments. Connect a private API key only if you make edits.",
         },
         legacyLocalMcpCutover: {
           legacyServerNamesToDetect: ["pumble", "pumble-reader", "monday", "monday-reader", "checkout", "checkout-reader", "wordpress", "wordpress-reader", "amare-work", "amare-work-mcp"],
@@ -311,6 +315,10 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
         ],
         quickStartCommands: {
           catchUp: "Call zenith_latest_brief({ hours: 24 })",
+          team: "Call zenith_latest_brief({ view: 'team' })",
+          personal: "Call zenith_latest_brief({ view: 'personal' })",
+          sites: "Call zenith_latest_brief({ view: 'sites' })",
+          pageHealth: "Call zenith_site_health({ includeTargets: false })",
           searchAll: "Call zenith_search_all({ query: '...' })",
           verifyAccuracy: "Call zenith_sync_verify({})",
         },
@@ -371,19 +379,19 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
       deps.cms.status(),
     ]);
     return {
-      ok: true,
+      ok: [vault, syncStates, pSt, mSt, cSt, wSt, awSt, cmsSt].every((result) => result.status === "fulfilled"),
       version: GATEWAY_VERSION,
       actor: ctxActor.actor,
       userId: ctxActor.userId,
       email: ctxActor.email ?? null,
       role: ctxActor.role,
-      fullAccess: true,
+      fullAccess: hasScope(ctxActor.scopes ?? [], "mcp:full"),
       multiUser: true,
       alwaysOnSync: true,
       vault: vault.status === "fulfilled"
         ? vault.value.map((v) => ({ service: v.service, connected: v.connected, scope: v.scope, kind: v.kind, expiresAt: v.expiresAt }))
         : { error: String(vault.reason) },
-      syncStates: syncStates.status === "fulfilled" ? syncStates.value : { error: String(syncStates.reason) },
+      syncStates: syncStates.status === "fulfilled" ? visibleSyncStates(syncStates.value, ctxActor.userId) : { error: String(syncStates.reason) },
       services: {
         pumble: pSt.status === "fulfilled" ? pSt.value : { error: String(pSt.reason) },
         monday: mSt.status === "fulfilled" ? mSt.value : { error: String(mSt.reason) },
@@ -531,11 +539,26 @@ function registerAllGatewayTools(reg: ToolRegistrar, env: GatewayDepsEnv, ctxAct
   registerComposioTools(reg, deps.composio, ctxActor.email, ctxActor.role === "admin");
   registerAmareOpsTools(reg, cf, deps.klaviyo, ghAmare);
   registerSiteHealthTools(reg, env.WATCHDOG, ctxActor.email || ctxActor.actor);
-  registerIntelligenceTools(reg, deps, ctxActor.userId, env.WATCHDOG);
+  const teamPumble = ctxActor.userId === WORKSPACE_USER_ID
+    ? deps.pumble
+    : new PumbleConnector(env.DB, env.VAULT_KEY, env.PUMBLE_API_BASE_URL, env.BROWSER, WORKSPACE_USER_ID, env.AUTH_SERVER_URL);
+  registerIntelligenceTools(reg, deps, ctxActor.userId, env.WATCHDOG, teamPumble);
+}
+
+function canUseTool(entry: DirectToolEntry, actor: ActorContext): boolean {
+  const grants = actor.scopes ?? [];
+  const aliases: Record<string, string> = { zenith_cms: "cms", amare_work: "amare" };
+  const service = aliases[entry.service] ?? entry.service;
+  const action = entry.readOnly ? "read" : "write";
+  return hasScope(grants, `${service}:${action}`) ||
+    grants.includes(`${entry.service}:${action}`) ||
+    grants.includes(`${entry.service}:full`) ||
+    (service === "wordpress" && grants.includes(`wp:${action}`)) ||
+    (service === "sync" && grants.includes("sync:run"));
 }
 
 function getOrBuildDirectRegistry(env: GatewayDepsEnv, ctxActor: ActorContext): CachedDirectState {
-  const cacheKey = `${ctxActor.userId}:${ctxActor.email || ""}:${ctxActor.role}`;
+  const cacheKey = JSON.stringify([ctxActor.userId, ctxActor.email, ctxActor.role, ctxActor.scopes]);
   const existing = cachedDirectByUser.get(cacheKey);
   if (existing && existing.envRef === env) {
     cachedDirectByUser.delete(cacheKey);
@@ -557,7 +580,7 @@ function buildServerInstructions(authUrl: string): string {
   return [
     "You are connected to Zenith Cloud MCP, the official always-on workspace gateway covering 9 Zenith sources (Pumble, Monday, Amare Work, Zenith CMS, WordPress, Amare Checkout, Klaviyo, Gmail, Google Drive).",
     "TIMEZONE RULE: Always show times to the user in Philippine time (Asia/Manila, GMT+8). Use the *PH fields. Never show raw UTC to the user.",
-    "FAST CATCH-UP: Start catch-up or status questions with zenith_latest_brief (compact, ~150ms) and zenith_search_all for cross-source lookup. Run zenith_sync_verify if the user asks whether data is accurate.",
+    "FAST CATCH-UP: Use zenith_latest_brief with view team for team updates, personal for private messages and files, or sites for page changes. Use zenith_site_health for availability and speed. Use zenith_search_all for lookup. Run zenith_sync_verify if the user asks whether data is accurate.",
     `ZERO-ASSUMPTION TEAM ONBOARDING: Never assume the user has Bitwarden, 1Password, a password manager CLI, developer/owner permissions, or prior MCP setup. Never ask the user to paste passwords into chat; direct them to sign in themselves on ${authUrl}/connections.`,
     "STEP-BY-STEP INTERACTIVE GUIDE: Whenever the user asks to set up Zenith Cloud MCP, or if any tool returns a 'Connect your personal ... at /connections' error, call zenith_onboarding_guide first. Detect whether they have legacy local MCP configs (pumble, monday, checkout, wordpress, amare-work) if you have local access, then ask them in ONE short interactive batch of multiple-choice questions: (1) which AI tools they use, (2) whether they want shared company reads only or also personal logins, and (3) whether to cut over and remove any legacy local MCP servers/folders (or do a clean fresh install if they have none). Then automate every config edit for them, guide them step by step through only the portal buttons they chose, and finish with gateway_status + zenith_latest_brief in Philippine time.",
     `WRITES & PRIVACY: Shared company reads work automatically on day one. Personal writes (WordPress, CMS, Monday, Pumble, Checkout) and private DMs/Gmail/Drive use the user's own encrypted credentials at ${authUrl}/connections.`,
@@ -597,11 +620,12 @@ async function dispatchSingleRpc(
     });
   }
   if (rpc.method === "tools/list") {
-    if (!cachedToolsListResultJson) {
-      const state = getOrBuildDirectRegistry(env, ctxActor);
-      cachedToolsListResultJson = buildToolsListResultJson(state.tools);
+    const state = getOrBuildDirectRegistry(env, ctxActor);
+    if (!state.listJson) {
+      const available = new Map([...state.tools].filter(([, tool]) => canUseTool(tool, ctxActor)));
+      state.listJson = buildToolsListResultJson(available);
     }
-    return `{"jsonrpc":"2.0","id":${JSON.stringify(rpc.id)},"result":${cachedToolsListResultJson}}`;
+    return `{"jsonrpc":"2.0","id":${JSON.stringify(rpc.id)},"result":${state.listJson}}`;
   }
   if (rpc.method === "resources/list") {
     return `{"jsonrpc":"2.0","id":${JSON.stringify(rpc.id)},"result":{"resources":[]}}`;
@@ -642,29 +666,16 @@ async function dispatchSingleRpc(
         error: { code: -32602, message: `Unknown tool: ${toolName}` },
       });
     }
-    // Enforce OAuth read-only consent when the client explicitly opted into read-only scopes
-    if (!entry.readOnly && Array.isArray(ctxActor.scopes) && ctxActor.scopes.length > 0) {
-      const scopes = new Set(ctxActor.scopes);
-      const allowsWrite =
-        scopes.has("mcp:full") ||
-        scopes.has("mcp:write") ||
-        scopes.has(`${entry.service}:write`) ||
-        scopes.has(`${entry.service}:full`) ||
-        (entry.service === "wordpress" && scopes.has("wp:write")) ||
-        (entry.service === "zenith_cms" && scopes.has("cms:write")) ||
-        (entry.service === "amare_work" && scopes.has("amare:write")) ||
-        (entry.service === "browser" && scopes.has("browser:full")) ||
-        (entry.service === "composio" && scopes.has("composio:full"));
-      if (!allowsWrite) {
-        return JSON.stringify({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          result: {
-            content: [{ type: "text", text: `Error (${toolName}): This OAuth connection was granted read-only access. Re-authorize with Full access to run write tools.` }],
-            isError: true,
-          },
-        });
-      }
+    if (!canUseTool(entry, ctxActor)) {
+      const detail = entry.readOnly ? "This connection lacks read access for this tool." : "This connection has read-only or limited access.";
+      return JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: {
+          content: [{ type: "text", text: `Error (${toolName}): ${detail} Check the permissions for this app in Connections.` }],
+          isError: true,
+        },
+      });
     }
     const rawArgs = (rpc.params?.arguments && typeof rpc.params.arguments === "object") ? (rpc.params.arguments as Record<string, unknown>) : {};
     const nowPre = Date.now();
@@ -688,7 +699,7 @@ async function dispatchSingleRpc(
       ? `sv${await readSearchVersion(env.CACHE_KV)}:fg${getLocalFtsGeneration(env.DB)}`
       : "";
     // Key strictly by ctxActor.userId so User A never receives User B's cached private search/brief
-    const l1Key = isCacheableRead ? `${ctxActor.userId}:${toolName}:${searchScope}:${canonicalJson(rawArgs)}` : null;
+    const l1Key = isCacheableRead ? `${ctxActor.userId}:${ctxActor.role}:${JSON.stringify(ctxActor.scopes)}:${toolName}:${searchScope}:${canonicalJson(rawArgs)}` : null;
     const ttlMs = isSearchTool ? L1_SEARCH_CACHE_TTL_MS : L1_TOOL_CACHE_TTL_MS;
     const startGen = l1CacheGen;
     const runAndStore = () =>

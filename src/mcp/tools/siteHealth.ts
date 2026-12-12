@@ -127,7 +127,19 @@ export function registerSiteHealthTools(
     async ({ severity }) => {
       const sum = await requireWatchdog().getSiteHealth();
       const list = severity ? sum.incidents.filter((i) => i.severity === severity) : sum.incidents;
-      return { generatedAtPH: sum.generatedAtPh, count: list.length, incidents: list };
+      const totalCount =
+        severity === "critical"
+          ? sum.counts.criticalIncidents
+          : severity === "warning"
+            ? Math.max(0, sum.counts.openIncidents - sum.counts.criticalIncidents)
+            : sum.counts.openIncidents;
+      return {
+        generatedAtPH: sum.generatedAtPh,
+        count: totalCount,
+        shown: list.length,
+        truncated: totalCount > list.length,
+        incidents: list,
+      };
     },
     true,
   );

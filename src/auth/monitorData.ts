@@ -72,6 +72,7 @@ export interface MonitorAskView {
   updatedLabel: string;
   updatedPh: string;
   isPrivate: boolean;
+  relation?: "private" | "requested_by_me" | "mentioned" | "following" | "team";
   reviewed?: boolean;
   followed?: boolean;
   readLater?: boolean;
@@ -85,6 +86,7 @@ export interface MonitorTaskView {
   groupTitle: string;
   name: string;
   status: string;
+  statusBucket: "ready" | "in_progress" | "completed" | "excluded" | "unknown";
   owner: string;
   dueDate: string | null;
   url: string;
@@ -199,6 +201,9 @@ export interface MonitorSnapshot {
     openAsks: number;
     answeredAsks: number;
     activeTasks: number;
+    completedTasks: number;
+    excludedTasks: number;
+    unknownStatusTasks: number;
     readyTasks: number;
     inProgressTasks: number;
     tasksMatched: number;
@@ -290,7 +295,7 @@ function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardCo
 function extractMondayFields(
   columnsJson: string,
   schema: BoardColumnSchema | undefined,
-): { status: string; owner: string; dueDate: string | null } {
+): { status: string; owner: string; dueDate: string | null; assigneeIds: string[]; teamIds: string[] } {
   const parsed = safeJsonParse<Record<string, unknown>>(columnsJson, {}).value;
   const readStr = (id: string) => {
     const v = parsed[id];
@@ -317,7 +322,89 @@ function extractMondayFields(
     if (!status && typeof parsed.status === "string" && parsed.status.trim()) status = parsed.status.trim();
     if (!owner && typeof parsed.person === "string" && parsed.person.trim()) owner = parsed.person.trim();
   }
-  return { status: status || "Unspecified", owner, dueDate };
+  const peopleByCol = parsed.__peopleByCol && typeof parsed.__peopleByCol === "object" ? (parsed.__peopleByCol as Record<string, unknown>) : null;
+  let assigneeIds: string[] = [];
+  if (schema && peopleByCol) {
+    const ownerIdSet = new Set<string>();
+    for (const colId of schema.peopleIds) {
+      const vals = peopleByCol[colId];
+      if (Array.isArray(vals)) {
+        for (const v of vals) if (v !== null && v !== undefined && String(v).trim()) ownerIdSet.add(String(v).trim());
+      }
+    }
+    assigneeIds = [...ownerIdSet];
+  } else if (Array.isArray(parsed.__assigneeIds)) {
+    assigneeIds = parsed.__assigneeIds.map((x) => String(x).trim()).filter(Boolean);
+  }
+  const teamIds = Array.isArray(parsed.__teamIds) ? parsed.__teamIds.map((x) => String(x)).filter(Boolean) : [];
+  return { status: status || "Unspecified", owner, dueDate, assigneeIds, teamIds };
+}
+
+const EXCLUDED_STATUS_RE = /^\s*(scrap|scrapped|excluded|parked|archived|cancel|canceled|cancelled|postponed|paused|retired|n\/a|duplicate|deleted|not needed|on hold)\b/i;
+const NOT_DONE_RE = /\b(not|un|pending|waiting)\s+(ready|published|live|done|complete|completed)\b/i;
+const COMPLETED_STATUS_RE = /^\s*(done|published|published website|live|complete|completed|closed|shipped|resolved)\b/i;
+const READY_STATUS_RE = /\b(ready|approved|for review|for approval|qa ready|ready to publish|ready for launch)\b/i;
+const ACTIVE_STATUS_RE = /\b(to-?do|in progress|working|stuck|blocked|review|pending|waiting|draft|open|assigned|editing|design|revision|backlog|doing|started|scheduled|testing|qa|wip|follow.?up)\b/i;
+
+export function classifyMondayStatus(status: string): MonitorTaskView["statusBucket"] {
+  const clean = (status || "").trim();
+  if (!clean || /^unspecified$/i.test(clean)) return "unknown";
+  if (EXCLUDED_STATUS_RE.test(clean)) return "excluded";
+  if (!NOT_DONE_RE.test(clean) && COMPLETED_STATUS_RE.test(clean)) return "completed";
+  if (!NOT_DONE_RE.test(clean) && READY_STATUS_RE.test(clean)) return "ready";
+  if (ACTIVE_STATUS_RE.test(clean) || NOT_DONE_RE.test(clean)) return "in_progress";
+  return "unknown";
+}
+
+function splitOwners(raw: string): string[] {
+  const clean = (raw || "").trim();
+  if (!clean || /^unassigned$/i.test(clean)) return [];
+  return clean
+    .split(/[,;&]+/)
+    .map((part) => part.trim())
+    .filter((part) => Boolean(part) && !/^unassigned$/i.test(part));
+}
+
+interface VerifiedActorIdentity {
+  exactEmails: Set<string>;
+  exactFullNames: Set<string>;
+  ambiguousFullNames: Set<string>;
+  mondayExternalIds: Set<string>;
+  mondayByWorkspace: Map<string, Set<string>>;
+  otherConfirmedMondayIds: Set<string>;
+  pumbleExternalIds: Set<string>;
+}
+
+function normIdentityToken(raw: string | null | undefined): string {
+  return String(raw || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function matchesVerifiedNameOrEmail(identity: VerifiedActorIdentity, raw: string | null | undefined): boolean {
+  const clean = normIdentityToken(raw);
+  if (!clean) return false;
+  if (identity.exactEmails.has(clean)) return true;
+  if (!identity.ambiguousFullNames.has(clean) && identity.exactFullNames.has(clean)) return true;
+  for (const part of splitOwners(raw || "")) {
+    const p = normIdentityToken(part);
+    if (identity.exactEmails.has(p)) return true;
+    if (!identity.ambiguousFullNames.has(p) && identity.exactFullNames.has(p)) return true;
+  }
+  return false;
+}
+
+function matchesVerifiedMention(identity: VerifiedActorIdentity, text: string | null | undefined): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  for (const extId of identity.pumbleExternalIds) {
+    if (extId && (text.includes(`<@${extId}>`) || lower.includes(`@${extId.toLowerCase()}`))) return true;
+  }
+  for (const email of identity.exactEmails) {
+    if (email && lower.includes(email)) return true;
+  }
+  for (const full of identity.exactFullNames) {
+    if (full && lower.includes(`@${full}`)) return true;
+  }
+  return false;
 }
 
 export async function buildMonitorSnapshot(
@@ -341,8 +428,8 @@ export async function buildMonitorSnapshot(
   const sinceMs = todayPh ? Date.parse(manilaDayStartIso(nowMs)) : nowMs - windowHours * 3600_000;
   const sinceIso = new Date(sinceMs).toISOString();
   const q = String(opts.query || "").trim().toLowerCase();
-  const tasksLimit = Math.min(Math.max(opts.tasksLimit ?? 60, 20), 400);
-  const eventsLimit = Math.min(Math.max(opts.eventsLimit ?? 80, 20), 400);
+  const tasksLimit = Math.min(Math.max(opts.tasksLimit ?? 60, 20), 2000);
+  const eventsLimit = Math.min(Math.max(opts.eventsLimit ?? 80, 20), 2000);
   const scopeOwnerA = scope === "shared" ? WORKSPACE_USER_ID : actorUserId;
   const scopeOwnerB = WORKSPACE_USER_ID;
   const likeQ = q ? `%${q}%` : "";
@@ -353,7 +440,6 @@ export async function buildMonitorSnapshot(
     answeredAsksRes,
     feedRes,
     feedTotalRes,
-    privateHiddenRes,
     boardsRes,
     mondayRes,
     cmsSnap,
@@ -363,6 +449,11 @@ export async function buildMonitorSnapshot(
     dailyFeedRes,
     itemStateRes,
     savedViewsRes,
+    feedCatRes,
+    actorUserRow,
+    allUsersNameRes,
+    identityLinksRes,
+    pumblePersonRes,
   ] = await Promise.all([
     listAllSyncStates(db).catch(() => []),
     db
@@ -370,7 +461,7 @@ export async function buildMonitorSnapshot(
         `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
          FROM open_asks
          WHERE owner_user_id IN (?1, ?2) AND status = 'open'
-         ORDER BY updated_at DESC LIMIT 120`,
+         ORDER BY updated_at DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
       .all<{
@@ -391,7 +482,7 @@ export async function buildMonitorSnapshot(
         `SELECT id, owner_user_id, source, source_ref, ask_text, owner, due_date, status, evidence_url, cleared_reason, updated_at
          FROM open_asks
          WHERE owner_user_id IN (?1, ?2) AND status IN ('answered', 'likely_cleared')
-         ORDER BY updated_at DESC LIMIT 200`,
+         ORDER BY updated_at DESC`,
       )
       .bind(scopeOwnerA, scopeOwnerB)
       .all<{
@@ -452,23 +543,16 @@ export async function buildMonitorSnapshot(
           .bind(scopeOwnerA, scopeOwnerB, sinceIso)
     )
       .first<{ c: number }>(),
-    scope === "shared" && actorUserId !== WORKSPACE_USER_ID
-      ? db
-          .prepare("SELECT COUNT(*) as c FROM open_asks WHERE owner_user_id = ?1 AND status = 'open'")
-          .bind(actorUserId)
-          .first<{ c: number }>()
-          .catch(() => ({ c: 0 }))
-      : Promise.resolve({ c: 0 }),
     db
-      .prepare("SELECT id, name, columns_json FROM monday_boards WHERE LOWER(COALESCE(kind, '')) != 'private'")
-      .all<{ id: string; name: string; columns_json: string | null }>(),
+      .prepare("SELECT id, name, workspace_id, columns_json FROM monday_boards WHERE LOWER(COALESCE(kind, '')) != 'private'")
+      .all<{ id: string; name: string; workspace_id: string | null; columns_json: string | null }>(),
     db
       .prepare(
-        `SELECT i.id, i.board_id, i.name, i.group_title, i.creator, i.updated_at, i.columns_json, COALESCE(b.name, i.board_id) as board_name
+        `SELECT i.id, i.board_id, i.name, i.group_title, i.creator, i.updated_at, i.columns_json, COALESCE(b.name, i.board_id) as board_name, COALESCE(b.workspace_id, '') as workspace_id
          FROM monday_items i
          LEFT JOIN monday_boards b ON b.id = i.board_id
          WHERE i.deleted = 0 AND i.archived = 0 AND LOWER(COALESCE(b.kind, '')) != 'private'
-         ORDER BY i.updated_at DESC LIMIT 1200`,
+         ORDER BY i.updated_at DESC`,
       )
       .all<{
         id: string;
@@ -479,6 +563,7 @@ export async function buildMonitorSnapshot(
         updated_at: string | null;
         columns_json: string;
         board_name: string;
+        workspace_id: string;
       }>(),
     getSourceSnapshot<Record<string, unknown>>(db, "cms_summary").catch(() => null),
     getSourceSnapshot<Record<string, unknown>>(db, "klaviyo_summary").catch(() => null),
@@ -494,17 +579,117 @@ export async function buildMonitorSnapshot(
       .bind(scopeOwnerA, scopeOwnerB, new Date(nowMs - 7 * 86400_000).toISOString())
       .all<{ manila_day: string; c: number }>()
       .catch(() => ({ results: [] as Array<{ manila_day: string; c: number }> })),
-    db
-      .prepare("SELECT item_key, reviewed_at, snoozed_until, followed, read_later FROM monitor_user_item_state WHERE user_id = ?1")
-      .bind(actorUserId)
-      .all<{ item_key: string; reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }>()
-      .catch(() => ({ results: [] as Array<{ item_key: string; reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }> })),
-    db
-      .prepare("SELECT id, label, query_json, created_at FROM monitor_saved_views WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 12")
-      .bind(actorUserId)
-      .all<{ id: string; label: string; query_json: string; created_at: string }>()
-      .catch(() => ({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> })),
+    scope === "personal"
+      ? db
+          .prepare("SELECT item_key, reviewed_at, snoozed_until, followed, read_later FROM monitor_user_item_state WHERE user_id = ?1")
+          .bind(actorUserId)
+          .all<{ item_key: string; reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }>()
+          .catch(() => ({ results: [] as Array<{ item_key: string; reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }> }))
+      : Promise.resolve({ results: [] as Array<{ item_key: string; reviewed_at: string | null; snoozed_until: string | null; followed: number; read_later: number }> }),
+    scope === "personal"
+      ? db
+          .prepare("SELECT id, label, query_json, created_at FROM monitor_saved_views WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 12")
+          .bind(actorUserId)
+          .all<{ id: string; label: string; query_json: string; created_at: string }>()
+          .catch(() => ({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }))
+      : Promise.resolve({ results: [] as Array<{ id: string; label: string; query_json: string; created_at: string }> }),
+    (q
+      ? db
+          .prepare(
+            `SELECT owner_user_id, source, container, actor, title, summary
+             FROM change_feed
+             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
+               AND (LOWER(title) LIKE ?4 OR LOWER(summary) LIKE ?4 OR LOWER(container) LIKE ?4 OR LOWER(actor) LIKE ?4 OR LOWER(source) LIKE ?4)`,
+          )
+          .bind(scopeOwnerA, scopeOwnerB, sinceIso, likeQ)
+      : db
+          .prepare(
+            `SELECT owner_user_id, source, container, actor, title, summary
+             FROM change_feed
+             WHERE owner_user_id IN (?1, ?2) AND ts >= ?3`,
+          )
+          .bind(scopeOwnerA, scopeOwnerB, sinceIso)
+    )
+      .all<{ owner_user_id: string; source: string; container: string; actor: string; title: string; summary: string }>()
+      .catch(() => ({ results: [] as Array<{ owner_user_id: string; source: string; container: string; actor: string; title: string; summary: string }> })),
+    scope === "personal" && actorUserId !== WORKSPACE_USER_ID
+      ? db.prepare("SELECT id, email, name FROM users WHERE id = ?1").bind(actorUserId).first<{ id: string; email: string; name: string | null }>().catch(() => null)
+      : Promise.resolve(null),
+    scope === "personal" && actorUserId !== WORKSPACE_USER_ID
+      ? db.prepare("SELECT id, name FROM users").all<{ id: string; name: string | null }>().catch(() => ({ results: [] as Array<{ id: string; name: string | null }> }))
+      : Promise.resolve({ results: [] as Array<{ id: string; name: string | null }> }),
+    scope === "personal" && actorUserId !== WORKSPACE_USER_ID
+      ? db
+          .prepare("SELECT user_id, service, workspace_ref, external_id, external_email, display_name FROM user_identity_links WHERE status = 'confirmed'")
+          .all<{ user_id: string; service: string; workspace_ref: string; external_id: string; external_email: string; display_name: string }>()
+          .catch(() => ({ results: [] as Array<{ user_id: string; service: string; workspace_ref: string; external_id: string; external_email: string; display_name: string }> }))
+      : Promise.resolve({ results: [] as Array<{ user_id: string; service: string; workspace_ref: string; external_id: string; external_email: string; display_name: string }> }),
+    scope === "personal" && actorUserId !== WORKSPACE_USER_ID
+      ? db
+          .prepare("SELECT id, email, name FROM pumble_people WHERE LOWER(email) = LOWER((SELECT email FROM users WHERE id = ?1))")
+          .bind(actorUserId)
+          .all<{ id: string; email: string | null; name: string | null }>()
+          .catch(() => ({ results: [] as Array<{ id: string; email: string | null; name: string | null }> }))
+      : Promise.resolve({ results: [] as Array<{ id: string; email: string | null; name: string | null }> }),
   ]);
+
+  const identity: VerifiedActorIdentity = {
+    exactEmails: new Set<string>(),
+    exactFullNames: new Set<string>(),
+    ambiguousFullNames: new Set<string>(),
+    mondayExternalIds: new Set<string>(),
+    mondayByWorkspace: new Map<string, Set<string>>(),
+    otherConfirmedMondayIds: new Set<string>(),
+    pumbleExternalIds: new Set<string>(),
+  };
+  const fullNameOwners = new Map<string, Set<string>>();
+  const recordNameOwner = (uid: string, rawName: string | null | undefined) => {
+    const n = normIdentityToken(rawName);
+    if (!n || !n.includes(" ")) return;
+    const owners = fullNameOwners.get(n) || new Set<string>();
+    owners.add(uid);
+    fullNameOwners.set(n, owners);
+  };
+  for (const u of allUsersNameRes.results || []) {
+    recordNameOwner(u.id, u.name);
+  }
+  if (actorUserRow?.email) identity.exactEmails.add(normIdentityToken(actorUserRow.email));
+  if (actorUserRow?.name) {
+    const full = normIdentityToken(actorUserRow.name);
+    if (full.includes(" ")) identity.exactFullNames.add(full);
+  }
+  for (const link of identityLinksRes.results || []) {
+    recordNameOwner(link.user_id, link.display_name);
+    if (link.user_id !== actorUserId) {
+      if (link.service === "monday" && link.external_id) identity.otherConfirmedMondayIds.add(String(link.external_id).trim());
+      continue;
+    }
+    if (link.external_email) identity.exactEmails.add(normIdentityToken(link.external_email));
+    if (link.display_name) {
+      const dn = normIdentityToken(link.display_name);
+      if (dn.includes(" ")) identity.exactFullNames.add(dn);
+    }
+    if (link.service === "monday" && link.external_id) {
+      const eid = String(link.external_id).trim();
+      identity.mondayExternalIds.add(eid);
+      const ws = String(link.workspace_ref || "").trim();
+      const set = identity.mondayByWorkspace.get(ws) || new Set<string>();
+      set.add(eid);
+      identity.mondayByWorkspace.set(ws, set);
+    }
+    if (link.service === "pumble" && link.external_id) identity.pumbleExternalIds.add(String(link.external_id).trim());
+  }
+  for (const pp of pumblePersonRes.results || []) {
+    if (pp.id) identity.pumbleExternalIds.add(String(pp.id).trim());
+    if (pp.email) identity.exactEmails.add(normIdentityToken(pp.email));
+    if (pp.name) {
+      const pn = normIdentityToken(pp.name);
+      if (pn.includes(" ")) identity.exactFullNames.add(pn);
+    }
+  }
+  for (const [nameKey, owners] of fullNameOwners.entries()) {
+    if (owners.size > 1) identity.ambiguousFullNames.add(nameKey);
+  }
 
   const itemStateByKey = new Map((itemStateRes.results || []).map((s) => [s.item_key, s]));
   const savedViews: MonitorSavedView[] = (savedViewsRes.results || []).map((v) => ({
@@ -521,6 +706,23 @@ export async function buildMonitorSnapshot(
 
   const stateByKey = new Map(syncStates.map((s) => [s.source, s]));
   const sources: MonitorSourceHealth[] = SOURCE_DEFS.map((def) => {
+    // In shared/meeting scope, never read or expose the signed-in user's personal sync state or error text
+    if (def.perTeammate && scope === "shared") {
+      return {
+        source: def.source,
+        name: def.name,
+        status: "missing",
+        perTeammate: true,
+        lastSyncLabel: null,
+        lastSyncPh: null,
+        newestLabel: null,
+        newestPh: null,
+        fetched: null,
+        expected: null,
+        ageMinutes: null,
+        lastError: null,
+      };
+    }
     const row = def.perTeammate
       ? (actorUserId === WORKSPACE_USER_ID ? stateByKey.get(def.source) : stateByKey.get(`${def.source}:${actorUserId}`))
       : stateByKey.get(def.source);
@@ -571,6 +773,12 @@ export async function buildMonitorSnapshot(
     const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : null;
     const reason = r.cleared_reason || (rawUrl.startsWith("reply:") ? rawUrl.replace(/^reply:[a-z]+:[^\s]+\s*/i, "Replied ") : null);
     const st = itemStateByKey.get(`ask:${r.id}`);
+    const isPrivate = r.owner_user_id !== WORKSPACE_USER_ID;
+    let relation: MonitorAskView["relation"] = "team";
+    if (isPrivate) relation = "private";
+    else if (st?.followed) relation = "following";
+    else if (scope === "personal" && matchesVerifiedMention(identity, r.ask_text)) relation = "mentioned";
+    else if (scope === "personal" && matchesVerifiedNameOrEmail(identity, r.owner)) relation = "requested_by_me";
     return {
       id: r.id,
       source: r.source,
@@ -585,7 +793,8 @@ export async function buildMonitorSnapshot(
       clearedReason: reason,
       updatedLabel: formatRelativeAge(r.updated_at, nowMs) || ph,
       updatedPh: ph,
-      isPrivate: r.owner_user_id !== WORKSPACE_USER_ID,
+      isPrivate,
+      relation,
       reviewed: Boolean(st?.reviewed_at),
       followed: Boolean(st?.followed),
       readLater: Boolean(st?.read_later),
@@ -594,34 +803,70 @@ export async function buildMonitorSnapshot(
   };
 
   const sevRank: Record<AskSeverity, number> = { critical: 0, high: 1, normal: 2 };
+  const askMatchesScopeAndQuery = (a: MonitorAskView): boolean => {
+    if (scope === "personal" && a.relation === "team") return false;
+    if (q) {
+      const hay = `${a.text} ${a.owner} ${a.container} ${a.source}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  };
   const openAsks = (openAsksRes.results || [])
     .map(mapAsk)
-    .filter((a): a is MonitorAskView => a !== null)
+    .filter((a): a is MonitorAskView => a !== null && askMatchesScopeAndQuery(a))
     .sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
   const answeredAsks = (answeredAsksRes.results || [])
     .map(mapAsk)
-    .filter((a): a is MonitorAskView => a !== null);
+    .filter((a): a is MonitorAskView => a !== null && askMatchesScopeAndQuery(a));
 
-  const allTasks: MonitorTaskView[] = (mondayRes.results || []).map((t) => {
-    const { status, owner, dueDate } = extractMondayFields(t.columns_json || "{}", boardSchemas.get(t.board_id));
+  const rawParsedTasks = (mondayRes.results || []).map((t) => {
+    const { status, owner, dueDate, assigneeIds } = extractMondayFields(t.columns_json || "{}", boardSchemas.get(t.board_id));
     const ts = t.updated_at || new Date(nowMs).toISOString();
     const ph = formatPhTime(ts) || ts;
+    const statusBucket = classifyMondayStatus(status);
     return {
-      id: t.id,
-      boardId: t.board_id,
-      boardName: String(t.board_name || "").replace(/[\u2014\u2013]/g, "-"),
-      groupTitle: t.group_title || "Active",
-      name: String(t.name || "").replace(/[\u2014\u2013]/g, "-"),
-      status,
-      owner: owner || "Unassigned",
-      dueDate,
-      url: `https://tryzenith.monday.com/boards/${encodeURIComponent(t.board_id)}/pulses/${encodeURIComponent(t.id)}`,
-      category: categorizeItem(`${t.name} ${t.group_title || ""}`, "monday", t.board_name),
-      updatedLabel: formatRelativeAge(ts, nowMs) || ph,
-      updatedPh: ph,
+      assigneeIds,
+      workspaceId: String(t.workspace_id || "").trim(),
+      view: {
+        id: t.id,
+        boardId: t.board_id,
+        boardName: String(t.board_name || "").replace(/[\u2014\u2013]/g, "-"),
+        groupTitle: t.group_title || "Active",
+        name: String(t.name || "").replace(/[\u2014\u2013]/g, "-"),
+        status,
+        statusBucket,
+        owner: owner || "Unassigned",
+        dueDate,
+        url: `https://tryzenith.monday.com/boards/${encodeURIComponent(t.board_id)}/pulses/${encodeURIComponent(t.id)}`,
+        category: categorizeItem(`${t.name} ${t.group_title || ""}`, "monday", t.board_name),
+        updatedLabel: formatRelativeAge(ts, nowMs) || ph,
+        updatedPh: ph,
+      } as MonitorTaskView,
     };
   });
-  const matchedTasks = q
+  const scopedParsedTasks = scope === "personal"
+    ? rawParsedTasks.filter(({ assigneeIds, workspaceId, view }) => {
+        const wsIds = workspaceId ? identity.mondayByWorkspace.get(workspaceId) : undefined;
+        const defaultIds = identity.mondayByWorkspace.get("");
+        // When board workspace is known, never match a link scoped to a different workspace
+        const actorMonIds = workspaceId
+          ? new Set<string>([...(wsIds || []), ...(defaultIds || [])])
+          : identity.mondayExternalIds;
+        if (assigneeIds.length > 0) {
+          // When stable Monday assignee IDs exist, never let display-name matching override a conflicting ID
+          if (actorMonIds.size > 0) {
+            return assigneeIds.some((id) => actorMonIds.has(id));
+          }
+          // If board workspace is known and actor only has links in OTHER workspaces, do not fall through to name match
+          if (workspaceId && identity.mondayExternalIds.size > 0) return false;
+          // Actor has no confirmed Monday ID yet: reject if all assignee IDs belong to other confirmed accounts
+          if (assigneeIds.every((id) => identity.otherConfirmedMondayIds.has(id))) return false;
+        }
+        return matchesVerifiedNameOrEmail(identity, view.owner);
+      })
+    : rawParsedTasks;
+  const allTasks: MonitorTaskView[] = scopedParsedTasks.map((x) => x.view);
+  const queryFilteredAllTasks = q
     ? allTasks.filter((t) =>
         t.name.toLowerCase().includes(q) ||
         t.boardName.toLowerCase().includes(q) ||
@@ -630,8 +875,12 @@ export async function buildMonitorSnapshot(
         t.status.toLowerCase().includes(q),
       )
     : allTasks;
-  const tasksHasMore = matchedTasks.length > tasksLimit;
-  const tasks = matchedTasks.slice(0, tasksLimit);
+  const completedTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "completed").length;
+  const excludedTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "excluded").length;
+  const unknownStatusTasksCount = queryFilteredAllTasks.filter((t) => t.statusBucket === "unknown").length;
+  const actionableTasks = queryFilteredAllTasks.filter((t) => t.statusBucket !== "completed" && t.statusBucket !== "excluded");
+  const tasksHasMore = actionableTasks.length > tasksLimit;
+  const tasks = actionableTasks.slice(0, tasksLimit);
 
   const rawFeedRows = feedRes.results || [];
   const eventsHasMore = rawFeedRows.length > eventsLimit;
@@ -703,6 +952,7 @@ export async function buildMonitorSnapshot(
   const alerts: MonitorAlertView[] = [];
   for (const s of sources) {
     const def = SOURCE_DEFS.find((d) => d.source === s.source);
+    if (s.perTeammate && scope === "shared") continue;
     if (s.status === "missing" && s.perTeammate) {
       alerts.push({
         level: "info",
@@ -753,10 +1003,13 @@ export async function buildMonitorSnapshot(
     engineering: 0,
   };
   for (const a of openAsks) categoryCounts[a.category]++;
-  for (const t of allTasks) categoryCounts[t.category]++;
-  for (const e of events) categoryCounts[e.category]++;
+  for (const t of actionableTasks) categoryCounts[t.category]++;
+  for (const e of feedCatRes.results || []) {
+    categoryCounts[categorizeItem(`${e.title} ${e.summary}`, e.source, e.container)]++;
+  }
 
-  const healthySources = sources.filter((s) => s.status === "complete").length;
+  const healthySources = sources.filter((s) => !(s.perTeammate && scope === "shared") && s.status === "complete").length;
+  const totalSourcesCount = scope === "shared" ? sources.filter((s) => !s.perTeammate).length : sources.length;
 
   // Build unified calendar items (Monday due dates, campaign windows, ask due dates)
   const calendarItems: MonitorCalendarItem[] = [];
@@ -770,11 +1023,10 @@ export async function buildMonitorSnapshot(
     return formatPhDateStamp(parsed);
   };
   let missingDueDateTasks = 0;
-  for (const t of allTasks) {
+  for (const t of actionableTasks) {
     const dk = isoToDateKey(t.dueDate);
-    const isDone = /^\s*(done|published|live|complete|completed|scrapped|archived|cancel|postponed|paused|retired)\b/i.test(t.status);
     if (!dk) {
-      if (!isDone) missingDueDateTasks++;
+      missingDueDateTasks++;
       continue;
     }
     calendarItems.push({
@@ -787,10 +1039,13 @@ export async function buildMonitorSnapshot(
       owner: t.owner,
       url: t.url,
       category: t.category,
-      overdue: dk < todayDateKey && !isDone,
+      overdue: dk < todayDateKey,
     });
   }
-  for (const c of campaigns) {
+  const matchedCampaigns = q
+    ? campaigns.filter((c) => `${c.slug} ${c.landingPage || ""} ${c.status}`.toLowerCase().includes(q))
+    : campaigns;
+  for (const c of matchedCampaigns) {
     const endDk = isoToDateKey(c.endAtIso);
     if (endDk) {
       calendarItems.push({
@@ -860,23 +1115,28 @@ export async function buildMonitorSnapshot(
   let readyTasks = 0;
   let inProgressTasks = 0;
   let openActiveTasks = 0;
-  for (const t of allTasks) {
-    const excluded = /^\s*(scrapped|archived|cancel|postponed|paused|retired)\b/i.test(t.status);
-    if (excluded) continue;
-    const key = t.owner || "Unassigned";
-    if (key === "Unassigned") unassignedTasks++;
-    const cur = ownerMap.get(key) || { owner: key, tasks: 0, ready: 0, inProgress: 0 };
-    cur.tasks++;
-    const notReady = /\b(not|un|pending|waiting)\s+(ready|published|live|done)\b/i.test(t.status);
-    if (!notReady && /\b(ready|published|done|live|complete|completed)\b/i.test(t.status)) {
-      cur.ready++;
-      readyTasks++;
-    } else {
-      cur.inProgress++;
-      inProgressTasks++;
-    }
+  for (const t of actionableTasks) {
+    const isReady = t.statusBucket === "ready";
+    if (isReady) readyTasks++;
+    else inProgressTasks++;
     openActiveTasks++;
-    ownerMap.set(key, cur);
+    const owners = splitOwners(t.owner);
+    if (owners.length === 0) {
+      unassignedTasks++;
+      const cur = ownerMap.get("Unassigned") || { owner: "Unassigned", tasks: 0, ready: 0, inProgress: 0 };
+      cur.tasks++;
+      if (isReady) cur.ready++;
+      else cur.inProgress++;
+      ownerMap.set("Unassigned", cur);
+    } else {
+      for (const person of owners) {
+        const cur = ownerMap.get(person) || { owner: person, tasks: 0, ready: 0, inProgress: 0 };
+        cur.tasks++;
+        if (isReady) cur.ready++;
+        else cur.inProgress++;
+        ownerMap.set(person, cur);
+      }
+    }
   }
   const sortedOwners = [...ownerMap.values()].sort((a, b) => b.tasks - a.tasks);
   const topSix = sortedOwners.slice(0, 6);
@@ -911,13 +1171,16 @@ export async function buildMonitorSnapshot(
     todaySummary,
     counts: {
       healthySources,
-      totalSources: sources.length,
+      totalSources: totalSourcesCount,
       openAsks: openAsks.length,
       answeredAsks: answeredAsks.length,
       activeTasks: openActiveTasks,
+      completedTasks: completedTasksCount,
+      excludedTasks: excludedTasksCount,
+      unknownStatusTasks: unknownStatusTasksCount,
       readyTasks,
       inProgressTasks,
-      tasksMatched: matchedTasks.length,
+      tasksMatched: actionableTasks.length,
       overdueItems,
       missingDueDateTasks,
       unassignedTasks,
@@ -925,7 +1188,7 @@ export async function buildMonitorSnapshot(
       eventsShown: events.length,
       activeCampaigns: activeCampCount,
       alerts: alerts.filter((a) => a.level !== "info").length,
-      privateHiddenCount: Number(privateHiddenRes?.c || 0),
+      privateHiddenCount: 0,
     },
     categoryCounts,
     alerts,

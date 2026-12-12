@@ -13,22 +13,25 @@ Official multi-user Cloudflare Workers MCP gateway for the Zenith team. Runs bac
 ```bash
 cp wrangler.auth.jsonc.example wrangler.auth.jsonc
 cp wrangler.mcp.jsonc.example wrangler.mcp.jsonc
+cp wrangler.watchdog.jsonc.example wrangler.watchdog.jsonc
 ```
 
 2. Create Cloudflare resources (one-time):
 
 ```bash
 npx wrangler d1 create zenith-cloud-mcp
+npx wrangler d1 create zenith-watchdog
+npx wrangler queues create zenith-watch-http
+npx wrangler queues create zenith-watch-dlq
 npx wrangler kv namespace create ZENITH_MCP_KV
 npx wrangler r2 bucket create zenith-cloud-mcp-artifacts
 ```
 
-3. Apply all 9 D1 migrations in order:
+3. Fill in the resource IDs. Watchdog reads the main database through `SYNC_DB` and stores checks in `HEALTH_DB`. For fresh databases, apply each migration set in order. For existing databases, check the applied migrations before running pending files.
 
 ```bash
-for f in migrations/0001_init.sql migrations/0002_intelligence.sql migrations/0003_always_on_sync.sql migrations/0004_locks_and_reliability.sql migrations/0005_amare_pumble_reliability.sql migrations/0006_multi_user.sql migrations/0007_fts_and_feed_isolation.sql migrations/0008_v2_turbo_search_and_indexes.sql migrations/0009_multi_user_isolation_and_sessions.sql; do
-  npx wrangler d1 execute zenith-cloud-mcp --remote -c wrangler.mcp.jsonc --file="$f"
-done
+npx wrangler d1 migrations apply zenith-cloud-mcp --remote -c wrangler.mcp.jsonc
+npx wrangler d1 migrations apply zenith-watchdog --remote -c wrangler.watchdog.jsonc
 ```
 
 4. Set required Worker secrets:
@@ -52,11 +55,11 @@ npx wrangler secret put GOOGLE_CLIENT_ID -c wrangler.mcp.jsonc
 npx wrangler secret put GOOGLE_CLIENT_SECRET -c wrangler.mcp.jsonc
 ```
 
-5. Verify locally and deploy both Workers:
+5. Verify locally and deploy Watchdog, Auth and the MCP gateway:
 
 ```bash
 npm run typecheck && npm test
 npm run deploy
 ```
 
-6. Sign up with your admin `@amaregroup.ph` email at `/signup`, switch to the **Workspace Shared Sync Vault** tab on `/connections`, connect the shared company read accounts, and verify live with `zenith_sync_verify`.
+6. Sign up with your admin `@amaregroup.ph` email at `/signup`, switch to the **Team logins** tab on `/connections`, connect the shared company read accounts, and verify live with `zenith_sync_verify`.

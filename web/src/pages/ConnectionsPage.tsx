@@ -12,7 +12,6 @@ import {
   KeyRound,
   Link2,
   Mail,
-  Plug,
   Search,
   Shield,
   ShieldOff,
@@ -21,7 +20,6 @@ import {
   UserCheck,
   UserX,
   X,
-  Zap,
 } from "lucide-react";
 
 import type { ConnectedAppView, ConnectionsData, ServiceView, TeamAdoptionView, TeamMemberView, TokenView } from "../../../src/auth/portalData";
@@ -77,14 +75,14 @@ function StatusBadge({ state }: { state: ServiceView["state"] }) {
     return (
       <Badge variant="success">
         <StatusDot tone="success" />
-        Connected
+        Login saved
       </Badge>
     );
   if (state === "shared")
     return (
       <Badge variant="success">
         <StatusDot tone="success" />
-        Working (team access)
+        Team access
       </Badge>
     );
   return (
@@ -625,35 +623,6 @@ function ServiceSubline({ svc }: { svc: ServiceView }) {
   );
 }
 
-function PrimaryCta({ data, svc, onOpenManage }: { data: ConnectionsData; svc: ServiceView; onOpenManage: () => void }) {
-  if (svc.id === "zenith_cms") {
-    return (
-      <Button type="button" size="sm" variant={svc.ownScope ? "ghost" : "default"} onClick={onOpenManage}>
-        {svc.ownScope ? "Reconnect" : "Sign in"}
-      </Button>
-    );
-  }
-  if (svc.id === "wordpress" && !svc.ownScope) {
-    return (
-      <Button asChild size="sm" variant="outline">
-        <a href={`/connect/wordpress/start?scope=${encodeURIComponent(data.editingScope)}`}>Approve</a>
-      </Button>
-    );
-  }
-  if (svc.id === "google_workspace") {
-    if (!data.googleOAuthReady) return null;
-    const connected = svc.state !== "missing";
-    return (
-      <PostForm action="/connect/google/start">
-        <SubmitButton size="sm" variant={connected ? "ghost" : "default"}>
-          {connected ? "Reconnect" : "Sign in with Google"}
-        </SubmitButton>
-      </PostForm>
-    );
-  }
-  return null;
-}
-
 const UNLOCKS: Partial<Record<ServiceView["id"], string>> = {
   google_workspace: "Lets your AI search your own Gmail and Drive. Only you can see them.",
   amare_work_web: "Lets your AI read and reply in your own Amare Work chats.",
@@ -670,7 +639,6 @@ function ServiceRow({ data, svc, unlock }: { data: ConnectionsData; svc: Service
   const [manageOpen, setManageOpen] = React.useState(() => svc.id === "amare_work_web" && data.smsPending);
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const isConnected = svc.state === "connected";
-  const testFormId = `test-${svc.id}`;
   const hasData = svc.state !== "missing";
 
   return (
@@ -692,52 +660,23 @@ function ServiceRow({ data, svc, unlock }: { data: ConnectionsData; svc: Service
           )}
         </div>
         <div className="flex w-full min-w-0 shrink-0 flex-wrap items-center gap-1.5 pl-11 sm:w-auto sm:flex-nowrap sm:pl-0">
-          <PrimaryCta data={data} svc={svc} onOpenManage={() => setManageOpen(true)} />
           {hasData && (
-            <PostForm action="/connections/test" id={testFormId} className="hidden sm:block">
+            <PostForm action="/connections/test">
               <ScopeInput data={data} />
               <Hidden name="service" value={svc.id} />
               <SubmitButton size="sm" variant="ghost">
-                Test live
+                {svc.id === "checkout" ? "Check settings" : "Test login"}
               </SubmitButton>
             </PostForm>
           )}
-          <Button type="button" size="sm" variant="outline" onClick={() => setManageOpen(true)} aria-haspopup="dialog">
-            {isConnected ? "Manage" : svc.state === "shared" ? "Use my login" : "Connect"}
-          </Button>
-          {hasData && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button type="button" size="icon-sm" variant="ghost" aria-label={`More actions for ${svc.name}`} className="ml-auto sm:ml-0">
-                  <Ellipsis />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-52">
-                <DropdownMenuLabel className="text-xs font-normal text-zinc-500">{svc.name}</DropdownMenuLabel>
-                <DropdownMenuItem
-                  onSelect={() => {
-                    toast.loading(`Testing ${svc.name} live...`);
-                    submitFormById(testFormId);
-                  }}
-                >
-                  <Zap />
-                  Test live connection
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setManageOpen(true)}>
-                  <Plug />
-                  {isConnected ? "Manage connection" : "Connect personal login"}
-                </DropdownMenuItem>
-                {svc.canDisconnect && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem variant="destructive" onSelect={() => setConfirmOpen(true)}>
-                      <Trash2 />
-                      Disconnect
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+          {svc.id === "google_workspace" && !hasData && data.googleOAuthReady ? (
+            <PostForm action="/connect/google/start">
+              <SubmitButton size="sm">Sign in with Google</SubmitButton>
+            </PostForm>
+          ) : (
+            <Button type="button" size="sm" variant="outline" onClick={() => setManageOpen(true)} aria-haspopup="dialog">
+              {isConnected ? "Manage" : svc.state === "shared" ? "Use my login" : "Connect"}
+            </Button>
           )}
         </div>
       </div>
@@ -853,8 +792,8 @@ function Toolbar({
 }) {
   const opts: Array<{ id: Filter; label: string }> = [
     { id: "all", label: "All" },
-    { id: "connected", label: "Working" },
-    { id: "available", label: "Optional" },
+    { id: "connected", label: "Saved" },
+    { id: "available", label: "Available" },
   ];
   return (
     <div className="mt-6 flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -1032,7 +971,7 @@ function TokensBlock({ data }: { data: ConnectionsData }) {
 }
 
 /** Raw endpoint URL and API tokens, folded away so marketers never see them. Content stays mounted so #connMcpUrl always exists. */
-function CodingAgentsCard({ data, showTokens }: { data: ConnectionsData; showTokens: boolean }) {
+function CodingAgentsCard({ data }: { data: ConnectionsData }) {
   const [open, setOpen] = React.useState(() => data.reveal?.kind === "token");
   const panelId = React.useId();
   return (
@@ -1060,7 +999,7 @@ function CodingAgentsCard({ data, showTokens }: { data: ConnectionsData; showTok
           <p className="text-[13px] font-medium text-zinc-950">Server address</p>
           <EndpointChip mcpUrl={data.mcpUrl} />
         </div>
-        {showTokens && <TokensBlock data={data} />}
+        <TokensBlock data={data} />
       </div>
     </section>
   );
@@ -1244,19 +1183,19 @@ function AdoptionSummary({ adoption }: { adoption: TeamAdoptionView }) {
   return (
     <div className="mt-6 grid min-w-0 gap-3 sm:grid-cols-2">
       <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
-        <p className="text-xs font-medium text-zinc-500">Active this week</p>
+        <p className="text-xs font-medium text-zinc-500">Active in 7 days</p>
         <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">
           {adoption.activeThisWeek}
           <span className="ml-1 text-base font-medium text-zinc-400">of {adoption.totalActiveMembers}</span>
         </p>
-        <div role="img" aria-label={`${pct}% of teammates active this week`} className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+        <div role="img" aria-label={`${pct}% of teammates active in 7 days`} className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
           <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
         </div>
       </div>
       <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
-        <p className="text-xs font-medium text-zinc-500">AI queries this week</p>
+        <p className="text-xs font-medium text-zinc-500">Successful actions in 7 days</p>
         <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">{adoption.weeklyToolCalls.toLocaleString()}</p>
-        <p className="mt-3 truncate text-[12.5px] text-zinc-500">Across the whole team, all connected AI apps.</p>
+        <p className="mt-3 text-[12.5px] text-zinc-500">Includes sign-ins, account changes and AI tool calls.</p>
       </div>
     </div>
   );
@@ -1304,7 +1243,7 @@ function TeamSection({ team, adoption }: { team: TeamMemberView[]; adoption: Tea
                   <div className="truncate font-mono text-xs text-zinc-500">{u.email}</div>
                   <div className="mt-1 flex min-w-0 flex-wrap gap-x-3 text-xs text-zinc-500">
                     <span className="truncate">Last active {u.lastActiveLabel || "never"}</span>
-                    <span className="tabular-nums">{(u.weeklyCalls ?? 0).toLocaleString()} queries this week</span>
+                    <span className="tabular-nums">{(u.weeklyCalls ?? 0).toLocaleString()} actions in 7 days</span>
                   </div>
                 </div>
                 <div className="shrink-0">{u.isSelf ? <span className="pr-1 text-[13px] text-zinc-400">You</span> : <MemberActions member={u} />}</div>
@@ -1318,7 +1257,7 @@ function TeamSection({ team, adoption }: { team: TeamMemberView[]; adoption: Tea
                 <th className="w-[96px] px-3 py-2 font-medium">Role</th>
                 <th className="w-[104px] px-3 py-2 font-medium">Status</th>
                 <th className="w-[128px] px-3 py-2 font-medium">Last active</th>
-                <th className="w-[96px] px-3 py-2 text-right font-medium">This week</th>
+                <th className="w-[96px] px-3 py-2 text-right font-medium">Actions in 7 days</th>
                 <th className="w-[64px] px-3 py-2">
                   <span className="sr-only">Actions</span>
                 </th>
@@ -1450,15 +1389,18 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
 
   React.useEffect(() => {
     if (data.flash) toast.success(data.flash, { id: "portal-flash" });
-    if (data.error) toast.error(data.error, { id: "portal-error" });
     consumeQueryParams(["flash", "error", "reveal"]);
   }, [data.flash, data.error]);
 
-  const working = data.services.filter((s) => s.state === "connected" || s.state === "shared");
+  const saved = data.services.filter((s) => s.state !== "missing");
+  const needsCheck = (s: ServiceView) => Boolean(s.sync?.failedStatus || s.expiry?.expired);
+  const attention = saved.filter(needsCheck);
+  const working = saved.filter((s) => !needsCheck(s));
   const optional = data.services.filter((s) => s.state === "missing" && s.id !== "github_amare");
   const developerTools = data.services.filter((s) => s.state === "missing" && s.id === "github_amare");
   const q = query.trim().toLowerCase();
   const matches = (s: ServiceView) => !q || s.name.toLowerCase().includes(q) || s.id.replace(/_/g, " ").includes(q);
+  const shownAttention = filter === "available" ? [] : attention.filter(matches);
   const shownWorking = filter === "available" ? [] : working.filter(matches);
   const shownOptional = filter === "connected" ? [] : optional.filter(matches);
   const shownDev = filter === "connected" ? [] : developerTools.filter(matches);
@@ -1467,11 +1409,11 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
 
   const sub =
     data.activeTab === "workspace"
-      ? `Team logins power background sync and shared reads for every teammate on ${data.brand}. Changes here apply to everyone.`
+      ? `These logins update shared data for ${data.brand}. Changes here apply to everyone.`
       : isTeam
-        ? "Invite teammates, send 1-time reset links, and see who is using AI this week."
-        : working.length > 0
-          ? `${working.length} tools already work for you. Connecting your own login is optional.`
+        ? "Invite teammates, send 1-time reset links, and see recent activity."
+        : saved.length > 0
+          ? "Team access lets you read shared information. Use your own login for private work and edits."
           : "Connect a tool to get started. All logins stay encrypted.";
 
   return (
@@ -1479,7 +1421,7 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
       <AppHeader brand={data.brand} active="connections" user={data.user} mcpUrl={data.mcpUrl} />
       <main id="main" className="shell min-w-0">
         <section className="min-w-0 pt-10">
-          <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">{isTeam ? "Team" : "Connections"}</h1>
+          <h1 className="text-2xl leading-8 font-semibold tracking-[-0.025em] text-zinc-950">{isTeam ? "Team" : isPersonal ? "Connections" : "Team logins"}</h1>
           <p className="mt-1 max-w-[70ch] text-sm leading-[22px] text-zinc-500">{sub}</p>
           <ScopeTabs data={data} />
           {data.error && (
@@ -1502,23 +1444,29 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
               setQuery={setQuery}
               filter={filter}
               setFilter={setFilter}
-              counts={{ all: data.services.length, connected: working.length, available: optional.length + developerTools.length }}
+              counts={{ all: data.services.length, connected: saved.length, available: optional.length + developerTools.length }}
             />
             <ServiceGroup
-              title="Already working for you"
-              hint={data.activeTab === "workspace" ? "Saved team logins every teammate uses." : "Nothing to set up. Your AI can use these right now."}
+              title="Needs a check"
+              hint="Test the login. If the sync still fails, contact your admin."
+              services={shownAttention}
+              data={data}
+            />
+            <ServiceGroup
+              title={isPersonal ? "Your access" : "Saved team logins"}
+              hint="The sync time shows when Zenith last checked for updates."
               services={shownWorking}
               data={data}
             />
             <ServiceGroup
-              title="Optional: connect your own"
-              hint="Only if you want your own inbox, DMs, or to publish as you."
+              title={isPersonal ? "Optional logins" : "Add a team login"}
+              hint={isPersonal ? "Connect the tools you want to use." : "Use an account approved for team use."}
               services={shownOptional}
               data={data}
-              showUnlocks
+              showUnlocks={isPersonal}
             />
             <DeveloperGroup services={shownDev} data={data} />
-            {shownWorking.length === 0 && shownOptional.length === 0 && shownDev.length === 0 && (
+            {shownAttention.length === 0 && shownWorking.length === 0 && shownOptional.length === 0 && shownDev.length === 0 && (
               <div className="mt-8 flex flex-col items-center gap-2 rounded-xl border border-dashed border-zinc-300 px-6 py-10 text-center">
                 <p className="text-sm font-medium text-zinc-950">{q ? `No services match "${query.trim()}"` : "Nothing here yet"}</p>
                 <p className="text-[13px] text-zinc-500">Try another name or filter.</p>
@@ -1540,7 +1488,7 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
           </>
         )}
 
-        <CodingAgentsCard data={data} showTokens={isPersonal} />
+        {isPersonal && <CodingAgentsCard data={data} />}
 
         <SiteFooter brand={data.brand} />
       </main>

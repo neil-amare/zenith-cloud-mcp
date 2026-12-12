@@ -195,10 +195,13 @@ export function AppHeader({ brand, active, user, mcpUrl }: { brand: string; acti
               <NavLink href="/monitor" active={active === "monitor"} className="lg:hidden">
                 Monitor
               </NavLink>
-              <NavLink href="/site-health" active={active === "site-health"} className="hidden sm:inline-flex lg:hidden">
+              <NavLink href="/site-health" active={active === "site-health"} className="lg:hidden">
                 Website
               </NavLink>
-              <NavLink href="/connections" active={active === "connections"}>
+              <NavLink href="/page-speed" active={active === "page-speed"} className="hidden sm:inline-flex lg:hidden">
+                Speed
+              </NavLink>
+              <NavLink href="/connections" active={active === "connections"} className="hidden md:inline-flex">
                 Connected apps
               </NavLink>
               <span aria-hidden="true" className="mx-2 hidden h-4 w-px bg-zinc-200 md:inline-block" />

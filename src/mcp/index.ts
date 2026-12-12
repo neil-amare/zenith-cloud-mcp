@@ -1,3 +1,4 @@
+import { visibleOwnerSql, visibleSyncStates } from "../shared/syncScope.js";
 import { OAuthResourceServer, type AuthorizationServerBinding } from "@cloudflare/workers-oauth-provider";
 import { CheckoutConnector } from "../connectors/checkout.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
@@ -220,7 +221,7 @@ async function loadBriefPack(env: McpEnv, userId: string): Promise<CachedBriefPa
       env.ARTIFACTS.get("digests/latest.md"),
       env.DB
         .prepare(
-          "SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' AND (owner_user_id = ?1 OR owner_user_id = ?2) ORDER BY updated_at DESC LIMIT 30",
+          `SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE status = 'open' AND ${visibleOwnerSql} ORDER BY updated_at DESC LIMIT 30`,
         )
         .bind(userId, WORKSPACE_USER_ID)
         .all(),
@@ -228,8 +229,10 @@ async function loadBriefPack(env: McpEnv, userId: string): Promise<CachedBriefPa
     ]);
     const markdown = latestObj ? await latestObj.text() : "";
     const updatedAt = latestObj?.uploaded?.toISOString() ?? new Date().toISOString();
-    const etag = `"brief-${await sha256Hex(`${userId}:${updatedAt}:${openAsks.results.length}:${markdown.length}`)}"`;
-    const pack: CachedBriefPack = { updatedAt, etag, markdown, openAsks: openAsks.results, sourceHealth: states };
+    const sourceHealth = visibleSyncStates(states, userId);
+    const hash = await sha256Hex(JSON.stringify([userId, updatedAt, markdown, openAsks.results, sourceHealth]));
+    const etag = `"brief-${hash}"`;
+    const pack: CachedBriefPack = { updatedAt, etag, markdown, openAsks: openAsks.results, sourceHealth };
     const nowMs = Date.now();
     if (l1BriefByUser.size > 64) l1BriefByUser.clear();
     l1BriefByUser.set(userId, { expiresAtMs: nowMs + BRIEF_L1_TTL_MS, staleUntilMs: nowMs + BRIEF_L1_SWR_MS, pack });

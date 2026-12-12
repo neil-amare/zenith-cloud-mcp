@@ -35,31 +35,35 @@ Zero terminal commands and zero tokens to copy.
 2. MCP Server URL: `https://zenith-mcp.zeian.cc/mcp`.
 3. Authentication: **OAuth** (auto-discovered). Sign in with your `@amaregroup.ph` account and click **Approve Connection**.
 
-### First prompts to try
-- *"Give me the latest Zenith brief for today."* (calls `zenith_latest_brief`)
-- *"Search everything for Core Body Lotion."* (calls `zenith_search_all`)
-- *"Check if Zenith sync is healthy right now."* (calls `zenith_sync_verify`)
+### Try these questions
 
----
+- "Which team messages and Monday tasks need a reply today?" Use `zenith_latest_brief` with `view: "team"`.
+- "What changed in my Amare Work, Gmail and Drive?" Use `view: "personal"`.
+- "What changed on our pages, checkout and campaigns?" Use `view: "sites"`.
+- "Are any pages down or slow?" Use `zenith_site_health`.
+- "How recently did each source sync?" Use `zenith_sync_verify`. Check the evidence on each row. Some checks use saved records.
 
-## Track B: Coding agents (Codex, Claude Code, Cursor, Devin, OpenCode)
+### Set up a coding app
 
-### Option 1: 1-command installer (also removes legacy local MCPs)
-
-1. In `https://zenith-auth.zeian.cc/connections`, enter a label (like `my-laptop`) and click **Create Personal Token**. Copy the `zmcp_...` token once.
-2. Run:
+Use Node 24 for the repository command. Check which apps already have configuration files.
 
 ```bash
-ZENITH_MCP_URL=https://zenith-mcp.zeian.cc/mcp \
-ZENITH_MCP_TOKEN=zmcp_your_token_here \
-node scripts/setup-team-client.mjs
+node scripts/setup-team-client.mjs --detect-only
+node scripts/setup-team-client.mjs --clients=codex,cursor --keep-legacy --dry-run
 ```
 
-This updates Codex, Claude Code, Cursor, and Devin configs automatically, creates timestamped `.bak` backups, removes old legacy local MCP entries (`pumble-reader`, `monday-reader`, `checkout-reader`, `wordpress-reader`, `amare-work-mcp`), and checks live `/health`.
+Choose the IDs printed by the first command. The preview works offline. T3 Code manages its own MCP settings.
 
-### Option 2: Paste this prompt directly to your AI coding agent
+Create a personal token under **For coding agents** in [Connections](https://zenith-auth.zeian.cc/connections). Set it in your shell as `ZENITH_MCP_TOKEN` through your usual secret manager. Run the command for the apps you chose.
 
-> Set up Zenith Cloud MCP on my machine using URL `https://zenith-mcp.zeian.cc/mcp` and my personal token from `ZENITH_MCP_TOKEN`. Remove any legacy local stdio MCP servers (`pumble`, `monday`, `checkout`, `wordpress`, `amare-work`) from my Codex, Claude Code, Cursor, and Devin configs, add `zenith-cloud-mcp` as an HTTP MCP server with `Authorization: Bearer <token>`, and verify by calling `gateway_status` and `zenith_latest_brief`. Never print my token.
+```bash
+node scripts/setup-team-client.mjs --clients=codex,cursor --keep-legacy
+```
 
-### Optional: Delete old local browser profile folders
-After confirming `zenith_latest_brief` works, you can safely delete old local folders (`%LOCALAPPDATA%\zenith-*` on Windows or `~/.local/share/zenith-*` on macOS).
+The installer checks the token with the onboarding tool before editing files. It backs up each config it changes. Restart the app. Ask for today's team brief to check the connection.
+
+The hosted [installer](https://zenith-auth.zeian.cc/install.mjs) accepts the same options. Replace `scripts/setup-team-client.mjs` with the downloaded file path.
+
+### Replace an old setup
+
+Omit `--keep-legacy` to replace old local Zenith entries in the selected apps. Omitting `--clients` selects every supported config found. Use `--cleanup-legacy-folders` only for a verified replacement across all apps. Preview the affected paths first with `--dry-run`.

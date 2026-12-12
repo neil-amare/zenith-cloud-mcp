@@ -455,7 +455,19 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     cmsCount++;
     docs.push({ docKey: `cms:campaign:${slug}`, ownerUserId: WORKSPACE_USER_ID, source: "cms", refId: slug, container: "cms_campaigns", author: "", ts: String(camp.endAt || cmsSnap?.updatedAt || ""), title: slug, body: `campaign ${slug} ${camp.status || ""}` });
   }
-  for (const c of klavSnap?.payload?.recentCampaigns || []) {
+  const cmsPagesForFts = (cmsSnap?.payload as { publishedPagesList?: Array<{ id?: string; slug?: string; title?: string }>; recentPages?: Array<{ id?: string; slug?: string; status?: string; updatedAt?: string }> } | undefined)?.publishedPagesList
+    || (cmsSnap?.payload as { recentPages?: Array<{ id?: string; slug?: string; status?: string; updatedAt?: string }> } | undefined)?.recentPages
+    || [];
+  for (const p of cmsPagesForFts) {
+    const key = String(p.slug || p.id || "");
+    if (!key) continue;
+    cmsCount++;
+    docs.push({ docKey: `cms:page:${key}`, ownerUserId: WORKSPACE_USER_ID, source: "cms", refId: key, container: "cms_landing_pages", author: "", ts: String((p as { updatedAt?: string }).updatedAt || cmsSnap?.updatedAt || ""), title: String((p as { title?: string }).title || key), body: `landing_page ${p.slug || ""} ${(p as { title?: string }).title || ""}`, link: p.slug ? `https://promo.tryzenith.ph/${p.slug}/` : null });
+  }
+  const klavCampsForFts = (klavSnap?.payload as { allCampaigns?: Array<{ id?: string; name?: string; status?: string; updated?: string; sendTime?: string }>; recentCampaigns?: Array<{ id?: string; name?: string; status?: string; updated?: string; sendTime?: string }> } | undefined)?.allCampaigns
+    || klavSnap?.payload?.recentCampaigns
+    || [];
+  for (const c of klavCampsForFts) {
     if (!c.id) continue;
     klavCount++;
     docs.push({ docKey: `klaviyo:campaign:${c.id}`, ownerUserId: WORKSPACE_USER_ID, source: "klaviyo", refId: c.id, container: "klaviyo_campaigns", author: "", ts: String(c.updated || c.sendTime || klavSnap?.updatedAt || ""), title: String(c.name || c.id), body: `${c.name || ""} ${c.status || ""}` });

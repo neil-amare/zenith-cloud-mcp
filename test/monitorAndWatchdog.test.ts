@@ -1,0 +1,356 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
+import { liveSources } from "../src/auth/html.js";
+import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
+import { extractCheckoutLinks } from "../src/watchdog/probe.js";
+import { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
+import { WORKSPACE_USER_ID } from "../src/shared/users.js";
+
+function makeSqliteD1(dir: string): { sqlite: DatabaseSync; db: D1Database } {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
+    sqlite.exec(readFileSync(`${dir}/${file}`, "utf8"));
+  }
+  const makeStmt = (sql: string) => {
+    const rewritten = sql.replace(/\?(\d+)/g, (_, idx) => `?${idx}`);
+    const statement = sqlite.prepare(rewritten.replace(/\?\d+/g, "?"));
+    const paramOrder = [...sql.matchAll(/\?(\d+)/g)].map((m) => Number(m[1]) - 1);
+    let rawArgs: SQLInputValue[] = [];
+    const ordered = () => (paramOrder.length > 0 ? paramOrder.map((i) => rawArgs[i] ?? null) : rawArgs);
+    return {
+      bind(...values: SQLInputValue[]) { rawArgs = values; return this; },
+      async all() { return { results: statement.all(...ordered()) }; },
+      async first() { return statement.get(...ordered()) ?? null; },
+      async run() { return { meta: statement.run(...ordered()) }; },
+    };
+  };
+  const db = {
+    prepare(sql: string) { return makeStmt(sql); },
+    async batch(stmts: Array<{ run(): Promise<unknown> }>) {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+  };
+  return { sqlite, db: db as unknown as D1Database };
+}
+
+describe("Watchdog parity, HTML decoding, retirement, and incident totals", () => {
+  const openDbs: DatabaseSync[] = [];
+  afterEach(() => {
+    while (openDbs.length) openDbs.pop()?.close();
+  });
+
+  it("decodes HTML entities in checkout URLs before normalizing", () => {
+    const html = `
+      <a href="https://ck.tryzenith.ph/offer-a?qty=1&amp;tier=starter&amp;utm_source=fb">Buy 1</a>
+      <a href="https://ck.tryzenith.ph/offer-a?qty=2&#38;tier=bundle">Buy 2</a>
+      <a href="https://ck.tryzenith.ph/offer-a?qty=1&tier=starter">Dup 1</a>
+    `;
+    const links = extractCheckoutLinks(html, "https://promo.tryzenith.ph/lp-1/", new Set(["ck.tryzenith.ph"]));
+    expect(links).toHaveLength(2);
+    expect(links).toContain("https://ck.tryzenith.ph/offer-a?qty=1&tier=starter");
+    expect(links).toContain("https://ck.tryzenith.ph/offer-a?qty=2&tier=bundle");
+  });
+
+  it("rejects false migration readiness for redirects, stale intervals, unknown cache, and checkout mismatches", () => {
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const fresh = now - 60_000;
+
+    // Redirected WordPress source
+    const wpRedir = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/lp-1/",
+      cmsUrl: "https://promo.tryzenith.ph/lp-1/",
+      currentStage: "mapped",
+      nowMs: now,
+      wpIntervalS: 300,
+      cmsIntervalS: 300,
+      wp: { verdict: "pass", ttfb_ms: 400, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://lp.tryzenith.ph/other/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+      cms: { verdict: "pass", ttfb_ms: 80, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://promo.tryzenith.ph/lp-1/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+    });
+    expect(wpRedir.stage).toBe("parity_failed");
+    expect(wpRedir.speedComparable).toBe(false);
+
+    // Equal checkout counts with different destinations
+    const diffDest = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/lp-1-8/",
+      cmsUrl: "https://promo.tryzenith.ph/lp-1-8/",
+      currentStage: "mapped",
+      nowMs: now,
+      wp: { verdict: "pass", ttfb_ms: 400, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://lp.tryzenith.ph/lp-1-8/", checkoutLinks: ["https://ck.tryzenith.ph/old"] },
+      cms: { verdict: "pass", ttfb_ms: 80, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://promo.tryzenith.ph/lp-1-8/", checkoutLinks: ["https://ck.tryzenith.ph/new"] },
+    });
+    expect(diffDest.checkoutState).toBe("mismatch");
+    expect(diffDest.stage).toBe("parity_failed");
+
+    // lp-1: 1 WP link vs 4 CMS query-param links on same base path
+    const lp1 = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/lp-1/",
+      cmsUrl: "https://promo.tryzenith.ph/lp-1/",
+      currentStage: "mapped",
+      nowMs: now,
+      wp: { verdict: "pass", ttfb_ms: 400, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://lp.tryzenith.ph/lp-1/", checkoutLinks: ["https://ck.tryzenith.ph/cream"] },
+      cms: { verdict: "pass", ttfb_ms: 80, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 4, finalUrl: "https://promo.tryzenith.ph/lp-1/", checkoutLinks: ["https://ck.tryzenith.ph/cream", "https://ck.tryzenith.ph/cream?qty=2", "https://ck.tryzenith.ph/cream?qty=3", "https://ck.tryzenith.ph/cream?qty=4"] },
+    });
+    expect(lp1.checkoutState).toBe("mismatch");
+    expect(lp1.stage).toBe("parity_failed");
+
+    // 3-hour-old check on 300s target is stale and never speedComparable
+    const stale3h = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/lp-2/",
+      cmsUrl: "https://promo.tryzenith.ph/lp-2/",
+      currentStage: "mapped",
+      nowMs: now,
+      wpIntervalS: 300,
+      cmsIntervalS: 300,
+      wp: { verdict: "pass", ttfb_ms: 400, checked_ms: now - 3 * 3600_000, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://lp.tryzenith.ph/lp-2/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+      cms: { verdict: "pass", ttfb_ms: 80, checked_ms: now - 3 * 3600_000, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://promo.tryzenith.ph/lp-2/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+    });
+    expect(stale3h.checkoutState).toBe("unverified");
+    expect(stale3h.speedComparable).toBe(false);
+    expect(stale3h.stage).toBe("mapped");
+
+    // Unknown cache on both sides is never speedComparable
+    const unknownCache = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/lp-3/",
+      cmsUrl: "https://promo.tryzenith.ph/lp-3/",
+      currentStage: "mapped",
+      nowMs: now,
+      wp: { verdict: "pass", ttfb_ms: 400, checked_ms: fresh, cache_status: "", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://lp.tryzenith.ph/lp-3/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+      cms: { verdict: "pass", ttfb_ms: 80, checked_ms: fresh, cache_status: "", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 1, finalUrl: "https://promo.tryzenith.ph/lp-3/", checkoutLinks: ["https://ck.tryzenith.ph/a"] },
+    });
+    expect(unknownCache.speedComparable).toBe(false);
+    // URL + tag match alone stays a review candidate (mapped), not auto-ready
+    expect(unknownCache.stage).toBe("mapped");
+
+    // Zero checkout links on both sides -> not_applicable, never ready
+    const qrPair = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/qr-1/",
+      cmsUrl: "https://promo.tryzenith.ph/qr-1/",
+      currentStage: "mapped",
+      nowMs: now,
+      wp: { verdict: "pass", ttfb_ms: 300, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 0, finalUrl: "https://lp.tryzenith.ph/qr-1/", checkoutLinks: [] },
+      cms: { verdict: "pass", ttfb_ms: 100, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 0, finalUrl: "https://promo.tryzenith.ph/qr-1/", checkoutLinks: [] },
+    });
+    expect(qrPair.checkoutState).toBe("not_applicable");
+    expect(qrPair.stage).toBe("mapped");
+  });
+
+  it("counts all 61 open incidents, keeps failed CMS-only pairs out of pairedCount, and gates retirement on authoritative completeness", async () => {
+    const sync = makeSqliteD1("migrations");
+    const health = makeSqliteD1("migrations-watchdog");
+    openDbs.push(sync.sqlite, health.sqlite);
+    const env = { SYNC_DB: sync.db, HEALTH_DB: health.db } as unknown as WatchdogEnv;
+
+    // Seed authoritative complete CMS + WP inventories
+    const cmsList = [
+      { id: "1", slug: "lp-1", title: "LP 1" },
+      { id: "2", slug: "lp-2", title: "LP 2" },
+      { id: "3", slug: "cms-only-fail", title: "CMS Only" },
+    ];
+    const wpList = [
+      { id: 10, slug: "home", title: "Home", status: "publish", link: "https://lp.tryzenith.ph/" },
+      { id: 11, slug: "lp-1", title: "LP 1", status: "publish", link: "https://lp.tryzenith.ph/lp-1/" },
+      { id: 12, slug: "lp-2", title: "LP 2", status: "publish", link: "https://lp.tryzenith.ph/lp-2/" },
+    ];
+    sync.sqlite.prepare("INSERT INTO source_snapshots (kind, payload_json, updated_at) VALUES ('cms_summary', ?, ?)").run(
+      JSON.stringify({ complete: true, publishedLandingPages: 3, publishedPagesList: cmsList, activeCampaigns: [] }),
+      new Date().toISOString(),
+    );
+    sync.sqlite.prepare("INSERT INTO source_snapshots (kind, payload_json, updated_at) VALUES ('wordpress_pages', ?, ?)").run(
+      JSON.stringify(wpList),
+      new Date().toISOString(),
+    );
+    sync.sqlite.prepare("INSERT INTO sync_state (source, status, cursor_meta_json) VALUES ('cms', 'complete', ?), ('wordpress', 'complete', ?)").run(
+      JSON.stringify({ expectedCount: 3, fetchedCount: 3 }),
+      JSON.stringify({ expectedCount: 3, fetchedCount: 3 }),
+    );
+
+    const first = await syncInventoryFromSyncDb(env);
+    expect(first.retiredTargets).toBe(0);
+    const wpHome = health.sqlite.prepare("SELECT url FROM targets WHERE target_id = 'wp:home'").get() as { url: string };
+    expect(wpHome.url).toBe("https://lp.tryzenith.ph/");
+
+    // Upgraded interval must clamp an old far-future next_due_ms
+    const farFuture = Date.now() + 7000 * 1000;
+    health.sqlite.prepare("UPDATE targets SET next_due_ms = ? WHERE target_id = 'wp:lp-1'").run(farFuture);
+    await syncInventoryFromSyncDb(env);
+    const clamped = health.sqlite.prepare("SELECT next_due_ms, interval_s FROM targets WHERE target_id = 'wp:lp-1'").get() as { next_due_ms: number; interval_s: number };
+    expect(clamped.next_due_ms).toBeLessThan(farFuture);
+    expect(clamped.next_due_ms).toBeLessThanOrEqual(Date.now() + clamped.interval_s * 1000 + 5000);
+
+    // Partial snapshot must NOT retire targets or drop WP mappings
+    sync.sqlite.prepare("UPDATE source_snapshots SET payload_json = ? WHERE kind = 'cms_summary'").run(
+      JSON.stringify({ complete: false, publishedLandingPages: 3, publishedPagesList: [cmsList[0]], activeCampaigns: [] }),
+    );
+    sync.sqlite.prepare("UPDATE sync_state SET status = 'partial', cursor_meta_json = ? WHERE source = 'wordpress'").run(
+      JSON.stringify({ expectedCount: 3, fetchedCount: 1 }),
+    );
+    sync.sqlite.prepare("UPDATE source_snapshots SET payload_json = ? WHERE kind = 'wordpress_pages'").run(
+      JSON.stringify([wpList[0]]),
+    );
+    const partialRun = await syncInventoryFromSyncDb(env);
+    expect(partialRun.retiredTargets).toBe(0);
+
+    // Authoritative complete removal DOES retire removed target and pair
+    sync.sqlite.prepare("UPDATE source_snapshots SET payload_json = ? WHERE kind = 'cms_summary'").run(
+      JSON.stringify({ complete: true, publishedLandingPages: 2, publishedPagesList: [cmsList[0], cmsList[2]], activeCampaigns: [] }),
+    );
+    sync.sqlite.prepare("UPDATE sync_state SET status = 'complete', cursor_meta_json = ? WHERE source = 'cms'").run(
+      JSON.stringify({ expectedCount: 2, fetchedCount: 2 }),
+    );
+    sync.sqlite.prepare("UPDATE source_snapshots SET payload_json = ? WHERE kind = 'wordpress_pages'").run(
+      JSON.stringify([wpList[0], wpList[1]]),
+    );
+    sync.sqlite.prepare("UPDATE sync_state SET status = 'complete', cursor_meta_json = ? WHERE source = 'wordpress'").run(
+      JSON.stringify({ expectedCount: 2, fetchedCount: 2 }),
+    );
+    const retireRun = await syncInventoryFromSyncDb(env);
+    expect(retireRun.retiredTargets).toBe(2);
+
+    // Insert 61 open incidents (5 critical + 56 warning) and fail cms-only target
+    const now = Date.now();
+    health.sqlite.prepare("INSERT INTO target_health (target_id, checked_ms, verdict, http_status, ttfb_ms, cache_status, checkout_links_count, broken_checkout_count, tracking_ok, summary_json) VALUES ('cms:cms-only-fail', ?, 'fail', 500, 120, 'MISS', 0, 0, 0, '{}')").run(now);
+    const insInc = health.sqlite.prepare("INSERT INTO incidents (incident_id, brand_id, target_id, url, check_code, severity, status, title, detail, fingerprint, opened_ms, last_seen_ms) VALUES (?, 'zenith', 'cms:lp-1', 'https://promo.tryzenith.ph/lp-1/', 'http_error', ?, 'open', 'Err', 'Detail', ?, ?, ?)");
+    for (let i = 0; i < 61; i++) {
+      insInc.run(`inc_${i}`, i < 5 ? "critical" : "warning", `fp_${i}`, now - i * 1000, now - i * 1000);
+    }
+    const summary = await buildSiteHealthSummary(env);
+    expect(summary.counts.openIncidents).toBe(61);
+    expect(summary.counts.criticalIncidents).toBe(5);
+    expect(summary.counts.incidentsShown).toBe(50);
+    // Failed CMS-only pair must NOT inflate pairedCount
+    expect(summary.migrations.pairedCount).toBe(1);
+    expect(summary.migrations.cmsOnlyCount).toBe(2);
+  });
+});
+
+describe("Monitor shared-scope privacy, verified identity isolation, Monday statuses, and benchmarks freshness", () => {
+  const openDbs: DatabaseSync[] = [];
+  afterEach(() => {
+    while (openDbs.length) openDbs.pop()?.close();
+  });
+
+  it("keeps shared payload free of personal saved views, private counts, and personal sync errors", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = new Date("2026-12-12T12:00:00.000Z");
+    const nowIso = now.toISOString();
+
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES (?, ?, ?, 'h', 's', ?, ?)").run("usr_alex", "alex.r@example.test", "Alex Rivera", "member", nowIso);
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES (?, ?, ?, 'h', 's', ?, ?)").run("usr_sam", "sam.k@example.test", "Sam Kim", "member", nowIso);
+    sqlite.prepare("INSERT INTO sync_state (source, status, last_sync_at, last_error) VALUES ('pumble', 'complete', ?, NULL), ('gmail:usr_alex', 'error', ?, 'Secret Gmail OAuth error for Alex')").run(nowIso, nowIso);
+    sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('ask_priv', 'usr_alex', 'amare', 'DM', 'Urgent: approve personal wire?', 'Alex Rivera', 'open', ?, ?)").run(nowIso, nowIso);
+    sqlite.prepare("INSERT INTO monitor_saved_views (id, user_id, label, query_json, created_at) VALUES ('sv_1', 'usr_alex', 'Secret salary query', '{\"q\":\"payroll\"}', ?)").run(nowIso);
+
+    const shared = await buildMonitorSnapshot(db, "usr_alex", { scope: "shared", nowMs: now.getTime() });
+    expect(shared.openAsks).toEqual([]);
+    expect(shared.savedViews).toEqual([]);
+    expect(shared.counts.privateHiddenCount).toBe(0);
+    const gmailSource = shared.sources.find((s) => s.source === "gmail");
+    expect(gmailSource?.lastError).toBeNull();
+    expect(JSON.stringify(shared)).not.toContain("Secret Gmail OAuth error");
+    expect(JSON.stringify(shared)).not.toContain("Secret salary query");
+
+    const samShared = await buildMonitorSnapshot(db, "usr_sam", { scope: "shared", nowMs: now.getTime() });
+    expect(JSON.stringify(samShared)).not.toContain("Secret Gmail OAuth error");
+
+    const alexPersonal = await buildMonitorSnapshot(db, "usr_alex", { scope: "personal", nowMs: now.getTime() });
+    expect(alexPersonal.openAsks).toHaveLength(1);
+    expect(alexPersonal.savedViews).toHaveLength(1);
+    expect(alexPersonal.sources.find((s) => s.source === "gmail")?.lastError).toBe("Secret Gmail OAuth error for Alex");
+  });
+
+  it("isolates My work by verified Monday ID, rejects duplicate full-name ambiguity and cross-workspace links, and separates Monday statuses", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const nowIso = new Date(now).toISOString();
+
+    // Two different users with the exact same full name "Alex Rivera"
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES (?, ?, ?, 'h', 's', 'member', ?)").run("usr_a1", "alex1@example.test", "Alex Rivera", nowIso);
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES (?, ?, ?, 'h', 's', 'member', ?)").run("usr_a2", "alex2@example.test", "Alex Rivera", nowIso);
+    sqlite.prepare("INSERT INTO user_identity_links (user_id, service, workspace_ref, external_id, external_email, display_name, verified_by, status, updated_at) VALUES ('usr_a1', 'monday', 'ws_1', '111', 'alex1@example.test', 'Alex Rivera', 'provider_api', 'confirmed', ?)").run(nowIso);
+    sqlite.prepare("INSERT INTO user_identity_links (user_id, service, workspace_ref, external_id, external_email, display_name, verified_by, status, updated_at) VALUES ('usr_a2', 'monday', 'ws_1', '222', 'alex2@example.test', 'Alex Rivera', 'provider_api', 'confirmed', ?)").run(nowIso);
+
+    const boardCols = JSON.stringify([
+      { id: "status", title: "Status", type: "status" },
+      { id: "owner", title: "Owner", type: "people" },
+      { id: "reviewer", title: "Reviewer", type: "people" },
+      { id: "due", title: "Due Date", type: "date" },
+    ]);
+    sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, workspace_id, columns_json, captured_at) VALUES ('b1', 'Board 1', 'active', 'public', 'ws_1', ?, ?)").run(boardCols, nowIso);
+    sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, workspace_id, columns_json, captured_at) VALUES ('b2', 'Other WS', 'active', 'public', 'ws_other', ?, ?)").run(boardCols, nowIso);
+
+    const insItem = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, updated_at, columns_json, captured_at) VALUES (?, ?, ?, 'Sprint', ?, ?, ?)");
+    // Assigned explicitly to 111
+    insItem.run("t_111", "b1", "Alex 111 task", nowIso, JSON.stringify({ status: "In Progress", owner: "Alex Rivera", due: "2026-12-10", __peopleByCol: { owner: ["111"] }, __assigneeIds: ["111"] }), nowIso);
+    // Reviewer-only for 111 (owner is 222)
+    insItem.run("t_rev", "b1", "Alex 222 task reviewed by 111", nowIso, JSON.stringify({ status: "In Progress", owner: "Alex Rivera", reviewer: "Alex Rivera", due: "2026-12-10", __peopleByCol: { owner: ["222"], reviewer: ["111"] }, __assigneeIds: ["222", "111"] }), nowIso);
+    // Legacy row without __peopleByCol / __assigneeIds on duplicate full name -> must NOT leak to either ambiguous user
+    insItem.run("t_legacy_dup", "b1", "Legacy ambiguous Alex task", nowIso, JSON.stringify({ status: "In Progress", owner: "Alex Rivera", due: "2026-12-10" }), nowIso);
+    // Different workspace with same numeric ID 111 -> must NOT match usr_a1 whose link is ws_1
+    insItem.run("t_other_ws", "b2", "Other workspace task", nowIso, JSON.stringify({ status: "In Progress", owner: "Alex Rivera", due: "2026-12-10", __peopleByCol: { owner: ["111"] }, __assigneeIds: ["111"] }), nowIso);
+    // Completed & excluded statuses should not count as active or overdue
+    insItem.run("t_done", "b1", "Done task", nowIso, JSON.stringify({ status: "Done", owner: "Alex Rivera", due: "2026-12-01", __peopleByCol: { owner: ["111"] } }), nowIso);
+    insItem.run("t_pub", "b1", "Published website task", nowIso, JSON.stringify({ status: "Published Website", owner: "Alex Rivera", due: "2026-12-01", __peopleByCol: { owner: ["111"] } }), nowIso);
+    insItem.run("t_scrap", "b1", "Scrap task", nowIso, JSON.stringify({ status: "Scrap", owner: "Alex Rivera", due: "2026-12-01", __peopleByCol: { owner: ["111"] } }), nowIso);
+    insItem.run("t_parked", "b1", "Parked task", nowIso, JSON.stringify({ status: "Parked", owner: "Alex Rivera", due: "2026-12-01", __peopleByCol: { owner: ["111"] } }), nowIso);
+
+    expect(classifyMondayStatus("Done")).toBe("completed");
+    expect(classifyMondayStatus("Published Website")).toBe("completed");
+    expect(classifyMondayStatus("Scrap")).toBe("excluded");
+    expect(classifyMondayStatus("Excluded")).toBe("excluded");
+    expect(classifyMondayStatus("Parked")).toBe("excluded");
+
+    const a1Snap = await buildMonitorSnapshot(db, "usr_a1", { scope: "personal", nowMs: now });
+    expect(a1Snap.tasks.map((t) => t.id)).toEqual(["t_111"]);
+    expect(a1Snap.counts.activeTasks).toBe(1);
+    expect(a1Snap.counts.completedTasks).toBe(2);
+    expect(a1Snap.counts.excludedTasks).toBe(2);
+    expect(a1Snap.counts.overdueItems).toBe(1);
+
+    const a2Snap = await buildMonitorSnapshot(db, "usr_a2", { scope: "personal", nowMs: now });
+    expect(a2Snap.tasks.map((t) => t.id)).toEqual(["t_rev"]);
+
+    // No-match query produces 0 category counts and 0 overdue items
+    const emptyQuery = await buildMonitorSnapshot(db, "usr_a1", { scope: "shared", query: "zzz-no-match-zzz", nowMs: now });
+    expect(Object.values(emptyQuery.categoryCounts).reduce((a, b) => a + b, 0)).toBe(0);
+    expect(emptyQuery.counts.overdueItems).toBe(0);
+  });
+
+  it("paginates beyond 400 tasks without stalling on hasMore", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const nowIso = new Date(now).toISOString();
+    const cols = JSON.stringify([{ id: "status", title: "Status", type: "status" }]);
+    sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES ('b_many', 'Many', 'active', 'public', ?, ?)").run(cols, nowIso);
+    const ins = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, updated_at, columns_json, captured_at) VALUES (?, 'b_many', ?, 'G', ?, ?, ?)");
+    for (let i = 0; i < 501; i++) {
+      ins.run(`m_${i}`, `Task ${i}`, nowIso, JSON.stringify({ status: "In Progress" }), nowIso);
+    }
+    const p1 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 400, nowMs: now });
+    expect(p1.tasks).toHaveLength(400);
+    expect(p1.tasksHasMore).toBe(true);
+    const p2 = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", tasksLimit: 600, nowMs: now });
+    expect(p2.tasks).toHaveLength(501);
+    expect(p2.tasksHasMore).toBe(false);
+  });
+
+  it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const stale14h = new Date(now - 14 * 3600_000).toISOString();
+    const fresh5m = new Date(now - 5 * 60_000).toISOString();
+    const rows = liveSources([
+      { source: "pumble", status: "complete", lastSyncAt: fresh5m, newestAt: fresh5m, fetchedCount: 100, expectedCount: 100 },
+      { source: "gmail", status: "complete", lastSyncAt: stale14h, newestAt: stale14h, fetchedCount: 10, expectedCount: 10 },
+      { source: "drive", status: "complete", lastSyncAt: stale14h, newestAt: stale14h, fetchedCount: 10, expectedCount: 10 },
+    ], now);
+    expect(rows.find((r) => r.source === "pumble")?.status).toBe("complete");
+    expect(rows.find((r) => r.source === "gmail")?.status).toBe("partial");
+    expect(rows.find((r) => r.source === "drive")?.status).toBe("partial");
+  });
+});

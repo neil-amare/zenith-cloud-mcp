@@ -43,7 +43,6 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
 
   const pairs = health?.migrations.pairs || [];
   const pairedOnly = pairs.filter((p) => p.stage !== "cms_only");
-  const comparablePairs = pairedOnly.filter((p) => p.wpTtfbMs && p.cmsTtfbMs);
   const q = query.trim().toLowerCase();
   const visiblePairs = pairs.filter((p) => {
     if (stageFilter === "paired" && p.stage === "cms_only") return false;
@@ -52,9 +51,11 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
     return p.slug.toLowerCase().includes(q) || p.stage.toLowerCase().includes(q);
   });
 
-  const avgWp = comparablePairs.length > 0 ? Math.round(comparablePairs.reduce((s, p) => s + (p.wpTtfbMs || 0), 0) / comparablePairs.length) : null;
-  const avgCms = comparablePairs.length > 0 ? Math.round(comparablePairs.reduce((s, p) => s + (p.cmsTtfbMs || 0), 0) / comparablePairs.length) : null;
-  const pairedSpeedup = avgWp && avgCms && avgWp > 0 ? Math.round(((avgWp - avgCms) / avgWp) * 100) : null;
+  const perf = health?.performance;
+  const comparableCount = perf?.pairedComparableCount ?? 0;
+  const avgWp = perf?.pairedWpMeanMs ?? null;
+  const avgCms = perf?.pairedCmsMeanMs ?? null;
+  const pairedDelta = perf?.pairedDeltaPct ?? null;
 
   return (
     <>
@@ -89,9 +90,9 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
           <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
             {[
               { label: "Paired WP vs CMS pages", value: String(pairedOnly.length), sub: `${health?.migrations.cmsOnlyCount ?? 0} CMS-only pages kept separate` },
-              { label: "Paired CMS server time", value: avgCms !== null ? `${avgCms} ms` : "Pending", sub: `Across ${comparablePairs.length} matched pairs` },
-              { label: "Paired WordPress server time", value: avgWp !== null ? `${avgWp} ms` : "Pending", sub: pairedSpeedup !== null ? `CMS is ${pairedSpeedup >= 0 ? `${pairedSpeedup}% faster` : `${Math.abs(pairedSpeedup)}% slower`} on pairs` : "Waiting for paired samples" },
-              { label: "Explicitly switched live", value: String(health?.migrations.cutOver ?? 0), sub: `${health?.migrations.readyOrVerified ?? 0} ready for switch review` },
+              { label: "Comparable CMS mean", value: avgCms !== null ? `${avgCms} ms` : "Unverified", sub: `${comparableCount} comparable pair(s) (same cache, <=10m apart, no redirect)` },
+              { label: "Comparable WP mean", value: avgWp !== null ? `${avgWp} ms` : "Unverified", sub: pairedDelta !== null ? (pairedDelta >= 0 ? `CMS ${pairedDelta}% faster (unrounded totals)` : `CMS ${Math.abs(pairedDelta)}% slower (unrounded totals)`) : "No comparable pair yet" },
+              { label: "Switched live vs ready", value: `${health?.migrations.cutOver ?? 0} switched`, sub: `${health?.migrations.readyCount ?? 0} ready for switch review` },
             ].map((c) => (
               <div key={c.label} className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
                 <p className="text-xs font-medium text-zinc-600">{c.label}</p>
@@ -137,24 +138,37 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-sm font-medium text-zinc-950">/{p.slug}/</span>
                           <Badge variant={st.variant}>{st.label}</Badge>
-                          {p.speedupPct !== null && (
+                          {p.speedComparable && p.speedupPct !== null ? (
                             <Badge variant={p.speedupPct >= 0 ? "success" : "warning"}>
                               {p.speedupPct >= 0 ? `${p.speedupPct}% faster TTFB` : `${Math.abs(p.speedupPct)}% slower TTFB`}
                             </Badge>
+                          ) : (
+                            <Badge variant="outline">Speed unverified</Badge>
                           )}
+                          {p.cmsRedirected && <Badge variant="destructive">CMS redirected</Badge>}
                         </div>
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-600">
-                          <span>CMS: {p.cmsTtfbMs ? `${p.cmsTtfbMs} ms` : "pending"}</span>
-                          {p.wpUrl && <span>WordPress: {p.wpTtfbMs ? `${p.wpTtfbMs} ms` : "pending"}</span>}
+                          <span>CMS: {p.cmsTtfbMs ? `${p.cmsTtfbMs} ms${p.cmsCacheStatus ? ` (${p.cmsCacheStatus})` : ""}` : "unchecked"}</span>
+                          {p.wpUrl && <span>WordPress: {p.wpTtfbMs ? `${p.wpTtfbMs} ms${p.wpCacheStatus ? ` (${p.wpCacheStatus})` : ""}` : "unchecked"}</span>}
                           <span className="inline-flex items-center gap-1">
-                            {p.checkoutParity ? <CheckCircle2 className="size-3.5 text-emerald-600" /> : <ShieldAlert className="size-3.5 text-amber-600" />}
-                            {p.checkoutParity ? "Checkout links matched" : "Checkout needs review"}
+                            {p.checkoutState === "match" ? <CheckCircle2 className="size-3.5 text-emerald-600" /> : <ShieldAlert className="size-3.5 text-amber-600" />}
+                            {p.checkoutState === "match"
+                              ? `Checkout matched (${p.cmsCheckoutLinks ?? 0} links)`
+                              : p.checkoutState === "not_applicable"
+                                ? "Checkout N/A (0 links on both)"
+                                : p.checkoutState === "mismatch"
+                                  ? `Checkout mismatch (WP ${p.wpCheckoutLinks ?? "?"} vs CMS ${p.cmsCheckoutLinks ?? "?"})`
+                                  : "Checkout unverified"}
                           </span>
                           <span className="inline-flex items-center gap-1">
-                            {p.trackingParity ? <CheckCircle2 className="size-3.5 text-emerald-600" /> : <ShieldAlert className="size-3.5 text-amber-600" />}
-                            {p.trackingParity ? "Tracking markup present" : "Tracking script missing"}
+                            {p.trackingState === "match" ? <CheckCircle2 className="size-3.5 text-emerald-600" /> : <ShieldAlert className="size-3.5 text-amber-600" />}
+                            {p.trackingState === "match" ? "Markup tags on both (receipts unverified)" : p.trackingState === "mismatch" ? "Tracking markup mismatch" : "Tracking unverified"}
                           </span>
                         </div>
+                        <p className="text-xs text-zinc-500">
+                          {p.speedNote}
+                          {p.notes ? ` · ${p.notes}` : ""}
+                        </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2 text-xs">
                         {p.cmsUrl && (

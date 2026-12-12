@@ -2,6 +2,7 @@ export type ProbeVerdict = "pass" | "warn" | "fail" | "blocked" | "unknown";
 export type IncidentSeverity = "critical" | "warning";
 export type IncidentStatus = "open" | "acknowledged" | "resolved";
 export type MigrationStage = "cms_only" | "discovered" | "mapped" | "parity_failed" | "ready" | "cut_over" | "verified";
+export type ParityState = "match" | "mismatch" | "not_applicable" | "unverified";
 
 export interface WatchdogQueueMsg {
   targetId: string;
@@ -80,6 +81,18 @@ export interface MigrationPairView {
   wpTtfbMs: number | null;
   cmsTtfbMs: number | null;
   speedupPct: number | null;
+  /** Comparable only when both sides passed without redirecting, share cache class, and were checked within 600s. */
+  speedComparable: boolean;
+  speedNote: string;
+  wpCacheStatus: string;
+  cmsCacheStatus: string;
+  cmsRedirected: boolean;
+  cmsFinalUrl: string | null;
+  observationGapSec: number | null;
+  wpCheckoutLinks: number | null;
+  cmsCheckoutLinks: number | null;
+  checkoutState: ParityState;
+  trackingState: ParityState;
   stage: MigrationStage;
   trackingParity: boolean;
   checkoutParity: boolean;
@@ -98,12 +111,19 @@ export interface SiteHealthSummary {
     failing: number;
     blocked: number;
     unchecked: number;
+    staleTargets: number;
     openIncidents: number;
     criticalIncidents: number;
+    incidentsShown: number;
   };
   performance: {
     cmsMedianTtfbMs: number | null;
     wpMedianTtfbMs: number | null;
+    pairedComparableCount: number;
+    pairedCmsMeanMs: number | null;
+    pairedWpMeanMs: number | null;
+    /** Unrounded ratio delta from exact paired totals: positive = CMS faster, negative = CMS slower (e.g. -306.2%). */
+    pairedDeltaPct: number | null;
     cacheHitRatePct: number | null;
     cacheStaleCount: number;
     redirectedCount: number;
@@ -114,6 +134,7 @@ export interface SiteHealthSummary {
     totalPairs: number;
     pairedCount: number;
     cmsOnlyCount: number;
+    readyCount: number;
     readyOrVerified: number;
     cutOver: number;
     pairs: MigrationPairView[];

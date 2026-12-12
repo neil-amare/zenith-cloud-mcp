@@ -1,3 +1,5 @@
+import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
+import { revokeIdentityLink, upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
 import {
   AuthorizationError,
   OAuthAuthorizationServer,
@@ -413,34 +415,39 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     // Public turnkey setup wizard (no login required to see instructions; personalizes once signed in)
     if (url.pathname === "/setup" && request.method === "GET") {
-      const [user, syncStates] = await Promise.all([
+      const [user, allStates] = await Promise.all([
         getSignedInUser(request, this.env),
         listAllSyncStates(this.env.DB).catch(() => []),
       ]);
-      const vault = await listVaultSummaries(this.env.DB, user ? user.id : WORKSPACE_USER_ID);
+      const syncStates = visibleSyncStates(allStates, user?.id ?? null);
       const bySrc = new Map(syncStates.map((s) => [s.source, s]));
-      const sumOf = (k: string) => (bySrc.get(k)?.summary || {}) as Record<string, unknown>;
-      const coreSources = ["pumble", "monday", "cms", "wordpress", "checkout", "klaviyo", "amare", "gmail", "drive"];
-      const healthySources = coreSources.filter((src) =>
-        syncStates.some((s) => (s.source === src || s.source.startsWith(`${src}:`)) && s.status === "complete"),
-      ).length;
-      const liveCounts: Partial<LiveCountsView> = {
+      const count = (source: string, key: string) => {
+        const state = bySrc.get(source);
+        if (!state || !syncIsCurrent(state)) return null;
+        const value = state.summary[key];
+        return typeof value === "number" && Number.isFinite(value) ? value : null;
+      };
+      const coreSources = ["pumble", "monday", "cms", "wordpress", "checkout", "klaviyo"];
+      for (const source of ["amare", "gmail", "drive"]) {
+        if (bySrc.has(source)) coreSources.push(source);
+      }
+      const healthySources = syncStates.filter((s) => coreSources.includes(s.source) && syncIsCurrent(s)).length;
+      const liveCounts: LiveCountsView = {
         healthySources,
-        totalSources: 9,
-        checkoutPages: Number(sumOf("checkout").pagesCount || 0) || undefined,
-        checkoutOffers: Number(sumOf("checkout").offersCount || 0) || undefined,
-        cmsPages: Number(sumOf("cms").landingPagesCount || 0) || undefined,
-        cmsActive: Number(sumOf("cms").activeCampaigns || 0) || undefined,
-        klaviyoCampaigns: Number(sumOf("klaviyo").emailCampaigns || 0) || undefined,
-        mondayItems: Number(sumOf("monday").items || sumOf("monday").fetchedItems || 0) || undefined,
-        wpPages: Number(sumOf("wordpress").totalPages || 0) || undefined,
+        totalSources: coreSources.length,
+        checkoutPages: count("checkout", "pagesCount"),
+        checkoutOffers: count("checkout", "offersCount"),
+        cmsPages: count("cms", "landingPagesCount"),
+        cmsActive: count("cms", "activeCampaigns"),
+        klaviyoCampaigns: count("klaviyo", "emailCampaigns"),
+        mondayItems: count("monday", "items") ?? count("monday", "fetchedItems"),
+        wpPages: count("wordpress", "totalPages"),
       };
       return renderSetupWizardPage({
         brand,
         issuer: this.env.ISSUER,
         mcpUrl: this.env.MCP_SERVER_URL,
         user,
-        vault,
         googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
         liveCounts,
       });
@@ -463,11 +470,20 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const scope: "shared" | "personal" = url.searchParams.get("scope") === "personal" ? "personal" : "shared";
+      const rawScopeParam = url.searchParams.get("scope");
+      const rawWhoParam = url.searchParams.get("who");
+      const scope: "shared" | "personal" =
+        rawScopeParam === "personal"
+          ? "personal"
+          : rawScopeParam === "shared"
+            ? "shared"
+            : rawWhoParam === "mine"
+              ? "personal"
+              : "shared";
       const query = url.searchParams.get("q") || "";
       const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
       const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
-      // Team Monitor never loads Watchdog payloads on refresh — Website Health & Page Speed have their own routes
+      // Team Monitor never loads Watchdog payloads on refresh, Website Health and Page Speed have their own routes
       const snapshot = await buildMonitorSnapshot(this.env.DB, user.id, {
         hours,
         todayPh,
@@ -534,7 +550,16 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const hoursRaw = Number(url.searchParams.get("hours") || 24);
       const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 168) : 24;
       const todayPh = url.searchParams.get("today") === "1";
-      const scope: "shared" | "personal" = url.searchParams.get("scope") === "personal" ? "personal" : "shared";
+      const rawScopeParam = url.searchParams.get("scope");
+      const rawWhoParam = url.searchParams.get("who");
+      const scope: "shared" | "personal" =
+        rawScopeParam === "personal"
+          ? "personal"
+          : rawScopeParam === "shared"
+            ? "shared"
+            : rawWhoParam === "mine"
+              ? "personal"
+              : "shared";
       const query = url.searchParams.get("q") || "";
       const tasksLimit = Number(url.searchParams.get("tasksLimit") || 60);
       const eventsLimit = Number(url.searchParams.get("eventsLimit") || 80);
@@ -688,27 +713,36 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const ct = request.headers.get("Content-Type") || "";
       let askId = "";
       let nextStatus = "";
+      let note = "";
       if (ct.includes("application/json")) {
-        const body = (await request.json().catch(() => null)) as { askId?: string; status?: string } | null;
+        const body = (await request.json().catch(() => null)) as { askId?: string; status?: string; note?: string } | null;
         askId = String(body?.askId || "").trim();
         nextStatus = String(body?.status || "").trim();
+        note = String(body?.note || "").trim().slice(0, 240);
       } else {
         const form = await request.formData();
         askId = String(form.get("askId") || "").trim();
         nextStatus = String(form.get("status") || "").trim();
+        note = String(form.get("note") || "").trim().slice(0, 240);
       }
       if (askId && (nextStatus === "cleared" || nextStatus === "open" || nextStatus === "answered")) {
         const now = new Date().toISOString();
+        const prevRow = await this.env.DB
+          .prepare("SELECT status FROM open_asks WHERE id = ?1 AND owner_user_id IN (?2, ?3)")
+          .bind(askId, user.id, WORKSPACE_USER_ID)
+          .first<{ status: string }>()
+          .catch(() => null);
+        const reasonText = note || (nextStatus === "answered" ? `Marked answered by ${user.email}` : `Updated in Monitor by ${user.email}`);
         const upd = await this.env.DB
           .prepare(
             `UPDATE open_asks
              SET status = ?1,
                  updated_at = ?2,
-                 cleared_at = CASE WHEN ?1 = 'cleared' THEN ?2 ELSE NULL END,
-                 cleared_reason = CASE WHEN ?1 = 'cleared' THEN ?3 ELSE NULL END
+                 cleared_at = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?2 ELSE NULL END,
+                 cleared_reason = CASE WHEN ?1 IN ('cleared', 'answered') THEN ?3 ELSE NULL END
              WHERE id = ?4 AND owner_user_id IN (?5, ?6)`,
           )
-          .bind(nextStatus, now, `Cleared in Monitor by ${user.email}`, askId, user.id, WORKSPACE_USER_ID)
+          .bind(nextStatus, now, reasonText, askId, user.id, WORKSPACE_USER_ID)
           .run();
         const changed = Number(upd.meta?.changes ?? 0);
         if (changed === 0) {
@@ -716,6 +750,13 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           if (wantsJson) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
           return Response.redirect(`${this.env.ISSUER}/monitor?error=${encodeURIComponent("Ask not found or cannot be updated.")}`, 302);
         }
+        await this.env.DB
+          .prepare(
+            "INSERT INTO ask_corrections (ask_id, actor_email, action, prev_status, next_status, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+          )
+          .bind(askId, user.email, `status_${nextStatus}`, prevRow?.status || null, nextStatus, note || null, now)
+          .run()
+          .catch(() => {});
         await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", true, 0, { askId, nextStatus });
         if (wantsJson) {
           return Response.json({ ok: true, askId, status: nextStatus, updatedAt: now });
@@ -728,8 +769,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     // Public benchmarks with a live freshness strip read straight from production sync_state
     if (url.pathname === "/benchmarks" && request.method === "GET") {
-      const [user, syncStates] = await Promise.all([getSignedInUser(request, this.env), listAllSyncStates(this.env.DB).catch(() => [])]);
-      return renderBenchmarksPage({ brand, issuer: this.env.ISSUER, mcpUrl: this.env.MCP_SERVER_URL, user, syncStates });
+      const [user, allStates] = await Promise.all([getSignedInUser(request, this.env), listAllSyncStates(this.env.DB).catch(() => [])]);
+      return renderBenchmarksPage({ brand, issuer: this.env.ISSUER, mcpUrl: this.env.MCP_SERVER_URL, user, syncStates: user ? visibleSyncStates(allStates, user.id) : allStates });
     }
 
     if (url.pathname === "/oauth/client-metadata.json") {
@@ -924,7 +965,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (accessMode === "full") {
         grantedScopes = [...ALL_SCOPES];
       } else if (accessMode === "readonly") {
-        grantedScopes = ["mcp:read", "pumble:read", "monday:read", "wp:read", "cms:read", "amare:read", "checkout:read"];
+        grantedScopes = ["mcp:read", "pumble:read", "monday:read", "wordpress:read", "cms:read", "amare:read", "checkout:read"];
       } else {
         grantedScopes = selectedScopes.length ? selectedScopes : ["mcp:read"];
       }
@@ -1011,10 +1052,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       const reqScope: "personal" | "workspace" = reqTab === "workspace" ? "workspace" : "personal";
       const targetUserId = reqScope === "workspace" ? WORKSPACE_USER_ID : user.id;
       const [vault, tokens, syncStates, grantsRes] = await Promise.all([
-        listVaultSummaries(this.env.DB, targetUserId),
-        listUserApiTokens(this.env.DB, user.id),
-        listAllSyncStates(this.env.DB).catch(() => []),
-        oauth.listUserGrants(user.id, { limit: 30 }).catch(() => ({ items: [] as Array<{ id: string; clientId: string; scope?: string[]; createdAt?: number; metadata?: Record<string, unknown> }> })),
+        reqTab === "team" ? [] : listVaultSummaries(this.env.DB, targetUserId),
+        reqTab === "personal" ? listUserApiTokens(this.env.DB, user.id) : [],
+        reqTab === "team" ? [] : listAllSyncStates(this.env.DB).catch(() => []),
+        reqTab !== "personal" ? null : oauth.listUserGrants(user.id, { limit: 30 }).catch(() => ({ items: [] as Array<{ id: string; clientId: string; scope?: string[]; createdAt?: number; metadata?: Record<string, unknown> }> })),
       ]);
       const connectedApps: ConnectedAppView[] = (grantsRes?.items || []).map((g) => {
         const cid = String(g.clientId || "");
@@ -1055,12 +1096,12 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       let teamUsers: UserRecord[] | undefined;
       let teamActivityByEmail: Record<string, { lastActiveIso: string | null; weeklyCalls: number }> | undefined;
       let teamAdoption: TeamAdoptionView | null = null;
-      if (user.role === "admin") {
+      if (reqTab === "team") {
         const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
         const [usersList, auditRows] = await Promise.all([
           listAllUsers(this.env.DB),
           this.env.DB
-            .prepare("SELECT lower(actor) as email, MAX(ts) as last_ts, COUNT(*) as calls FROM audit_log WHERE ts >= ?1 AND actor LIKE '%@%' GROUP BY lower(actor)")
+            .prepare("SELECT lower(actor) as email, MAX(ts) as last_ts, COUNT(*) as calls FROM audit_log WHERE ts >= ?1 AND ok = 1 AND actor LIKE '%@%' GROUP BY lower(actor)")
             .bind(weekAgo)
             .all<{ email: string; last_ts: string | null; calls: number }>()
             .catch(() => ({ results: [] as Array<{ email: string; last_ts: string | null; calls: number }> })),
@@ -1071,12 +1112,13 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         let activeThisWeek = 0;
         for (const r of auditRows.results || []) {
           teamActivityByEmail[r.email] = { lastActiveIso: r.last_ts, weeklyCalls: Number(r.calls || 0) };
-          weeklyToolCalls += Number(r.calls || 0);
         }
         const activeMembers = usersList.filter((u) => u.status === "active");
         for (const u of activeMembers) {
           const em = u.email.toLowerCase();
-          const hasAudit = (teamActivityByEmail[em]?.weeklyCalls ?? 0) > 0;
+          const calls = teamActivityByEmail[em]?.weeklyCalls ?? 0;
+          weeklyToolCalls += calls;
+          const hasAudit = calls > 0;
           const recentLogin = Boolean(u.lastLoginAt && u.lastLoginAt >= weekAgo);
           if (hasAudit || recentLogin) activeThisWeek++;
         }
@@ -1087,19 +1129,19 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         };
       }
       // Mint separate 10-minute 1-time import codes for Pumble and Monday so syncing one does not invalidate the other
-      const pumbleImportCode = randomToken(18);
-      const mondayImportCode = randomToken(18);
-      await Promise.all([
-        this.env.OAUTH_KV.put(
-          `session:import:${pumbleImportCode}`,
-          JSON.stringify({ userId: user.id, email: user.email, scope: reqScope, service: "pumble" }),
+      const mintImportCode = async (service: "monday" | "pumble") => {
+        if (reqTab === "team") return;
+        const code = randomToken(18);
+        await this.env.OAUTH_KV.put(
+          `session:import:${code}`,
+          JSON.stringify({ userId: user.id, email: user.email, scope: reqScope, service }),
           { expirationTtl: 600 },
-        ).catch(() => {}),
-        this.env.OAUTH_KV.put(
-          `session:import:${mondayImportCode}`,
-          JSON.stringify({ userId: user.id, email: user.email, scope: reqScope, service: "monday" }),
-          { expirationTtl: 600 },
-        ).catch(() => {}),
+        );
+        return code;
+      };
+      const [pumbleImportCode, mondayImportCode] = await Promise.all([
+        mintImportCode("pumble").catch(() => undefined),
+        mintImportCode("monday").catch(() => undefined),
       ]);
       // Consume 1-time reveal payload (new PAT, admin password reset link, or admin team invite link)
       const revealNonce = url.searchParams.get("reveal") || "";
@@ -1129,7 +1171,9 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         teamUsers,
         teamActivityByEmail,
         teamAdoption,
-        syncStates,
+        syncStates: visibleSyncStates(syncStates, targetUserId).map((s) =>
+          s.status === "complete" && !syncIsCurrent(s) ? { ...s, status: "overdue" } : s,
+        ),
         googleOAuthReady: Boolean((this.env.GOOGLE_CLIENT_ID && this.env.GOOGLE_CLIENT_SECRET) || this.env.COMPOSIO_API_KEY),
         pumbleImportCode,
         mondayImportCode,
@@ -1152,6 +1196,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         await deleteCredential(this.env.DB, service, targetUserId);
         if (service === "amare_work_web") {
           await deleteCredential(this.env.DB, "amare_work_oauth", targetUserId).catch(() => {});
+        }
+        if (reqScope === "personal") {
+          const mappedSvc = service === "google_workspace" ? "google" : service === "amare_work_web" || service === "amare_work_oauth" ? "amare" : service;
+          await revokeIdentityLink(this.env.DB, user.id, mappedSvc);
         }
         await logAudit(this.env.DB, user.email, service, "portal_disconnect_credential", true, 0, { scope: reqScope });
       }
@@ -1181,9 +1229,9 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           summary = `WordPress live as ${(st.user as { name?: string } | null)?.name || "authenticated user"}`;
         } else if (service === "amare_work_web") {
           const aw = new AmareWorkConnector(this.env.DB, this.env.VAULT_KEY, awBase, this.env.OAUTH_KV, targetUserId, this.env.ISSUER);
-          const st = await aw.status(false);
-          if (!st.webAlive) throw new Error("Web session expired, send a fresh SMS code");
-          summary = `Amare Work live as ${(st.me as { user?: { name?: string } } | null)?.user?.name || user.email}`;
+          const st = await aw.status(true);
+          if (!st.webAlive && !st.nativeTools) throw new Error("Sign in to Amare Work again.");
+          summary = st.webAlive ? "Amare Work is connected." : "Amare Work tools are connected. Use SMS sign-in to sync messages.";
         } else if (service === "monday") {
           const mon = new MondayConnector(this.env.DB, this.env.VAULT_KEY, this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
           const r = await mon.graphql("query { me { id name } }");
@@ -1211,7 +1259,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           const chk = new CheckoutConnector(this.env.DB, this.env.VAULT_KEY, this.env.BROWSER, this.env.AMARE_CHECKOUT_URL || "https://app.amaregroup.ph", "zenith", targetUserId, this.env.ISSUER);
           const st = await chk.status();
           if (!st.configured) throw new Error("No Checkout Admin credentials saved");
-          summary = `Amare Checkout ready (${st.snapshots.length > 0 ? `${st.snapshots.length} snapshots live` : "credentials stored"})`;
+          summary = "Amare Checkout has a saved login. This check only reads saved settings.";
         } else if (service === "github_amare") {
           const gh = new GitHubAmareConnector(this.env.DB, this.env.VAULT_KEY, targetUserId);
           const st = await gh.status();
@@ -1221,7 +1269,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           throw new Error(`No live probe for ${service}`);
         }
         await logAudit(this.env.DB, user.email, service, "portal_test_connection", true, 0, { scope: reqScope, summary });
-        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent("Verified: " + summary)}`, 302);
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(summary)}`, 302);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await logAudit(this.env.DB, user.email, service, "portal_test_connection", false, 0, { scope: reqScope, error: msg });
@@ -1670,6 +1718,13 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         pending.userId,
       );
       await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail });
+      await upsertVerifiedIdentityLink(this.env.DB, {
+        userId: pending.userId,
+        service: "google",
+        externalId: verifiedEmail,
+        externalEmail: verifiedEmail,
+        verifiedBy: "provider_api",
+      });
       return Response.redirect(`${this.env.ISSUER}/connections?scope=personal&flash=${encodeURIComponent(`Connected Google Workspace as ${verifiedEmail}`)}`, 302);
     }
 

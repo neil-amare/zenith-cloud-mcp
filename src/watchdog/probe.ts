@@ -20,12 +20,21 @@ export interface LiveProbeOutput {
 
 const PROBE_UA = "ZenithWatchdog/1.0 (+https://zenith-auth.zeian.cc)";
 
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, "&")
+    .replace(/&#0*38;/g, "&")
+    .replace(/&#x0*26;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'");
+}
+
 export function extractCheckoutLinks(html: string, baseUrl: string, checkoutHosts: Set<string>): string[] {
   const found = new Set<string>();
   const attrRe = /(?:href|data-checkout-url|data-url|action)=["']([^"']+)["']/gi;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(html)) !== null) {
-    const raw = m[1].trim();
+    const raw = decodeHtmlEntities(m[1].trim());
     if (!raw || raw.startsWith("#") || raw.startsWith("javascript:") || raw.startsWith("mailto:")) continue;
     try {
       const parsed = new URL(raw, baseUrl);
@@ -129,7 +138,7 @@ export async function runHttpProbe(args: {
 
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     const rawBody = await res.text();
-    const body = rawBody.slice(0, 512_000);
+    const body = rawBody.slice(0, 2_000_000);
 
     if (args.kind === "health_endpoint") {
       let okJson = httpStatus === 200;

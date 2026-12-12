@@ -5,6 +5,7 @@ import { runHttpProbe, type LiveProbeOutput } from "./probe.js";
 import type {
   MigrationPairView,
   MigrationStage,
+  ParityState,
   ProbeCheckItem,
   ProbeVerdict,
   SiteHealthSummary,
@@ -82,24 +83,50 @@ async function loadKnownCheckoutPaths(syncDb: D1Database): Promise<Set<string>> 
   return out;
 }
 
-async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpserted: number; pairsUpserted: number }> {
+export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpserted: number; pairsUpserted: number; retiredTargets: number }> {
   const nowMs = Date.now();
   const cmsOrigin = (env.CMS_ORIGIN || "https://promo.tryzenith.ph").replace(/\/+$/, "");
   const wpOrigin = (env.WP_ORIGIN || "https://lp.tryzenith.ph").replace(/\/+$/, "");
 
-  const [cmsSnapRow, wpSnapRow] = await Promise.all([
+  const [cmsSnapRow, wpSnapRow, syncRowsRes] = await Promise.all([
     env.SYNC_DB.prepare("SELECT payload_json FROM source_snapshots WHERE kind = 'cms_summary'").first<{ payload_json: string }>().catch(() => null),
     env.SYNC_DB.prepare("SELECT payload_json FROM source_snapshots WHERE kind = 'wordpress_pages'").first<{ payload_json: string }>().catch(() => null),
+    env.SYNC_DB
+      .prepare("SELECT source, status, cursor_meta_json FROM sync_state WHERE source IN ('cms', 'wordpress')")
+      .all<{ source: string; status: string; cursor_meta_json: string | null }>()
+      .catch(() => ({ results: [] as Array<{ source: string; status: string; cursor_meta_json: string | null }> })),
   ]);
+  const syncBySource = new Map((syncRowsRes.results || []).map((r) => [r.source, r]));
+  const cmsSync = syncBySource.get("cms");
+  const wpSync = syncBySource.get("wordpress");
+  const wpSyncMeta = safeJsonParse<{ expectedCount?: number | null; fetchedCount?: number | null }>(wpSync?.cursor_meta_json, {}).value;
+  const cmsSyncMeta = safeJsonParse<{ expectedCount?: number | null; fetchedCount?: number | null }>(cmsSync?.cursor_meta_json, {}).value;
 
   const cmsPayload = safeJsonParse<{
+    complete?: boolean;
+    publishedLandingPages?: number;
     activeCampaigns?: Array<{ slug?: string; landingPage?: string | null; status?: string; endAt?: string | null }>;
     draftCampaignsInWindow?: Array<{ slug?: string; landingPage?: string | null }>;
     recentPages?: Array<{ id?: string; slug?: string; status?: string }>;
     publishedPagesList?: Array<{ id?: string; slug?: string; title?: string }>;
   }>(cmsSnapRow?.payload_json, {}).value;
 
-  const wpPages = safeJsonParse<Array<{ id?: number; slug?: string; title?: string; status?: string; modified?: string }>>(wpSnapRow?.payload_json, []).value;
+  const wpPages = safeJsonParse<Array<{ id?: number; slug?: string; title?: string; status?: string; modified?: string; link?: string }>>(wpSnapRow?.payload_json, []).value;
+  const cmsAuthoritativeComplete =
+    cmsSync?.status === "complete" &&
+    cmsPayload.complete === true &&
+    Array.isArray(cmsPayload.publishedPagesList) &&
+    typeof cmsPayload.publishedLandingPages === "number" &&
+    cmsPayload.publishedPagesList.length >= cmsPayload.publishedLandingPages &&
+    (cmsSyncMeta.expectedCount == null || (typeof cmsSyncMeta.fetchedCount === "number" && cmsSyncMeta.fetchedCount >= cmsSyncMeta.expectedCount));
+  const wpAuthoritativeComplete =
+    wpSync?.status === "complete" &&
+    typeof wpSyncMeta.expectedCount === "number" &&
+    wpSyncMeta.expectedCount >= 0 &&
+    typeof wpSyncMeta.fetchedCount === "number" &&
+    wpSyncMeta.fetchedCount >= wpSyncMeta.expectedCount &&
+    Array.isArray(wpPages) &&
+    wpPages.length >= wpSyncMeta.expectedCount;
 
   const activeCampaignByLp = new Map<string, string>();
   for (const c of cmsPayload.activeCampaigns || []) {
@@ -211,7 +238,8 @@ async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpser
     if (p.status && p.status !== "publish") continue;
     const slug = normalizeSlug(String(p.slug || ""));
     if (!slug) continue;
-    const url = `${wpOrigin}/${slug}/`;
+    const rawLink = typeof p.link === "string" && /^https?:\/\//i.test(p.link) ? p.link : "";
+    const url = rawLink || (slug === "home" ? `${wpOrigin}/` : `${wpOrigin}/${slug}/`);
     const targetId = `wp:${slug}`;
     const title =
       String(p.title || slug)
@@ -247,6 +275,7 @@ async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpser
              url = excluded.url,
              priority = excluded.priority,
              interval_s = excluded.interval_s,
+             next_due_ms = MIN(targets.next_due_ms, excluded.updated_ms + excluded.interval_s * 1000),
              campaign_slug = excluded.campaign_slug,
              enabled = 1,
              updated_ms = excluded.updated_ms`,
@@ -256,6 +285,25 @@ async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpser
   }
   for (let i = 0; i < stmts.length; i += 50) {
     await env.HEALTH_DB.batch(stmts.slice(i, i + 50));
+  }
+
+  // Retire targets ONLY when the corresponding source sync & snapshot are independently verified complete
+  let retiredTargets = 0;
+  const desiredIds = new Set(desired.map((t) => t.targetId));
+  const existingTargets = await env.HEALTH_DB
+    .prepare("SELECT target_id, source, kind FROM targets WHERE brand_id = 'zenith' AND enabled = 1")
+    .all<{ target_id: string; source: string; kind: string }>()
+    .catch(() => ({ results: [] as Array<{ target_id: string; source: string; kind: string }> }));
+  const retireStmts: D1PreparedStatement[] = [];
+  for (const row of existingTargets.results || []) {
+    if (row.kind !== "landing_page" || desiredIds.has(row.target_id)) continue;
+    if ((row.source === "cms" && cmsAuthoritativeComplete) || (row.source === "wordpress" && wpAuthoritativeComplete)) {
+      retireStmts.push(env.HEALTH_DB.prepare("UPDATE targets SET enabled = 0, updated_ms = ?1 WHERE target_id = ?2").bind(nowMs, row.target_id));
+      retiredTargets++;
+    }
+  }
+  for (let i = 0; i < retireStmts.length; i += 50) {
+    await env.HEALTH_DB.batch(retireStmts.slice(i, i + 50));
   }
 
   // Upsert WordPress -> CMS migration pairs automatically by matching slug
@@ -272,20 +320,36 @@ async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targetsUpser
           `INSERT INTO migration_pairs (pair_id, brand_id, slug, wp_url, cms_url, wp_target_id, cms_target_id, stage, notes, updated_ms)
            VALUES (?1, 'zenith', ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)
            ON CONFLICT(pair_id) DO UPDATE SET
-             wp_url = COALESCE(NULLIF(excluded.wp_url, ''), migration_pairs.wp_url),
+             wp_url = CASE WHEN ?9 = 1 THEN excluded.wp_url ELSE COALESCE(NULLIF(excluded.wp_url, ''), migration_pairs.wp_url) END,
              cms_url = excluded.cms_url,
-             wp_target_id = COALESCE(excluded.wp_target_id, migration_pairs.wp_target_id),
+             wp_target_id = CASE WHEN ?9 = 1 THEN excluded.wp_target_id ELSE COALESCE(excluded.wp_target_id, migration_pairs.wp_target_id) END,
              cms_target_id = excluded.cms_target_id,
+             stage = CASE WHEN ?9 = 1 AND excluded.wp_target_id IS NULL AND migration_pairs.stage NOT IN ('cut_over', 'verified') THEN 'cms_only' ELSE migration_pairs.stage END,
              updated_ms = excluded.updated_ms`,
         )
-        .bind(`pair:${slug}`, slug, wp?.url || "", cms.url, wp?.targetId || null, cms.targetId, stage, nowMs),
+        .bind(`pair:${slug}`, slug, wp?.url || "", cms.url, wp?.targetId || null, cms.targetId, stage, nowMs, wpAuthoritativeComplete ? 1 : 0),
     );
   }
   for (let i = 0; i < pairStmts.length; i += 50) {
     await env.HEALTH_DB.batch(pairStmts.slice(i, i + 50));
   }
+  if (cmsAuthoritativeComplete) {
+    const existingPairs = await env.HEALTH_DB
+      .prepare("SELECT pair_id, slug FROM migration_pairs WHERE brand_id = 'zenith'")
+      .all<{ pair_id: string; slug: string }>()
+      .catch(() => ({ results: [] as Array<{ pair_id: string; slug: string }> }));
+    const delPairs: D1PreparedStatement[] = [];
+    for (const ep of existingPairs.results || []) {
+      if (!cmsBySlug.has(ep.slug)) {
+        delPairs.push(env.HEALTH_DB.prepare("DELETE FROM migration_pairs WHERE pair_id = ?1").bind(ep.pair_id));
+      }
+    }
+    for (let i = 0; i < delPairs.length; i += 50) {
+      await env.HEALTH_DB.batch(delPairs.slice(i, i + 50));
+    }
+  }
 
-  return { targetsUpserted: desired.length, pairsUpserted: pairStmts.length };
+  return { targetsUpserted: desired.length, pairsUpserted: pairStmts.length, retiredTargets };
 }
 
 async function recordProbeOutcome(
@@ -357,7 +421,7 @@ async function recordProbeOutcome(
         out.checkoutLinks.length,
         brokenCheckoutCount,
         trackingOk ? 1 : 0,
-        JSON.stringify({ checks: out.checks, tracking: out.tracking, finalUrl: out.finalUrl }),
+        JSON.stringify({ checks: out.checks, tracking: out.tracking, finalUrl: out.finalUrl, checkoutLinks: out.checkoutLinks }),
       ),
     env.HEALTH_DB
       .prepare("UPDATE targets SET next_due_ms = ?1 WHERE target_id = ?2")
@@ -416,30 +480,230 @@ async function recordProbeOutcome(
   await env.HEALTH_DB.batch(stmts);
 }
 
+export function evaluateMigrationPair(args: {
+  wpUrl: string;
+  cmsUrl: string;
+  currentStage: MigrationStage;
+  nowMs?: number;
+  wpIntervalS?: number;
+  cmsIntervalS?: number;
+  wp?: {
+    verdict: string;
+    ttfb_ms: number;
+    checked_ms: number;
+    cache_status: string;
+    tracking_ok: number;
+    broken_checkout_count: number;
+    checkout_links_count: number;
+    finalUrl?: string;
+    checkoutLinks?: string[];
+  };
+  cms?: {
+    verdict: string;
+    ttfb_ms: number;
+    checked_ms: number;
+    cache_status: string;
+    tracking_ok: number;
+    broken_checkout_count: number;
+    checkout_links_count: number;
+    finalUrl?: string;
+    checkoutLinks?: string[];
+  };
+}): {
+  stage: MigrationStage;
+  checkoutState: ParityState;
+  trackingState: ParityState;
+  speedComparable: boolean;
+  speedNote: string;
+  speedupPct: number | null;
+  cmsRedirected: boolean;
+  cmsFinalUrl: string | null;
+  observationGapSec: number | null;
+  notes: string;
+} {
+  const nowMs = args.nowMs ?? Date.now();
+  const freshLimitFor = (intervalS: number | undefined) => {
+    const sec = Number.isFinite(intervalS) && (intervalS as number) > 0 ? (intervalS as number) : 1800;
+    return Math.max(sec * 2 * 1000, 15 * 60_000);
+  };
+  const wpFreshLimitMs = freshLimitFor(args.wpIntervalS);
+  const cmsFreshLimitMs = freshLimitFor(args.cmsIntervalS);
+  const knownCaches = new Set(["HIT", "REVALIDATED", "MISS", "DYNAMIC", "BYPASS"]);
+  const norm = (u: string) => u.replace(/\/+$/, "").toLowerCase();
+  const normCheckoutSet = (links: string[] | undefined): { exact: Set<string>; bases: Set<string> } => {
+    const exact = new Set<string>();
+    const bases = new Set<string>();
+    for (const raw of links || []) {
+      try {
+        const u = new URL(raw);
+        const host = u.hostname.toLowerCase();
+        const path = u.pathname.replace(/\/+$/, "").toLowerCase();
+        bases.add(`${host}${path}`);
+        const entries = [...u.searchParams.entries()].sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+        const qs = entries.length ? `?${entries.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
+        exact.add(`${host}${path}${qs}`);
+      } catch {
+        const clean = raw.trim().toLowerCase();
+        if (clean) {
+          exact.add(clean);
+          bases.add(clean.split("?")[0]);
+        }
+      }
+    }
+    return { exact, bases };
+  };
+  const setsEqual = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((x) => b.has(x));
+  const wp = args.wp;
+  const cms = args.cms;
+  const cmsFinalUrl = cms?.finalUrl || null;
+  const cmsRedirected = Boolean(cms && cmsFinalUrl && args.cmsUrl && norm(cmsFinalUrl) !== norm(args.cmsUrl));
+  const wpRedirected = Boolean(wp && wp.finalUrl && args.wpUrl && norm(wp.finalUrl) !== norm(args.wpUrl));
+  const wpTsValid = Boolean(wp && Number.isFinite(wp.checked_ms) && wp.checked_ms > 0 && nowMs - wp.checked_ms >= -60_000 && nowMs - wp.checked_ms <= wpFreshLimitMs);
+  const cmsTsValid = Boolean(cms && Number.isFinite(cms.checked_ms) && cms.checked_ms > 0 && nowMs - cms.checked_ms >= -60_000 && nowMs - cms.checked_ms <= cmsFreshLimitMs);
+  const observationGapSec = wp && cms && wp.checked_ms > 0 && cms.checked_ms > 0
+    ? Math.round(Math.abs(cms.checked_ms - wp.checked_ms) / 1000)
+    : null;
+
+  // Checkout parity: require fresh timestamps and compare actual destinations (base paths + offer/tier params), never counts alone
+  let checkoutState: ParityState = "unverified";
+  let checkoutDetail = "";
+  if (cms) {
+    if (cms.broken_checkout_count > 0 || (wp && wp.broken_checkout_count > 0)) {
+      checkoutState = "mismatch";
+      checkoutDetail = "Broken checkout link detected";
+    } else if (!cmsTsValid || (args.wpUrl && !wpTsValid)) {
+      checkoutState = "unverified";
+      checkoutDetail = "Stale or missing check timestamp";
+    } else if (!args.wpUrl) {
+      checkoutState = cms.checkout_links_count === 0 ? "not_applicable" : "match";
+    } else if (!wp) {
+      checkoutState = "unverified";
+    } else if (wp.checkout_links_count === 0 && cms.checkout_links_count === 0) {
+      checkoutState = "not_applicable";
+    } else if (Array.isArray(wp.checkoutLinks) && Array.isArray(cms.checkoutLinks)) {
+      const wpS = normCheckoutSet(wp.checkoutLinks);
+      const cmsS = normCheckoutSet(cms.checkoutLinks);
+      if (setsEqual(wpS.exact, cmsS.exact) && wpS.exact.size > 0) {
+        checkoutState = "match";
+      } else {
+        const sharedBases = [...wpS.bases].filter((b) => cmsS.bases.has(b));
+        checkoutState = "mismatch";
+        checkoutDetail = sharedBases.length === 0
+          ? `No shared checkout destination (WP ${wpS.bases.size} vs CMS ${cmsS.bases.size})`
+          : `Checkout offer/tier links differ (WP ${wpS.exact.size} vs CMS ${cmsS.exact.size} on ${sharedBases.length} shared path)`;
+      }
+    } else {
+      checkoutState = wp.checkout_links_count !== cms.checkout_links_count ? "mismatch" : "unverified";
+      checkoutDetail = wp.checkout_links_count !== cms.checkout_links_count
+        ? `Checkout link count differs (WP ${wp.checkout_links_count} vs CMS ${cms.checkout_links_count})`
+        : "Destination URLs not captured yet";
+    }
+  }
+
+  // Tracking parity: requires both sides checked (markup check only, not browser receipts)
+  let trackingState: ParityState = "unverified";
+  if (cms && cmsTsValid && (!args.wpUrl || (wp && wpTsValid))) {
+    const cmsOk = cms.tracking_ok === 1;
+    const wpOk = wp ? wp.tracking_ok === 1 : true;
+    trackingState = cmsOk && wpOk ? "match" : "mismatch";
+  }
+
+  // Speed comparability: both passed, fresh positive timestamps <= 600s apart, neither redirected, known matching cache class
+  let speedComparable = false;
+  let speedNote = "Waiting for both sides to be checked";
+  let speedupPct: number | null = null;
+  if (wp && cms) {
+    const wpCache = (wp.cache_status || "").trim().toUpperCase();
+    const cmsCache = (cms.cache_status || "").trim().toUpperCase();
+    if (!wpTsValid || !cmsTsValid) {
+      speedNote = "Excluded: stale or missing check timestamp";
+    } else if (wp.verdict !== "pass" || cms.verdict !== "pass") {
+      speedNote = "Excluded: one side did not pass";
+    } else if (cmsRedirected || wpRedirected) {
+      speedNote = cmsRedirected ? `Excluded: CMS redirected to ${cmsFinalUrl}` : `Excluded: WordPress redirected to ${wp.finalUrl}`;
+    } else if (!knownCaches.has(wpCache) || !knownCaches.has(cmsCache)) {
+      speedNote = `Excluded: unknown cache state (WP ${wpCache || "none"} vs CMS ${cmsCache || "none"})`;
+    } else if (wpCache !== cmsCache) {
+      speedNote = `Excluded: different cache states (WP ${wpCache} vs CMS ${cmsCache})`;
+    } else if (observationGapSec === null || observationGapSec > 600) {
+      speedNote = `Excluded: observations ${observationGapSec ?? "?"}s apart (>600s)`;
+    } else if (wp.ttfb_ms > 0 && cms.ttfb_ms > 0) {
+      speedComparable = true;
+      speedupPct = Math.round(((wp.ttfb_ms - cms.ttfb_ms) / wp.ttfb_ms) * 1000) / 10;
+      speedNote = `Comparable (${cmsCache}, ${observationGapSec}s apart)`;
+    }
+  }
+
+  // Stage derivation: never mark ready if redirected, checkout mismatch, tracking mismatch, or missing WP baseline
+  const notesParts: string[] = [];
+  if (cmsRedirected) notesParts.push(`CMS redirects to ${cmsFinalUrl}`);
+  if (wpRedirected) notesParts.push(`WordPress redirects to ${wp?.finalUrl}`);
+  if (checkoutDetail) notesParts.push(checkoutDetail);
+  if (checkoutState === "not_applicable") notesParts.push("No checkout links on either side");
+  if (trackingState === "mismatch") notesParts.push("Tracking markup mismatch");
+
+  let stage: MigrationStage = args.currentStage || "mapped";
+  if (!args.wpUrl) {
+    stage = cms?.verdict === "fail" ? "parity_failed" : "cms_only";
+  } else if (stage !== "cut_over" && stage !== "verified") {
+    if (!cms || !wp || !cmsTsValid || !wpTsValid) {
+      stage = "mapped";
+    } else if (cms.verdict === "fail" || wp.verdict === "fail" || cmsRedirected || wpRedirected || checkoutState === "mismatch" || trackingState === "mismatch") {
+      stage = "parity_failed";
+    } else if (cms.verdict === "pass" && wp.verdict === "pass" && checkoutState === "match" && trackingState === "match") {
+      stage = "mapped";
+      notesParts.push("Review candidate: URLs and tracking markup matched, needs human verification before ready");
+    } else {
+      stage = "mapped";
+    }
+  }
+
+  return {
+    stage,
+    checkoutState,
+    trackingState,
+    speedComparable,
+    speedNote,
+    speedupPct,
+    cmsRedirected,
+    cmsFinalUrl,
+    observationGapSec,
+    notes: notesParts.join("; "),
+  };
+}
+
 async function refreshMigrationMetrics(env: WatchdogEnv): Promise<void> {
   const nowMs = Date.now();
-  const [pairsRes, healthRes] = await Promise.all([
-    env.HEALTH_DB.prepare("SELECT pair_id, wp_target_id, cms_target_id, stage FROM migration_pairs WHERE brand_id = 'zenith'").all<{ pair_id: string; wp_target_id: string | null; cms_target_id: string | null; stage: string }>(),
-    env.HEALTH_DB.prepare("SELECT target_id, verdict, ttfb_ms, tracking_ok, broken_checkout_count, checkout_links_count FROM target_health").all<{ target_id: string; verdict: string; ttfb_ms: number; tracking_ok: number; broken_checkout_count: number; checkout_links_count: number }>(),
+  const [pairsRes, healthRes, targetIntRes] = await Promise.all([
+    env.HEALTH_DB
+      .prepare("SELECT pair_id, wp_url, cms_url, wp_target_id, cms_target_id, stage FROM migration_pairs WHERE brand_id = 'zenith'")
+      .all<{ pair_id: string; wp_url: string; cms_url: string; wp_target_id: string | null; cms_target_id: string | null; stage: string }>(),
+    env.HEALTH_DB
+      .prepare("SELECT target_id, checked_ms, verdict, ttfb_ms, cache_status, tracking_ok, broken_checkout_count, checkout_links_count, summary_json FROM target_health")
+      .all<{ target_id: string; checked_ms: number; verdict: string; ttfb_ms: number; cache_status: string; tracking_ok: number; broken_checkout_count: number; checkout_links_count: number; summary_json: string }>(),
+    env.HEALTH_DB
+      .prepare("SELECT target_id, interval_s FROM targets WHERE brand_id = 'zenith'")
+      .all<{ target_id: string; interval_s: number }>(),
   ]);
   const byId = new Map((healthRes.results || []).map((h) => [h.target_id, h]));
+  const intervalById = new Map((targetIntRes.results || []).map((t) => [t.target_id, t.interval_s]));
   const stmts: D1PreparedStatement[] = [];
   for (const p of pairsRes.results || []) {
     const wp = p.wp_target_id ? byId.get(p.wp_target_id) : undefined;
     const cms = p.cms_target_id ? byId.get(p.cms_target_id) : undefined;
     if (!wp && !cms) continue;
-    const trackingParity = cms ? cms.tracking_ok === 1 : false;
-    const checkoutParity = cms ? cms.broken_checkout_count === 0 : false;
-    let stage: MigrationStage = (p.stage as MigrationStage) || "mapped";
-    if (cms) {
-      if (!wp) {
-        stage = cms.verdict === "fail" ? "parity_failed" : "cms_only";
-      } else if (stage !== "cut_over" && stage !== "verified") {
-        if (cms.verdict === "fail") stage = "parity_failed";
-        else if (cms.verdict === "pass" && trackingParity && checkoutParity) stage = "ready";
-        else stage = "mapped";
-      }
-    }
+    const wpSum = wp ? safeJsonParse<{ finalUrl?: string; checkoutLinks?: string[] }>(wp.summary_json, {}).value : undefined;
+    const cmsSum = cms ? safeJsonParse<{ finalUrl?: string; checkoutLinks?: string[] }>(cms.summary_json, {}).value : undefined;
+    const ev = evaluateMigrationPair({
+      wpUrl: p.wp_url,
+      cmsUrl: p.cms_url,
+      currentStage: (p.stage as MigrationStage) || "mapped",
+      nowMs,
+      wpIntervalS: p.wp_target_id ? intervalById.get(p.wp_target_id) : undefined,
+      cmsIntervalS: p.cms_target_id ? intervalById.get(p.cms_target_id) : undefined,
+      wp: wp ? { ...wp, finalUrl: wpSum?.finalUrl, checkoutLinks: wpSum?.checkoutLinks } : undefined,
+      cms: cms ? { ...cms, finalUrl: cmsSum?.finalUrl, checkoutLinks: cmsSum?.checkoutLinks } : undefined,
+    });
     stmts.push(
       env.HEALTH_DB
         .prepare(
@@ -449,10 +713,20 @@ async function refreshMigrationMetrics(env: WatchdogEnv): Promise<void> {
                tracking_parity = ?3,
                checkout_parity = ?4,
                stage = ?5,
-               updated_ms = ?6
-           WHERE pair_id = ?7`,
+               notes = ?6,
+               updated_ms = ?7
+           WHERE pair_id = ?8`,
         )
-        .bind(wp?.ttfb_ms ?? null, cms?.ttfb_ms ?? null, trackingParity ? 1 : 0, checkoutParity ? 1 : 0, stage, nowMs, p.pair_id),
+        .bind(
+          wp?.ttfb_ms ?? null,
+          cms?.ttfb_ms ?? null,
+          ev.trackingState === "match" ? 1 : 0,
+          ev.checkoutState === "match" ? 1 : 0,
+          ev.stage,
+          ev.notes,
+          nowMs,
+          p.pair_id,
+        ),
     );
   }
   for (let i = 0; i < stmts.length; i += 50) {
@@ -460,10 +734,10 @@ async function refreshMigrationMetrics(env: WatchdogEnv): Promise<void> {
   }
 }
 
-async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSummary> {
+export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSummary> {
   const nowMs = Date.now();
-  const [targetsRes, healthRes, incRes, pairsRes] = await Promise.all([
-    env.HEALTH_DB.prepare("SELECT * FROM targets WHERE brand_id = 'zenith' AND enabled = 1 ORDER BY priority ASC, slug ASC LIMIT 250").all<WatchdogTargetRow>(),
+  const [targetsRes, healthRes, incRes, incCountsRes, pairsRes] = await Promise.all([
+    env.HEALTH_DB.prepare("SELECT * FROM targets WHERE brand_id = 'zenith' AND enabled = 1 ORDER BY priority ASC, slug ASC").all<WatchdogTargetRow>(),
     env.HEALTH_DB.prepare("SELECT * FROM target_health").all<{
       target_id: string;
       checked_ms: number;
@@ -489,11 +763,16 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
       last_seen_ms: number;
       ack_by: string | null;
     }>(),
-    env.HEALTH_DB.prepare("SELECT * FROM migration_pairs WHERE brand_id = 'zenith' ORDER BY CASE stage WHEN 'parity_failed' THEN 0 WHEN 'mapped' THEN 1 WHEN 'ready' THEN 2 ELSE 3 END, slug ASC LIMIT 120").all<{
+    env.HEALTH_DB
+      .prepare("SELECT severity, COUNT(*) as c FROM incidents WHERE brand_id = 'zenith' AND resolved_ms IS NULL GROUP BY severity")
+      .all<{ severity: string; c: number }>(),
+    env.HEALTH_DB.prepare("SELECT * FROM migration_pairs WHERE brand_id = 'zenith' ORDER BY CASE stage WHEN 'parity_failed' THEN 0 WHEN 'mapped' THEN 1 WHEN 'ready' THEN 2 ELSE 3 END, slug ASC").all<{
       pair_id: string;
       slug: string;
       wp_url: string;
       cms_url: string;
+      wp_target_id: string | null;
+      cms_target_id: string | null;
       wp_ttfb_ms: number | null;
       cms_ttfb_ms: number | null;
       stage: MigrationStage;
@@ -504,12 +783,14 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
   ]);
 
   const healthById = new Map((healthRes.results || []).map((h) => [h.target_id, h]));
+  const targetById = new Map((targetsRes.results || []).map((t) => [t.target_id, t]));
   const targets: WatchdogTargetHealthView[] = [];
   let passing = 0;
   let warning = 0;
   let failing = 0;
   let blocked = 0;
   let unchecked = 0;
+  let staleTargets = 0;
   let newestCheckedMs = 0;
   const cmsTtfbs: number[] = [];
   const wpTtfbs: number[] = [];
@@ -521,6 +802,8 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
   for (const t of targetsRes.results || []) {
     const h = healthById.get(t.target_id);
     const verdict: ProbeVerdict = h?.verdict || "unknown";
+    const staleLimitMs = Math.max(t.interval_s * 2 * 1000, 15 * 60_000);
+    if (h && nowMs - h.checked_ms > staleLimitMs) staleTargets++;
     if (!h) unchecked++;
     else if (verdict === "pass") passing++;
     else if (verdict === "warn") warning++;
@@ -588,29 +871,66 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
   }));
 
   const pairs: MigrationPairView[] = (pairsRes.results || []).map((p) => {
-    const speedupPct =
-      p.wp_ttfb_ms && p.cms_ttfb_ms && p.wp_ttfb_ms > 0
-        ? Math.round(((p.wp_ttfb_ms - p.cms_ttfb_ms) / p.wp_ttfb_ms) * 100)
-        : null;
+    const wpH = p.wp_target_id ? healthById.get(p.wp_target_id) : undefined;
+    const cmsH = p.cms_target_id ? healthById.get(p.cms_target_id) : undefined;
+    const wpSum = wpH ? safeJsonParse<{ finalUrl?: string; checkoutLinks?: string[] }>(wpH.summary_json, {}).value : undefined;
+    const cmsSum = cmsH ? safeJsonParse<{ finalUrl?: string; checkoutLinks?: string[] }>(cmsH.summary_json, {}).value : undefined;
+    const ev = evaluateMigrationPair({
+      wpUrl: p.wp_url,
+      cmsUrl: p.cms_url,
+      currentStage: p.stage,
+      nowMs,
+      wpIntervalS: p.wp_target_id ? targetById.get(p.wp_target_id)?.interval_s : undefined,
+      cmsIntervalS: p.cms_target_id ? targetById.get(p.cms_target_id)?.interval_s : undefined,
+      wp: wpH ? { ...wpH, finalUrl: wpSum?.finalUrl, checkoutLinks: wpSum?.checkoutLinks } : undefined,
+      cms: cmsH ? { ...cmsH, finalUrl: cmsSum?.finalUrl, checkoutLinks: cmsSum?.checkoutLinks } : undefined,
+    });
     return {
       pairId: p.pair_id,
       slug: p.slug,
       wpUrl: p.wp_url,
       cmsUrl: p.cms_url,
-      wpTtfbMs: p.wp_ttfb_ms,
-      cmsTtfbMs: p.cms_ttfb_ms,
-      speedupPct,
-      stage: p.stage,
-      trackingParity: p.tracking_parity === 1,
-      checkoutParity: p.checkout_parity === 1,
-      notes: p.notes,
+      wpTtfbMs: wpH?.ttfb_ms ?? p.wp_ttfb_ms,
+      cmsTtfbMs: cmsH?.ttfb_ms ?? p.cms_ttfb_ms,
+      speedupPct: ev.speedupPct,
+      speedComparable: ev.speedComparable,
+      speedNote: ev.speedNote,
+      wpCacheStatus: wpH?.cache_status || "",
+      cmsCacheStatus: cmsH?.cache_status || "",
+      cmsRedirected: ev.cmsRedirected,
+      cmsFinalUrl: ev.cmsFinalUrl,
+      observationGapSec: ev.observationGapSec,
+      wpCheckoutLinks: wpH ? wpH.checkout_links_count : null,
+      cmsCheckoutLinks: cmsH ? cmsH.checkout_links_count : null,
+      checkoutState: ev.checkoutState,
+      trackingState: ev.trackingState,
+      stage: ev.stage,
+      trackingParity: ev.trackingState === "match",
+      checkoutParity: ev.checkoutState === "match",
+      notes: ev.notes || p.notes,
     };
   });
+
+  // Exact unrounded paired comparison using ONLY comparable pairs (zero redirects, same cache class, <= 600s apart)
+  const compPairs = pairs.filter((p) => p.speedComparable && p.wpTtfbMs && p.cmsTtfbMs);
+  const totalWpMs = compPairs.reduce((s, p) => s + (p.wpTtfbMs || 0), 0);
+  const totalCmsMs = compPairs.reduce((s, p) => s + (p.cmsTtfbMs || 0), 0);
+  const pairedWpMeanMs = compPairs.length > 0 ? Math.round((totalWpMs / compPairs.length) * 10) / 10 : null;
+  const pairedCmsMeanMs = compPairs.length > 0 ? Math.round((totalCmsMs / compPairs.length) * 10) / 10 : null;
+  const pairedDeltaPct = totalWpMs > 0 ? Math.round(((totalWpMs - totalCmsMs) / totalWpMs) * 1000) / 10 : null;
+
+  let openIncidentsTotal = 0;
+  let criticalIncidentsTotal = 0;
+  for (const row of incCountsRes.results || []) {
+    const c = Number(row.c || 0);
+    openIncidentsTotal += c;
+    if (row.severity === "critical") criticalIncidentsTotal += c;
+  }
 
   const summary: SiteHealthSummary = {
     generatedAt: new Date(nowMs).toISOString(),
     generatedAtPh: formatPhTime(nowMs) || "",
-    stale: newestCheckedMs === 0 || nowMs - newestCheckedMs > 30 * 60_000,
+    stale: newestCheckedMs === 0 || staleTargets > 0,
     counts: {
       totalTargets: targets.length,
       checkedTargets: targets.length - unchecked,
@@ -619,12 +939,18 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
       failing,
       blocked,
       unchecked,
-      openIncidents: incidents.length,
-      criticalIncidents: incidents.filter((i) => i.severity === "critical").length,
+      staleTargets,
+      openIncidents: openIncidentsTotal,
+      criticalIncidents: criticalIncidentsTotal,
+      incidentsShown: incidents.length,
     },
     performance: {
       cmsMedianTtfbMs: median(cmsTtfbs),
       wpMedianTtfbMs: median(wpTtfbs),
+      pairedComparableCount: compPairs.length,
+      pairedCmsMeanMs,
+      pairedWpMeanMs,
+      pairedDeltaPct,
       cacheHitRatePct: cacheEligible > 0 ? Math.round((cacheHits / cacheEligible) * 100) : null,
       cacheStaleCount,
       redirectedCount,
@@ -633,8 +959,9 @@ async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHealthSumma
     targets,
     migrations: {
       totalPairs: pairs.length,
-      pairedCount: pairs.filter((p) => p.stage !== "cms_only").length,
-      cmsOnlyCount: pairs.filter((p) => p.stage === "cms_only").length,
+      pairedCount: pairs.filter((p) => Boolean(p.wpUrl)).length,
+      cmsOnlyCount: pairs.filter((p) => !p.wpUrl).length,
+      readyCount: pairs.filter((p) => p.stage === "ready").length,
       readyOrVerified: pairs.filter((p) => p.stage === "ready" || p.stage === "verified" || p.stage === "cut_over").length,
       cutOver: pairs.filter((p) => p.stage === "cut_over").length,
       pairs,

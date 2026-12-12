@@ -1,3 +1,4 @@
+import { scopedSyncStateKey, syncIsCurrent, visibleOwnerSql, visibleSyncStates } from "../../shared/syncScope.js";
 import { z } from "zod";
 import type { AmareWorkConnector } from "../../connectors/amareWork.js";
 import type { CheckoutConnector } from "../../connectors/checkout.js";
@@ -17,7 +18,7 @@ import {
   rebuildFtsFromStore,
   upsertOpenAsks,
 } from "../../shared/intelligence.js";
-import { syncAmareSource, syncPumbleSource, withSourceLease, type SyncEngineDeps } from "../../shared/syncEngine.js";
+import { ALL_SYNC_SOURCES, syncAmareSource, syncPumbleSource, withSourceLease, type SyncEngineDeps } from "../../shared/syncEngine.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../../shared/timePh.js";
 import { WORKSPACE_USER_ID } from "../../shared/users.js";
 import type { ToolRegistrar } from "./registrar.js";
@@ -28,11 +29,12 @@ export function registerIntelligenceTools(
   deps: SyncEngineDeps,
   actorUserId: string = WORKSPACE_USER_ID,
   watchdog?: WatchdogRpc,
+  teamPumble: PumbleConnector = deps.pumble,
 ) {
   reg(
     "zenith_search_all",
     "intelligence",
-    "Instant cross-source FTS5 search across Pumble, Monday (cards + comments), Amare Work, Gmail, Google Drive, WordPress, Checkout, CMS, and Klaviyo. Defaults to fast D1 cache (<300ms); pass includeLiveRemote:true to also query live Gmail/Drive.",
+    "Instant cross-source FTS5 search across Pumble, Monday (cards + comments), Amare Work, Gmail, Google Drive, WordPress, Checkout, CMS, and Klaviyo. Defaults to fast D1 cache (<300ms); pass includeLiveRemote:true to check connected services. Results include a flag when the response is limited.",
     {
       query: z.string().min(2),
       sources: z
@@ -106,26 +108,6 @@ export function registerIntelligenceTools(
         tasks.push(
           (async () => {
             try {
-              if (includeLiveRemote !== true) {
-                const wpSnap = await getSourceSnapshot<Array<{ id?: number; slug?: string; title?: string; modified?: string }>>(deps.db, "wordpress_pages");
-                if (wpSnap?.payload?.length) {
-                  const needle = query.toLowerCase();
-                  for (const it of wpSnap.payload
-                    .filter((p) => (p.slug || "").toLowerCase().includes(needle) || (p.title || "").toLowerCase().includes(needle))
-                    .slice(0, cap)) {
-                    hits.push({
-                      source: "wordpress",
-                      id: String(it.id ?? it.slug ?? ""),
-                      container: "page",
-                      ts: String(it.modified || ""),
-                      title: String(it.title || it.slug || ""),
-                      snippet: `https://lp.tryzenith.ph/${it.slug || ""}/`,
-                      link: `https://lp.tryzenith.ph/${it.slug || ""}/`,
-                    });
-                  }
-                  return;
-                }
-              }
               const wpRes = (await deps.wp.search({ query, perPage: cap })) as {
                 items?: Array<{ id?: number | string; subtype?: string; title?: string; url?: string }>;
               };
@@ -159,7 +141,7 @@ export function registerIntelligenceTools(
                   for (const p of (cSnap.payload.pages || []).filter((r) => JSON.stringify(r).toLowerCase().includes(needle)).slice(0, cap)) {
                     hits.push({
                       source: "checkout",
-                      id: p._href || JSON.stringify(p).slice(0, 40),
+                      id: p._href || JSON.stringify(p).slice(0, 64),
                       container: "checkout_page",
                       ts: cSnap.updatedAt || "",
                       title: Object.values(p)[0] || "Checkout page",
@@ -170,7 +152,7 @@ export function registerIntelligenceTools(
                   for (const o of (cSnap.payload.offers || []).filter((r) => JSON.stringify(r).toLowerCase().includes(needle)).slice(0, cap)) {
                     hits.push({
                       source: "checkout",
-                      id: o._href || JSON.stringify(o).slice(0, 40),
+                      id: o._href || JSON.stringify(o).slice(0, 64),
                       container: "checkout_offer",
                       ts: cSnap.updatedAt || "",
                       title: Object.values(o)[0] || "Checkout offer",
@@ -188,7 +170,7 @@ export function registerIntelligenceTools(
               for (const p of pages.rows.slice(0, cap)) {
                 hits.push({
                   source: "checkout",
-                  id: p._href || JSON.stringify(p).slice(0, 40),
+                  id: p._href || JSON.stringify(p).slice(0, 64),
                   container: "checkout_page",
                   ts: pages.updatedAt || "",
                   title: Object.values(p)[0] || "Checkout page",
@@ -199,7 +181,7 @@ export function registerIntelligenceTools(
               for (const o of offers.rows.slice(0, cap)) {
                 hits.push({
                   source: "checkout",
-                  id: o._href || JSON.stringify(o).slice(0, 40),
+                  id: o._href || JSON.stringify(o).slice(0, 64),
                   container: "checkout_offer",
                   ts: offers.updatedAt || "",
                   title: Object.values(o)[0] || "Checkout offer",
@@ -409,7 +391,17 @@ export function registerIntelligenceTools(
 
       await Promise.all(tasks);
       hits.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
-      return { query, totalHits: hits.length, errors, hits: hits.slice(0, 60) };
+      // Checkout and Klaviyo can match in both the index and the saved snapshot.
+      const seen = new Set<string>();
+      const unique = hits.filter((hit) => {
+        if (hit.source !== "checkout" && hit.source !== "klaviyo") return true;
+        const kind = hit.container.match(/page|offer|campaign|flow/)?.[0] ?? hit.container;
+        const key = JSON.stringify([hit.source, kind, hit.id]);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      return { query, totalHits: unique.length, errors, truncated: unique.length > 60, hits: unique.slice(0, 60) };
     },
     true,
   );
@@ -417,10 +409,11 @@ export function registerIntelligenceTools(
   reg(
     "zenith_latest_brief",
     "intelligence",
-    "Primary catch-up tool replacing manual zenith-sync. Returns a compact token-efficient brief (~2k tokens) over the last N hours (or today in Asia/Manila) across all 9 always-on sources, open asks, and source freshness in ~200ms. Always present times to the user in Philippine time (Asia/Manila, GMT+8) using *PH fields. Pass fresh:true for an immediate Pumble+Amare delta check, or full:true for verbose per-source arrays.",
+    "Catch up on team conversations and tasks (view: team), your private updates (personal), page and campaign changes (sites), or everything (all, default). Sources narrow the chosen view. Feed totals cover the full window. Other counts describe samples. Always present times to the user in Philippine time (Asia/Manila, GMT+8) using *PH fields. Pass fresh:true for an immediate Pumble+Amare delta check, or full:true for verbose per-source arrays.",
     {
       hours: z.number().min(1).max(168).optional(),
       todayPh: z.boolean().optional(),
+      view: z.enum(["all", "team", "personal", "sites"]).optional(),
       sources: z
         .array(z.enum(["pumble", "monday", "wordpress", "checkout", "amare", "cms", "gmail", "drive", "klaviyo"]))
         .optional(),
@@ -428,19 +421,33 @@ export function registerIntelligenceTools(
       full: z.boolean().optional(),
       limit: z.number().int().min(5).max(60).optional(),
     },
-    async ({ hours, todayPh, sources, fresh, full, limit }) => {
+    async ({ hours, todayPh, view = "all", sources, fresh, full, limit }) => {
       const nowMs = Date.now();
       const hrs = hours ?? 24;
       const sinceMs = todayPh ? Date.parse(manilaDayStartIso(nowMs)) : nowMs - hrs * 3600_000;
       const sinceIso = new Date(sinceMs).toISOString();
-      const sourceFilter = sources?.length ? new Set(sources) : null;
-      const cap = limit ?? 20;
+      const views: Record<typeof view, readonly string[]> = {
+        all: ALL_SYNC_SOURCES,
+        team: ["pumble", "monday"],
+        personal: ["amare", "gmail", "drive"],
+        sites: ["cms", "wordpress", "checkout", "klaviyo"],
+      };
+      const selected = sources?.length
+        ? [...new Set(sources)].filter((source) => views[view].includes(source))
+        : views[view];
+      if (!selected.length) throw new Error("Choose sources that belong to the selected view.");
+      const includes = (source: string) => selected.includes(source);
+      const filtered = view !== "all" || Boolean(sources?.length);
+      const sourceArgs = filtered ? selected : [];
+      const sourceSql = filtered ? ` AND source IN (${selected.map(() => "?").join(", ")})` : "";
+      const cap = limit ?? (full ? 30 : 20);
 
       const freshResults: Record<string, { status: string; skipped?: boolean; error?: string }> = {};
       if (fresh) {
         const runFresh = async (name: "pumble" | "amare", fn: () => Promise<{ status: string }>) => {
           try {
-          const leased = await withSourceLease(deps.kv, name, 120, fn, deps.db);
+            const key = name === "amare" ? scopedSyncStateKey(name, actorUserId) : name;
+            const leased = await withSourceLease(deps.kv, key, 120, fn, deps.db);
             if (leased.skipped) {
               freshResults[name] = { status: "skipped", skipped: true, error: leased.reason };
             } else {
@@ -451,50 +458,50 @@ export function registerIntelligenceTools(
           }
         };
         await Promise.all([
-          !sourceFilter || sourceFilter.has("pumble") ? runFresh("pumble", () => syncPumbleSource(deps, true)) : Promise.resolve(),
-          !sourceFilter || sourceFilter.has("amare") ? runFresh("amare", () => syncAmareSource(deps, true)) : Promise.resolve(),
+          includes("pumble") ? runFresh("pumble", () => syncPumbleSource({ ...deps, pumble: teamPumble, ownerUserId: WORKSPACE_USER_ID }, true)) : Promise.resolve(),
+          includes("amare") ? runFresh("amare", () => syncAmareSource(deps, true)) : Promise.resolve(),
         ]);
       }
 
       const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap] = await Promise.all([
         listAllSyncStates(deps.db),
         deps.db
-          .prepare("SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE owner_user_id IN (?1, ?2) AND ts >= ?3 ORDER BY ts DESC LIMIT 60")
-          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso)
+          .prepare(`SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE ${visibleOwnerSql} AND ts >= ?3${sourceSql} ORDER BY ts DESC LIMIT 60`)
+          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso, ...sourceArgs)
           .all<{ ts: string; source: string; kind: string; ref_id: string; container: string; actor: string; title: string; summary: string; link: string | null }>(),
         deps.db
-          .prepare("SELECT COUNT(*) as c FROM change_feed WHERE owner_user_id IN (?1, ?2) AND ts >= ?3")
-          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso)
+          .prepare(`SELECT COUNT(*) as c FROM change_feed WHERE ${visibleOwnerSql} AND ts >= ?3${sourceSql}`)
+          .bind(actorUserId, WORKSPACE_USER_ID, sinceIso, ...sourceArgs)
           .first<{ c: number }>(),
-        deps.pumble.messagesSince(sinceMs, 40),
-        deps.monday.itemsSince(sinceIso, 30),
-        deps.monday.updatesSince(sinceIso, 25),
-        deps.amare.postsSince(sinceIso, 25),
-        deps.db
+        includes("pumble") ? teamPumble.messagesSince(sinceMs, 40) : [],
+        includes("monday") ? deps.monday.itemsSince(sinceIso, 30) : [],
+        includes("monday") ? deps.monday.updatesSince(sinceIso, 25) : [],
+        includes("amare") ? deps.amare.postsSince(sinceIso, 25) : [],
+        includes("gmail") ? deps.db
           .prepare("SELECT id, thread_id, account_email, sender, subject, snippet, ts, is_unread FROM gmail_messages WHERE owner_user_id = ?1 AND ts >= ?2 ORDER BY ts DESC LIMIT 25")
           .bind(actorUserId, sinceIso)
-          .all<{ id: string; thread_id: string | null; account_email: string; sender: string; subject: string; snippet: string; ts: string; is_unread: number }>(),
-        deps.db
+          .all<{ id: string; thread_id: string | null; account_email: string; sender: string; subject: string; snippet: string; ts: string; is_unread: number }>() : { results: [] },
+        includes("drive") ? deps.db
           .prepare("SELECT id, account_email, name, mime_type, drive_id, modified_at, web_view_link FROM drive_files WHERE owner_user_id = ?1 AND trashed = 0 AND modified_at >= ?2 ORDER BY modified_at DESC LIMIT 25")
           .bind(actorUserId, sinceIso)
-          .all<{ id: string; account_email: string; name: string; mime_type: string; drive_id: string | null; modified_at: string; web_view_link: string | null }>(),
+          .all<{ id: string; account_email: string; name: string; mime_type: string; drive_id: string | null; modified_at: string; web_view_link: string | null }>() : { results: [] },
         deps.db
-          .prepare("SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE owner_user_id IN (?1, ?2) AND status = 'open' ORDER BY updated_at DESC LIMIT 30")
-          .bind(actorUserId, WORKSPACE_USER_ID)
+          .prepare(`SELECT id, source, source_ref, ask_text, owner, due_date, status, evidence_url, updated_at FROM open_asks WHERE ${visibleOwnerSql} AND status = 'open'${sourceSql} ORDER BY updated_at DESC LIMIT 30`)
+          .bind(actorUserId, WORKSPACE_USER_ID, ...sourceArgs)
           .all(),
         deps.db
-          .prepare("SELECT id, source, source_ref, ask_text, owner, status, evidence_url, updated_at FROM open_asks WHERE owner_user_id IN (?1, ?2) AND status IN ('answered', 'likely_cleared') ORDER BY updated_at DESC LIMIT 15")
-          .bind(actorUserId, WORKSPACE_USER_ID)
+          .prepare(`SELECT id, source, source_ref, ask_text, owner, status, evidence_url, updated_at FROM open_asks WHERE ${visibleOwnerSql} AND status IN ('answered', 'likely_cleared')${sourceSql} ORDER BY updated_at DESC LIMIT 15`)
+          .bind(actorUserId, WORKSPACE_USER_ID, ...sourceArgs)
           .all(),
-        getSourceSnapshot<Record<string, unknown>>(deps.db, "checkout_diff"),
-        getSourceSnapshot<Record<string, unknown>>(deps.db, "wordpress_diff"),
-        getSourceSnapshot<Record<string, unknown>>(deps.db, "cms_summary"),
-        getSourceSnapshot<Record<string, unknown>>(deps.db, "klaviyo_summary"),
+        includes("checkout") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "checkout_diff") : null,
+        includes("wordpress") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "wordpress_diff") : null,
+        includes("cms") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "cms_summary") : null,
+        includes("klaviyo") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "klaviyo_summary") : null,
       ]);
-      const siteHealth = watchdog ? await watchdog.getSiteHealth().catch(() => null) : null;
+      const siteHealth = watchdog && !filtered ? await watchdog.getSiteHealth().catch(() => null) : null;
 
-      const filteredFeed = sourceFilter ? feedRows.results.filter((r) => sourceFilter.has(r.source as never)) : feedRows.results;
-      const totalFeedInWindow = sourceFilter ? filteredFeed.length : (feedTotalRow?.c ?? filteredFeed.length);
+      const filteredFeed = feedRows.results;
+      const totalFeedInWindow = feedTotalRow?.c ?? filteredFeed.length;
       const truncated = {
         changes: filteredFeed.length > cap || totalFeedInWindow > filteredFeed.length,
         pumble: pumMsgs.length >= 40,
@@ -506,7 +513,7 @@ export function registerIntelligenceTools(
         openAsks: openAsksRows.results.length >= 30,
       };
       const anyTruncated = Object.values(truncated).some(Boolean);
-      const filteredStates = sourceFilter ? syncStates.filter((s) => sourceFilter.has(s.source as never)) : syncStates;
+      const filteredStates = visibleSyncStates(syncStates, actorUserId).filter((s) => includes(s.source));
 
       const compactCms = cmsSnap?.payload
         ? {
@@ -554,11 +561,14 @@ export function registerIntelligenceTools(
           manilaDate: formatPhDateStamp(nowMs),
           generatedAt: new Date(nowMs).toISOString(),
           generatedAtPH: formatPhTime(nowMs),
-          freshChecked: Boolean(fresh),
+          view,
+          freshChecked: Object.keys(freshResults).length > 0,
           ...(fresh ? { freshResults } : {}),
           truncated: anyTruncated,
+          sampleCounts: true,
           sourceHealth: filteredStates.map((s) => ({
             src: s.source,
+            current: syncIsCurrent(s),
             st: s.status,
             ...(s.partial ? { partial: true } : {}),
             ageMin: s.ageMinutes,
@@ -608,10 +618,10 @@ export function registerIntelligenceTools(
             ask: a.ask_text.slice(0, 100),
           })),
           live: {
-            checkout: compactCheckout,
-            cms: compactCms,
-            klaviyo: compactKlaviyo,
-            wordpress: wpDiff?.payload ?? null,
+            checkout: includes("checkout") ? compactCheckout : undefined,
+            cms: includes("cms") ? compactCms : undefined,
+            klaviyo: includes("klaviyo") ? compactKlaviyo : undefined,
+            wordpress: includes("wordpress") ? wpDiff?.payload ?? null : undefined,
             ...(siteHealth
               ? {
                   siteHealth: {
@@ -644,12 +654,14 @@ export function registerIntelligenceTools(
         windowHours: hrs,
         manilaDate: formatPhDateStamp(nowMs),
         since: sinceIso,
-        freshChecked: Boolean(fresh),
+        view,
+        freshChecked: Object.keys(freshResults).length > 0,
         ...(fresh ? { freshResults } : {}),
         truncated,
         generatedAt: new Date().toISOString(),
         sourceHealth: filteredStates.map((s) => ({
           source: s.source,
+          current: syncIsCurrent(s),
           status: s.status,
           partial: s.partial,
           ageMinutes: s.ageMinutes,
@@ -675,8 +687,9 @@ export function registerIntelligenceTools(
           openAsks: openAsksRows.results.length,
           answeredOrSuggestedAsks: answeredAsksRows.results.length,
         },
-        changeFeed: filteredFeed.slice(0, 30),
-        pumble: !sourceFilter || sourceFilter.has("pumble") ? pumMsgs.slice(0, 20).map((m) => ({
+        sampleCounts: true,
+        changeFeed: filteredFeed.slice(0, cap),
+        pumble: includes("pumble") ? pumMsgs.slice(0, 20).map((m) => ({
           id: m.id,
           ch: m.channel_name || m.channel_id,
           by: m.author_name,
@@ -684,22 +697,22 @@ export function registerIntelligenceTools(
           threadRootId: m.thread_root_id,
           text: m.text.slice(0, 280),
         })) : undefined,
-        mondayCards: !sourceFilter || sourceFilter.has("monday") ? monItems.slice(0, 15) : undefined,
-        mondayComments: !sourceFilter || sourceFilter.has("monday") ? monUpdates.slice(0, 15).map((u) => ({
+        mondayCards: includes("monday") ? monItems.slice(0, 15) : undefined,
+        mondayComments: includes("monday") ? monUpdates.slice(0, 15).map((u) => ({
           itemId: u.item_id,
           item: u.item_name,
           by: u.author_name,
           at: u.created_at,
           body: u.body.slice(0, 260),
         })) : undefined,
-        amareWorkPosts: !sourceFilter || sourceFilter.has("amare") ? awPosts.slice(0, 15).map((p) => ({
+        amareWorkPosts: includes("amare") ? awPosts.slice(0, 15).map((p) => ({
           id: p.id,
           conv: p.conv_name,
           by: p.author_name,
           at: p.created_at,
           body: p.body.slice(0, 260),
         })) : undefined,
-        gmail: !sourceFilter || sourceFilter.has("gmail") ? gmailRows.results.slice(0, 20).map((g) => ({
+        gmail: includes("gmail") ? gmailRows.results.slice(0, 20).map((g) => ({
           id: g.id,
           acct: g.account_email,
           from: g.sender,
@@ -708,7 +721,7 @@ export function registerIntelligenceTools(
           unread: Boolean(g.is_unread),
           snippet: g.snippet.slice(0, 220),
         })) : undefined,
-        drive: !sourceFilter || sourceFilter.has("drive") ? driveRows.results.slice(0, 20).map((d) => ({
+        drive: includes("drive") ? driveRows.results.slice(0, 20).map((d) => ({
           id: d.id,
           acct: d.account_email,
           name: d.name,
@@ -716,10 +729,10 @@ export function registerIntelligenceTools(
           modified: d.modified_at,
           link: d.web_view_link,
         })) : undefined,
-        checkoutDiff: !sourceFilter || sourceFilter.has("checkout") ? (chkDiff?.payload ?? null) : undefined,
-        wordpressDiff: !sourceFilter || sourceFilter.has("wordpress") ? (wpDiff?.payload ?? null) : undefined,
-        cms: !sourceFilter || sourceFilter.has("cms") ? (cmsSnap?.payload ?? null) : undefined,
-        klaviyo: !sourceFilter || sourceFilter.has("klaviyo") ? (klavSnap?.payload ?? null) : undefined,
+        checkoutDiff: includes("checkout") ? (chkDiff?.payload ?? null) : undefined,
+        wordpressDiff: includes("wordpress") ? (wpDiff?.payload ?? null) : undefined,
+        cms: includes("cms") ? (cmsSnap?.payload ?? null) : undefined,
+        klaviyo: includes("klaviyo") ? (klavSnap?.payload ?? null) : undefined,
         openAsks: openAsksRows.results,
         answeredOrSuggestedAsks: answeredAsksRows.results,
       };
@@ -766,18 +779,19 @@ export function registerIntelligenceTools(
       if (mode === "clear") {
         if (!a.id) throw new Error("id is required to clear an open ask");
         const now = new Date().toISOString();
-        await deps.db
-          .prepare("UPDATE open_asks SET status = 'cleared', cleared_at = ?1, updated_at = ?1 WHERE id = ?2 AND owner_user_id IN (?3, ?4)")
-          .bind(now, a.id, actorUserId, WORKSPACE_USER_ID)
+        const update = await deps.db
+          .prepare(`UPDATE open_asks SET status = 'cleared', cleared_at = ?3, updated_at = ?3 WHERE ${visibleOwnerSql} AND id = ?4`)
+          .bind(actorUserId, WORKSPACE_USER_ID, now, a.id)
           .run();
+        if (!update.meta.changes) throw new Error("This request is unavailable. Refresh your open requests.");
         return { ok: true, id: a.id, status: "cleared", clearedAt: now };
       }
       const st = a.status || "open";
       const lim = a.limit ?? 40;
       const rows =
         st === "all"
-          ? await deps.db.prepare("SELECT * FROM open_asks WHERE owner_user_id IN (?1, ?2) ORDER BY updated_at DESC LIMIT ?3").bind(actorUserId, WORKSPACE_USER_ID, lim).all()
-          : await deps.db.prepare("SELECT * FROM open_asks WHERE owner_user_id IN (?1, ?2) AND status = ?3 ORDER BY updated_at DESC LIMIT ?4").bind(actorUserId, WORKSPACE_USER_ID, st, lim).all();
+          ? await deps.db.prepare(`SELECT * FROM open_asks WHERE ${visibleOwnerSql} ORDER BY updated_at DESC LIMIT ?3`).bind(actorUserId, WORKSPACE_USER_ID, lim).all()
+          : await deps.db.prepare(`SELECT * FROM open_asks WHERE ${visibleOwnerSql} AND status = ?3 ORDER BY updated_at DESC LIMIT ?4`).bind(actorUserId, WORKSPACE_USER_ID, st, lim).all();
       return { count: rows.results.length, asks: rows.results };
     },
   );
@@ -914,7 +928,7 @@ export function registerIntelligenceTools(
   reg(
     "zenith_sync_verify",
     "intelligence",
-    "Verify always-on sync accuracy by comparing live API counts and newest timestamps against D1 store and sync_state across all 9 sources. Returns per-source pass/fail with Philippine time (*PH) timestamps.",
+    "Review sync evidence. CMS, WordPress and Klaviyo compare live data. Checkout uses saved data unless liveCheckout is true. Other checks cover storage or login status. Returns per-source pass/fail with Philippine time (*PH) timestamps.",
     {
       sources: z
         .array(z.enum(["pumble", "monday", "wordpress", "checkout", "amare", "cms", "gmail", "drive", "klaviyo"]))
@@ -930,7 +944,7 @@ export function registerIntelligenceTools(
         getSourceSnapshot<Array<Record<string, unknown>>>(deps.db, "wordpress_pages"),
         getSourceSnapshot<{ pages?: unknown[]; offers?: unknown[]; splitTests?: unknown[] }>(deps.db, "checkout_state"),
       ]);
-      const stateBySource = new Map(states.map((s) => [s.source, s]));
+      const stateBySource = new Map(visibleSyncStates(states, actorUserId).map((s) => [s.source, s]));
       const checks: Record<string, Record<string, unknown>> = {};
       const tasks: Promise<void>[] = [];
 
@@ -1183,7 +1197,26 @@ export function registerIntelligenceTools(
       }
 
       await Promise.all(tasks);
+      const evidence: Record<string, string> = {
+        cms: "Live page and active campaign counts",
+        wordpress: "Live page count and a sample of recent pages",
+        klaviyo: "Live campaign, flow and list counts",
+        checkout: liveCheckout ? "Requested live checkout refresh" : "Saved checkout data",
+        monday: "Saved board, item and update checks",
+        pumble: "Saved message count and last message time",
+        amare: "Sync status and login availability",
+        gmail: "Saved messages and sync time format",
+        drive: "Last sync status and saved file counts",
+      };
       const entries = Object.entries(checks);
+      for (const [source, check] of entries) {
+        check.evidence = evidence[source];
+        const state = stateBySource.get(source);
+        check.lastSyncAt = state?.lastSyncAt ?? null;
+        check.current = Boolean(state && syncIsCurrent(state));
+        check.dataCheckPassed = check.pass;
+        check.pass = check.dataCheckPassed === true && check.current === true;
+      }
       const passed = entries.filter(([, v]) => v.pass === true).length;
       const failedSources = entries.filter(([, v]) => v.pass !== true).map(([k]) => k);
       return {
@@ -1192,6 +1225,7 @@ export function registerIntelligenceTools(
         passed,
         total: entries.length,
         failedSources,
+        staleOrMissing: entries.filter(([, check]) => !check.current).map(([source]) => source),
         checks,
       };
     },

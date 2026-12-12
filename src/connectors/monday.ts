@@ -1,6 +1,7 @@
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders, humanPause } from "../shared/human.js";
 import { deleteFtsDocKeys, normalizeIsoUtc, upsertFtsDocs } from "../shared/intelligence.js";
+import { upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
 import { scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -126,7 +127,7 @@ export class MondayConnector {
         signal: AbortSignal.timeout(15_000),
       }).catch(() => null);
       const verifyJson = verifyRes && verifyRes.ok
-        ? ((await verifyRes.json().catch(() => null)) as { data?: { me?: { id?: string; name?: string } }; errors?: unknown[] } | null)
+        ? ((await verifyRes.json().catch(() => null)) as { data?: { me?: { id?: string; name?: string; email?: string } }; errors?: unknown[] } | null)
         : null;
       if (!verifyJson?.data?.me?.id || (Array.isArray(verifyJson.errors) && verifyJson.errors.length > 0)) {
         return { ok: false, error: "Monday login did not complete (wrong password, 2FA, or Google Sign-In required). Use Browser Session Sync below if you sign in with Google." };
@@ -142,6 +143,14 @@ export class MondayConnector {
         null,
         this.userId,
       );
+      await upsertVerifiedIdentityLink(this.db, {
+        userId: this.userId,
+        service: "monday",
+        externalId: String(verifyJson.data.me.id),
+        externalEmail: verifyJson.data.me.email || email,
+        displayName: verifyJson.data.me.name || "",
+        verifiedBy: "provider_api",
+      });
       return { ok: true, userName: verifyJson.data.me.name || email };
     } finally {
       await browser.close().catch(() => {});
@@ -591,7 +600,7 @@ export class MondayConnector {
         await humanPause(80, 180);
         const q = `query ($ids: [ID!]) {
           boards(ids: $ids) {
-            id name state board_kind items_count
+            id name state board_kind workspace_id items_count
             groups { id title color }
             columns { id title type }
             items_page(limit: 200) {
@@ -615,9 +624,31 @@ export class MondayConnector {
             if (!itemId || seenIdsOnBoard.has(itemId)) continue;
             seenIdsOnBoard.add(itemId);
             const cvMap: Record<string, unknown> = {};
+            const assigneeIds = new Set<string>();
+            const teamIds = new Set<string>();
+            const peopleByCol: Record<string, string[]> = {};
             for (const cv of (Array.isArray(it.column_values) ? it.column_values : []) as Array<Record<string, unknown>>) {
               if (cv.id) cvMap[String(cv.id)] = cv.display_value || cv.text || cv.value || "";
+              if ((cv.type === "people" || cv.type === "multiple_person" || String(cv.id || "").includes("person")) && typeof cv.value === "string" && cv.value.startsWith("{")) {
+                try {
+                  const pv = JSON.parse(cv.value) as { personsAndTeams?: Array<{ id?: string | number; kind?: string }> };
+                  const colPersonIds: string[] = [];
+                  for (const entry of pv.personsAndTeams || []) {
+                    if (entry?.id === undefined || entry?.id === null) continue;
+                    if (String(entry.kind || "person").toLowerCase() === "team") teamIds.add(String(entry.id));
+                    else {
+                      const pid = String(entry.id);
+                      assigneeIds.add(pid);
+                      colPersonIds.push(pid);
+                    }
+                  }
+                  if (cv.id && colPersonIds.length > 0) peopleByCol[String(cv.id)] = colPersonIds;
+                } catch {}
+              }
             }
+            if (Object.keys(peopleByCol).length > 0) cvMap.__peopleByCol = peopleByCol;
+            if (assigneeIds.size > 0) cvMap.__assigneeIds = [...assigneeIds];
+            if (teamIds.size > 0) cvMap.__teamIds = [...teamIds];
             const stateStr = String(it.state || "active").toLowerCase();
             const creatorObj = it.creator as { name?: string } | null | undefined;
             const parentObj = it.parent_item as { id?: string } | null | undefined;
@@ -649,6 +680,7 @@ export class MondayConnector {
             name: boardName,
             state: String(gb.state || "active"),
             kind: boardKind || undefined,
+            workspaceId: gb.workspace_id !== undefined && gb.workspace_id !== null ? String(gb.workspace_id) : undefined,
             itemsCount: expectedCount ?? undefined,
             groups: Array.isArray(gb.groups) ? (gb.groups as unknown[]) : [],
             columns: Array.isArray(gb.columns) ? (gb.columns as unknown[]) : [],

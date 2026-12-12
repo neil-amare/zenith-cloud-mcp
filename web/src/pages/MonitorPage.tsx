@@ -67,14 +67,11 @@ import { cn } from "@/lib/utils";
 
 type CategoryFilter = "all" | MonitorCategory;
 type MonitorTab = "asks" | "site-health" | "calendar" | "tasks" | "events" | "campaigns" | "health";
-type TaskFilter = "all" | "overdue" | "progress" | "ready";
-type WhoFilter = "mine" | "team";
+type TaskFilter = "all" | "overdue" | "progress" | "ready" | "no_date" | "unassigned";
+type ScopeMode = "shared" | "personal";
 
 const VALID_TABS: readonly MonitorTab[] = ["asks", "calendar", "tasks", "events", "campaigns", "health"];
-const WHO_KEY = "zenith_monitor_who";
-const TRENDS_KEY = "zenith_monitor_trends_open";
 const VALID_CATS = new Set<string>(MONITOR_CATEGORIES.map((c) => c.id));
-const LAST_SEEN_KEY = "zenith_monitor_last_seen_ms";
 const WINDOW_OPTIONS = [
   { hrs: 24, label: "24h" },
   { hrs: 72, label: "3d" },
@@ -242,29 +239,6 @@ function useNow(intervalMs: number): number {
   return now;
 }
 
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** True when an owner string or mention points at the signed-in teammate. */
-function makeMeMatcher(user: { name: string; email: string }) {
-  const email = user.email.trim().toLowerCase();
-  const local = email.split("@")[0] || "";
-  const full = user.name.trim().toLowerCase().replace(/\s+/g, " ");
-  const first = (full.split(" ")[0] || local.split(/[._-]/)[0] || "").trim();
-  const needles = [full, email, local].filter((n) => n.length >= 3);
-  const firstRe = first.length >= 3 ? new RegExp(`(^|[^a-z])${escapeRe(first)}([^a-z]|$)`, "i") : null;
-  const mentionRe = first.length >= 3 ? new RegExp(`@${escapeRe(first)}(?![a-z])`, "i") : null;
-  return {
-    owner: (raw: string | null | undefined) => {
-      const v = (raw || "").toLowerCase();
-      if (!v) return false;
-      return needles.some((n) => v.includes(n)) || Boolean(firstRe?.test(v));
-    },
-    mentioned: (text: string | null | undefined) => Boolean(text && mentionRe?.test(text)),
-  };
-}
-
 /** Plain-language version of a raw sync error. The raw text stays available under Details. */
 function friendlySyncError(raw: string | null, status: MonitorSourceHealth["status"]): string {
   const r = raw || "";
@@ -277,17 +251,18 @@ function friendlySyncError(raw: string | null, status: MonitorSourceHealth["stat
   return "Sync hit a problem. It retries on its own. If it stays red, tell Neil.";
 }
 
-async function postMonitorAction(url: string, body: Record<string, string>): Promise<void> {
+async function postMonitorAction(url: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const res = await fetch(url, {
     method: "POST",
     credentials: "same-origin",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
   if (res.status === 503) throw new Error("Site checks are not set up yet. Tell Neil.");
   if (res.status === 401) throw new Error("Your session ended. Refresh the page and sign in again.");
-  if (!res.ok || json?.ok === false) throw new Error(json?.error || `Request failed (HTTP ${res.status})`);
+  if (!res.ok || json?.ok === false) throw new Error(String(json?.error || `Request failed (HTTP ${res.status})`));
+  return json || { ok: true };
 }
 
 /* ---------- primitives ---------- */
@@ -859,23 +834,30 @@ function AskCard({
   ask,
   isNew,
   todayKey,
+  busy,
+  onItemState,
+  onAskStatus,
 }: {
   ask: MonitorAskView;
   isNew: boolean;
   todayKey: string;
+  busy?: boolean;
+  onItemState?: (ask: MonitorAskView, patch: { reviewed?: boolean; followed?: boolean; snoozedUntil?: string | null }) => void;
+  onAskStatus?: (ask: MonitorAskView, nextStatus: "answered" | "open") => void;
 }) {
   const isOpen = ask.status === "open";
   const severity = (ask as MonitorAskView & { severity?: string }).severity;
   const due = dateKeyOf(ask.dueDate);
   const overdue = Boolean(isOpen && due && due < todayKey);
+  const isSnoozed = Boolean(ask.snoozedUntil && Date.parse(ask.snoozedUntil) > Date.now());
   return (
-    <li className="group/ask grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2.5 px-4 py-3.5 transition-colors hover:bg-zinc-50/60">
+    <li className={cn("group/ask grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2.5 px-4 py-3.5 transition-colors hover:bg-zinc-50/60", (ask.reviewed || isSnoozed) && "opacity-75")}>
       <div className="relative mt-0.5">
         <BrandTile id={SOURCE_ICON_MAP[ask.source] || "pumble"} size={30} fallbackLabel={ask.source} />
-        {isNew && <span aria-label="New since last visit" className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />}
+        {isNew && !ask.reviewed && <span aria-label="Unreviewed" className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-emerald-500 ring-2 ring-white" />}
       </div>
       <div className="min-w-0 space-y-1.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-zinc-500">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-zinc-600">
           <span className="max-w-full truncate font-medium text-zinc-900">{ask.owner}</span>
           <span aria-hidden="true" className="text-zinc-300">·</span>
           <span className="max-w-[18ch] truncate">{ask.container}</span>
@@ -906,6 +888,13 @@ function AskCard({
               Private
             </Badge>
           )}
+          {ask.relation && ask.relation !== "team" && ask.relation !== "private" && (
+            <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">
+              {ask.relation === "mentioned" ? "Mentioned you" : ask.relation === "following" ? "Following" : "Asked by you"}
+            </Badge>
+          )}
+          {ask.reviewed && <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">Reviewed</Badge>}
+          {isSnoozed && <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">Snoozed</Badge>}
           {!isOpen && (
             <Badge variant="success" className="px-1.5 py-0 text-[11px] font-normal">
               {ask.status === "cleared" ? "Cleared" : ask.status === "likely_cleared" ? "Likely answered" : "Answered"}
@@ -916,13 +905,55 @@ function AskCard({
               href={ask.evidenceUrl}
               target="_blank"
               rel="noreferrer"
-              className={cn("inline-flex items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+              className={cn("inline-flex items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
             >
               Open source
               <ArrowUpRight className="size-3" />
             </a>
           )}
         </div>
+        {(onItemState || onAskStatus) && (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-1">
+            {onItemState && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onItemState(ask, { reviewed: !ask.reviewed })}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  {ask.reviewed ? "Unmark reviewed" : "Mark reviewed"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onItemState(ask, { followed: !ask.followed })}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  {ask.followed ? "Following" : "Follow"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onItemState(ask, { snoozedUntil: isSnoozed ? null : new Date(Date.now() + 24 * 3600_000).toISOString() })}
+                  className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+                >
+                  {isSnoozed ? "Unsnooze" : "Snooze 24h"}
+                </button>
+              </>
+            )}
+            {onAskStatus && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onAskStatus(ask, isOpen ? "answered" : "open")}
+                className={cn("inline-flex h-7 cursor-pointer items-center rounded-md border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50", RING)}
+              >
+                {isOpen ? "Confirm answered" : "Still waiting"}
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </li>
   );
@@ -1199,14 +1230,34 @@ function TeamCalendarView({ items, todayKey }: { items: MonitorCalendarItem[]; t
 
 /* ---------- tasks ---------- */
 
-function TasksView({ tasks, total, todayKey, hasFilter }: { tasks: MonitorTaskView[]; total: number; todayKey: string; hasFilter: boolean }) {
+function TasksView({
+  tasks,
+  total,
+  todayKey,
+  hasFilter,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: {
+  tasks: MonitorTaskView[];
+  total: number;
+  todayKey: string;
+  hasFilter: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+}) {
   const [filter, setFilter] = React.useState<TaskFilter>("all");
   const overdueN = tasks.filter((t) => isTaskOverdue(t, todayKey)).length;
   const readyN = tasks.filter((t) => isReadyStatus(t.status)).length;
+  const noDateN = tasks.filter((t) => !dateKeyOf(t.dueDate)).length;
+  const unassignedN = tasks.filter((t) => !t.owner || /^unassigned$/i.test(t.owner)).length;
   const rows = tasks.filter((t) => {
     if (filter === "overdue") return isTaskOverdue(t, todayKey);
     if (filter === "ready") return isReadyStatus(t.status);
     if (filter === "progress") return !isReadyStatus(t.status);
+    if (filter === "no_date") return !dateKeyOf(t.dueDate);
+    if (filter === "unassigned") return !t.owner || /^unassigned$/i.test(t.owner);
     return true;
   });
 
@@ -1236,10 +1287,12 @@ function TasksView({ tasks, total, todayKey, hasFilter }: { tasks: MonitorTaskVi
             onChange={setFilter}
             className="max-w-full overflow-x-auto"
             options={[
-              { value: "all", label: <>All <span className="text-zinc-400 tabular-nums">{tasks.length}</span></> },
-              { value: "overdue", label: <>Overdue <span className={cn("tabular-nums", overdueN > 0 ? "text-red-500" : "text-zinc-400")}>{overdueN}</span></> },
+              { value: "all", label: <>All <span className="text-zinc-500 tabular-nums">{tasks.length}</span></> },
+              { value: "overdue", label: <>Overdue <span className={cn("tabular-nums", overdueN > 0 ? "text-red-600" : "text-zinc-500")}>{overdueN}</span></> },
               { value: "progress", label: "Active" },
-              { value: "ready", label: <>Ready <span className="text-zinc-400 tabular-nums">{readyN}</span></> },
+              { value: "ready", label: <>Ready <span className="text-zinc-500 tabular-nums">{readyN}</span></> },
+              { value: "no_date", label: <>No date <span className="text-zinc-500 tabular-nums">{noDateN}</span></> },
+              { value: "unassigned", label: <>Unassigned <span className="text-zinc-500 tabular-nums">{unassignedN}</span></> },
             ]}
           />
         }
@@ -1280,8 +1333,8 @@ function TasksView({ tasks, total, todayKey, hasFilter }: { tasks: MonitorTaskVi
                 return (
                   <tr key={t.id} className={cn("transition-colors hover:bg-zinc-50/70", overdue && "bg-red-50/30")}>
                     <td className="min-w-0 px-4 py-2.5">
-                      <p className="truncate font-medium text-zinc-950" title={t.name}>{t.name}</p>
-                      <p className="truncate text-xs text-zinc-500">{t.boardName} · {t.groupTitle} · {CATEGORY_LABEL[t.category]}</p>
+                      <a href={t.url} target="_blank" rel="noreferrer" className={cn("block truncate font-medium text-zinc-950 hover:underline", RING)} title={t.name}>{t.name}</a>
+                      <p className="truncate text-xs text-zinc-600">{t.boardName} · {t.groupTitle} · {CATEGORY_LABEL[t.category]}</p>
                     </td>
                     <td className="px-3 py-2.5">
                       <TruncBadge variant={statusVariant(t.status)}>{t.status}</TruncBadge>
@@ -1309,13 +1362,36 @@ function TasksView({ tasks, total, todayKey, hasFilter }: { tasks: MonitorTaskVi
           body={hasFilter || filter !== "all" ? "No tasks match your current filters." : "No Monday tasks synced yet."}
         />
       )}
+      {hasMore && onLoadMore && (
+        <div className="border-t border-zinc-100 px-4 py-3 text-center">
+          <Button type="button" size="xs" variant="outline" disabled={loadingMore} onClick={onLoadMore} className={RING}>
+            {loadingMore ? "Loading more tasks..." : `Load more tasks (${tasks.length} of ${total.toLocaleString()})`}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
 
 /* ---------- feed ---------- */
 
-function FeedView({ events, total, hours, hasFilter }: { events: MonitorEventView[]; total: number; hours: number; hasFilter: boolean }) {
+function FeedView({
+  events,
+  total,
+  hours,
+  hasFilter,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+}: {
+  events: MonitorEventView[];
+  total: number;
+  hours: number;
+  hasFilter: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+}) {
   const groups = React.useMemo(() => {
     const out: Array<{ day: string; items: MonitorEventView[] }> = [];
     for (const ev of events) {
@@ -1381,6 +1457,13 @@ function FeedView({ events, total, hours, hasFilter }: { events: MonitorEventVie
         </div>
       ) : (
         <EmptyState icon={<Rss />} title="Quiet window" body={hasFilter ? "No events match your current filter." : `No events recorded in the last ${windowLabel(hours)}.`} />
+      )}
+      {hasMore && onLoadMore && (
+        <div className="border-t border-zinc-100 px-4 py-3 text-center">
+          <Button type="button" size="xs" variant="outline" disabled={loadingMore} onClick={onLoadMore} className={RING}>
+            {loadingMore ? "Loading more updates..." : `Load more updates (${events.length} of ${total.toLocaleString()})`}
+          </Button>
+        </div>
       )}
     </div>
   );
@@ -2219,11 +2302,12 @@ function SiteHealthView({
 
 /* ---------- team trends ---------- */
 
-function TeamTrends({ children }: { children: React.ReactNode }) {
+function TeamTrends({ userId, children }: { userId: string; children: React.ReactNode }) {
+  const trendsKey = `zenith_monitor_trends_${userId}`;
   const [open, setOpen] = React.useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
-      const stored = window.localStorage.getItem(TRENDS_KEY);
+      const stored = window.localStorage.getItem(trendsKey);
       if (stored === "1" || stored === "0") return stored === "1";
     } catch {
       /* storage can be unavailable in private windows */
@@ -2233,7 +2317,7 @@ function TeamTrends({ children }: { children: React.ReactNode }) {
   const toggle = (next: boolean) => {
     setOpen(next);
     try {
-      window.localStorage.setItem(TRENDS_KEY, next ? "1" : "0");
+      window.localStorage.setItem(trendsKey, next ? "1" : "0");
     } catch {
       /* storage can be unavailable in private windows */
     }
@@ -2308,17 +2392,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const initTab: MonitorTab = (VALID_TABS as readonly string[]).includes(initTabRaw) ? (initTabRaw as MonitorTab) : "asks";
   const initCatRaw = initParams.get("cat") || "all";
   const initCat: CategoryFilter = initCatRaw !== "all" && VALID_CATS.has(initCatRaw) ? (initCatRaw as MonitorCategory) : "all";
-  const initQ = initParams.get("q") || "";
-  const initWho: WhoFilter = (() => {
-    const fromUrl = initParams.get("who");
-    if (fromUrl === "mine" || fromUrl === "team") return fromUrl;
-    if (typeof window === "undefined") return "team";
-    try {
-      return window.localStorage.getItem(WHO_KEY) === "mine" ? "mine" : "team";
-    } catch {
-      return "team";
-    }
-  })();
+  const initQ = data.snapshot.query || initParams.get("q") || "";
 
   const [snap, setSnap] = React.useState<MonitorSnapshot>(data.snapshot);
   const [activeTab, setActiveTab] = React.useState<MonitorTab>(initTab);
@@ -2328,7 +2402,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [eventsLimit, setEventsLimit] = React.useState<number>(80);
   const [category, setCategory] = React.useState<CategoryFilter>(initCat);
   const [query, setQuery] = React.useState(initQ);
-  const [who, setWho] = React.useState<WhoFilter>(initWho);
+  const [scope, setScope] = React.useState<ScopeMode>(data.snapshot.scope);
+  const [scopeSwitching, setScopeSwitching] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = React.useState(true);
@@ -2337,59 +2412,42 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [verifying, setVerifying] = React.useState(false);
   const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
   const [ackingId, setAckingId] = React.useState<string | null>(null);
+  const [busyAskId, setBusyAskId] = React.useState<string | null>(null);
+  const [savingView, setSavingView] = React.useState(false);
   const [lastCheckedMs, setLastCheckedMs] = React.useState<number>(() => Date.parse(data.snapshot.generatedAt));
-  const [lastSeenMs, setLastSeenMs] = React.useState<number>(() => {
-    if (typeof window === "undefined") return Date.now();
-    const stored = Number(window.localStorage.getItem(LAST_SEEN_KEY) || "0");
-    return Number.isFinite(stored) && stored > 0 ? stored : Date.now();
-  });
   const nowMs = useNow(30_000);
-  const me = React.useMemo(() => makeMeMatcher(data.user), [data.user]);
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
   const etagRef = React.useRef<{ hours: number; key: string; etag: string } | null>(null);
   const tabsRef = React.useRef<HTMLDivElement | null>(null);
+  const searchDebounceRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     if (data.flash) toast.success(data.flash.slice(0, 160), { id: "monitor-flash" });
     if (data.error) toast.error(data.error.slice(0, 200), { id: "monitor-error" });
     consumeQueryParams(["flash", "error"]);
-    const t = window.setTimeout(() => {
-      const now = Date.now();
-      try {
-        window.localStorage.setItem(LAST_SEEN_KEY, String(now));
-      } catch {
-        /* storage can be unavailable in private windows */
-      }
-      setLastSeenMs(now);
-    }, 8000);
-    return () => window.clearTimeout(t);
   }, [data.flash, data.error]);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
     const u = new URL(window.location.href);
+    u.searchParams.delete("who");
     if (activeTab === "asks") u.searchParams.delete("tab");
     else u.searchParams.set("tab", activeTab);
     if (category === "all") u.searchParams.delete("cat");
     else u.searchParams.set("cat", category);
-    if (!query.trim()) u.searchParams.delete("q");
+    // Keep private search terms out of shareable URLs
+    if (scope === "personal" || !query.trim()) u.searchParams.delete("q");
     else u.searchParams.set("q", query.trim());
     if (selectedHours === 24) u.searchParams.delete("hours");
     else u.searchParams.set("hours", String(selectedHours));
-    if (who === "team") u.searchParams.delete("who");
-    else u.searchParams.set("who", who);
+    if (todayOnly) u.searchParams.set("today", "1");
+    else u.searchParams.delete("today");
+    if (scope === "shared") u.searchParams.delete("scope");
+    else u.searchParams.set("scope", "personal");
     window.history.replaceState(null, "", u.pathname + u.search + u.hash);
-  }, [activeTab, category, query, selectedHours, who]);
-
-  React.useEffect(() => {
-    try {
-      window.localStorage.setItem(WHO_KEY, who);
-    } catch {
-      /* storage can be unavailable in private windows */
-    }
-  }, [who]);
+  }, [activeTab, category, query, selectedHours, todayOnly, scope]);
 
   const fetchFresh = React.useCallback(async (
     hrs: number,
@@ -2402,7 +2460,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     abortRef.current = ctrl;
     setRefreshing(true);
     try {
-      const effScope = overrides?.scope ?? (who === "mine" ? "personal" : "shared");
+      const effScope = overrides?.scope ?? scope;
       const effToday = overrides?.today ?? todayOnly;
       const effQ = overrides?.q ?? query;
       const effTL = overrides?.tasksLimit ?? tasksLimit;
@@ -2433,6 +2491,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       const tag = res.headers.get("ETag");
       etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
       setSnap(next);
+      setScope(next.scope);
+      setScopeSwitching(false);
       setLastCheckedMs(Date.now());
       setRefreshError(null);
       if (!silent) toast.success("Updated with the latest data");
@@ -2440,11 +2500,12 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
       const msg = e instanceof Error ? e.message : "Could not refresh";
       setRefreshError(msg);
+      setScopeSwitching(false);
       if (!silent) toast.error(msg);
     } finally {
       if (seq === reqSeqRef.current) setRefreshing(false);
     }
-  }, [eventsLimit, query, tasksLimit, todayOnly, who]);
+  }, [eventsLimit, query, scope, tasksLimit, todayOnly]);
 
   React.useEffect(() => {
     if (!autoRefresh) return;
@@ -2467,6 +2528,87 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     etagRef.current = null;
     await fetchFresh(selectedHours, true);
   }, [fetchFresh, selectedHours]);
+
+  const handleSwitchScope = React.useCallback((nextScope: ScopeMode) => {
+    if (nextScope === scope && !scopeSwitching) return;
+    setScope(nextScope);
+    setScopeSwitching(true);
+    etagRef.current = null;
+    void fetchFresh(selectedHours, false, { scope: nextScope });
+  }, [fetchFresh, scope, scopeSwitching, selectedHours]);
+
+  const handleQueryChange = React.useCallback((nextQ: string) => {
+    setQuery(nextQ);
+    if (searchDebounceRef.current) window.clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = window.setTimeout(() => {
+      etagRef.current = null;
+      void fetchFresh(selectedHours, true, { q: nextQ });
+    }, 320);
+  }, [fetchFresh, selectedHours]);
+
+  const handleItemState = React.useCallback(async (
+    ask: MonitorAskView,
+    patch: { reviewed?: boolean; followed?: boolean; snoozedUntil?: string | null },
+  ) => {
+    setBusyAskId(ask.id);
+    try {
+      await postMonitorAction("/monitor/item-state", { itemKey: `ask:${ask.id}`, ...patch });
+      await reloadAfterAction();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not save item state");
+    } finally {
+      setBusyAskId(null);
+    }
+  }, [reloadAfterAction]);
+
+  const handleAskStatus = React.useCallback(async (ask: MonitorAskView, nextStatus: "answered" | "open") => {
+    setBusyAskId(ask.id);
+    try {
+      await postMonitorAction("/monitor/asks/update", { askId: ask.id, status: nextStatus });
+      await reloadAfterAction();
+      toast.success(nextStatus === "answered" ? "Marked answered" : "Marked still waiting", {
+        action: {
+          label: "Undo",
+          onClick: () => {
+            void postMonitorAction("/monitor/asks/update", { askId: ask.id, status: ask.status }).then(() => reloadAfterAction());
+          },
+        },
+      });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update ask");
+    } finally {
+      setBusyAskId(null);
+    }
+  }, [reloadAfterAction]);
+
+  const handleSaveCurrentView = React.useCallback(async () => {
+    const label = window.prompt("Name this saved view (for your account only)");
+    if (!label || !label.trim()) return;
+    setSavingView(true);
+    try {
+      await postMonitorAction("/monitor/saved-views", {
+        action: "save",
+        label: label.trim().slice(0, 60),
+        queryJson: JSON.stringify({ tab: activeTab, cat: category, q: query, hours: selectedHours, today: todayOnly }),
+      });
+      await reloadAfterAction();
+      toast.success("Saved view");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not save view");
+    } finally {
+      setSavingView(false);
+    }
+  }, [activeTab, category, query, reloadAfterAction, selectedHours, todayOnly]);
+
+  const handleDeleteView = React.useCallback(async (id: string) => {
+    try {
+      await postMonitorAction("/monitor/saved-views", { action: "delete", id });
+      await reloadAfterAction();
+      toast.success("Removed saved view");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not remove view");
+    }
+  }, [reloadAfterAction]);
 
   const verifyAll = React.useCallback(async () => {
     if (verifying) return;
@@ -2517,13 +2659,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     [ackingId, reloadAfterAction],
   );
 
-  const mine = who === "mine";
-  const askIsMine = (a: MonitorAskView) => a.isPrivate || me.owner(a.owner) || me.mentioned(a.text);
-  const calIsMine = (c: MonitorCalendarItem) => c.kind === "campaign_start" || c.kind === "campaign_end" || me.owner(c.owner);
-  const scopedOpenAsks = mine ? snap.openAsks.filter(askIsMine) : snap.openAsks;
-  const scopedAnswered = mine ? snap.answeredAsks.filter(askIsMine) : snap.answeredAsks;
-  const scopedTasks = mine ? snap.tasks.filter((t) => me.owner(t.owner)) : snap.tasks;
-  const scopedCalendar = mine ? (snap.calendarItems || []).filter(calIsMine) : snap.calendarItems || [];
+  // Single source of truth: server snapshot defines scope, never mix client guesses with mismatched payload
+  const scopeMatchesPayload = !scopeSwitching && snap.scope === scope;
+  const mine = snap.scope === "personal";
+  const scopedOpenAsks = scopeMatchesPayload ? snap.openAsks : [];
+  const scopedAnswered = scopeMatchesPayload ? snap.answeredAsks : [];
+  const scopedTasks = scopeMatchesPayload ? snap.tasks : [];
+  const scopedCalendar = scopeMatchesPayload ? (snap.calendarItems || []) : [];
 
   const q = query.trim().toLowerCase();
   const hasFilter = Boolean(q) || category !== "all";
@@ -2534,7 +2676,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const openAsks = scopedOpenAsks.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
   const answeredAsks = scopedAnswered.filter((a) => catOk(a.category) && textOk(a.text, a.owner, a.container, a.source));
   const tasks = scopedTasks.filter((t) => catOk(t.category) && textOk(t.name, t.boardName, t.groupTitle, t.owner, t.status));
-  const events = snap.events.filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
+  const events = (scopeMatchesPayload ? snap.events : []).filter((e) => catOk(e.category) && textOk(e.title, e.summary, e.container, e.actor, e.source));
   const calendarItems = scopedCalendar.filter((c) => catOk(c.category) && textOk(c.title, c.subtitle, c.owner, c.status));
   const campaigns = snap.campaigns.filter((c) => catOk("campaigns") && textOk(c.slug, c.landingPage, c.status, c.endsAt));
   const splits = snap.splits.filter((s) => catOk("checkout") && textOk(s.name, s.leader, s.status));
@@ -2562,7 +2704,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     optional: snap.sources.filter((s) => s.status === "missing" && s.perTeammate).length,
   };
   const visibleAnswered = showAllAnswered ? answeredAsks : answeredAsks.slice(0, 15);
-  const newAskCount = scopedOpenAsks.filter((a) => parsePhMs(a.updatedPh) > lastSeenMs).length;
+  const newAskCount = scopedOpenAsks.filter((a) => !a.reviewed).length;
   const readyTotal = snap.counts.readyTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
   const progressTotal = snap.counts.inProgressTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
   const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
@@ -2626,14 +2768,11 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             <div className="flex min-w-0 flex-wrap items-center gap-2 md:shrink-0 md:justify-end">
               <Segmented
                 label="Whose work to show"
-                value={who}
-                onChange={(nextWho) => {
-                  setWho(nextWho);
-                  void fetchFresh(selectedHours, true, { scope: nextWho === "mine" ? "personal" : "shared" });
-                }}
+                value={scope}
+                onChange={handleSwitchScope}
                 options={[
-                  { value: "team", label: "Team (shared)" },
-                  { value: "mine", label: "My work" },
+                  { value: "shared", label: "Team (shared)" },
+                  { value: "personal", label: "My work" },
                 ]}
               />
               <Segmented
@@ -2767,8 +2906,49 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             </KpiCard>
           </div>
 
+          {scope === "personal" && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="font-medium text-zinc-600">Saved views</span>
+              {(snap.savedViews || []).map((v) => (
+                <span key={v.id} className="inline-flex items-center rounded-full border border-zinc-200 bg-white pl-2.5 pr-1 py-0.5 text-zinc-700">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        const parsed = JSON.parse(v.queryJson) as { tab?: MonitorTab; cat?: CategoryFilter; q?: string; hours?: number; today?: boolean };
+                        if (parsed.tab && (VALID_TABS as readonly string[]).includes(parsed.tab)) setActiveTab(parsed.tab);
+                        if (parsed.cat) setCategory(parsed.cat);
+                        const nextQ = parsed.q || "";
+                        const nextHrs = parsed.hours || selectedHours;
+                        const nextToday = Boolean(parsed.today);
+                        setQuery(nextQ);
+                        setSelectedHours(nextHrs);
+                        setTodayOnly(nextToday);
+                        void fetchFresh(nextHrs, true, { q: nextQ, today: nextToday });
+                      } catch {}
+                    }}
+                    className={cn("cursor-pointer pr-1.5 hover:text-zinc-950", RING)}
+                  >
+                    {v.label}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove saved view ${v.label}`}
+                    onClick={() => void handleDeleteView(v.id)}
+                    className={cn("inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900", RING)}
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
+              <Button type="button" size="xs" variant="outline" disabled={savingView} onClick={() => void handleSaveCurrentView()} className={RING}>
+                Save current view
+              </Button>
+            </div>
+          )}
+
           {/* Team trends, tucked away so Today and Work stay in front */}
-          <TeamTrends>
+          <TeamTrends userId={data.user.id}>
             <ActivityChart days={snap.activityByDay || []} todayKey={snap.manilaDate} />
             <BreakdownPanel
               owners={snap.ownerWorkload || []}
@@ -2776,8 +2956,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               activeCategory={category}
               onPickCategory={setCategory}
               onPickOwner={(owner) => {
-                setWho("team");
-                setQuery(owner);
+                handleSwitchScope("shared");
+                handleQueryChange(owner);
                 openTab("tasks");
               }}
             />
@@ -2822,8 +3002,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   type="button"
                   onClick={() => {
                     setCategory("all");
-                    setQuery("");
-                    setWho("team");
+                    handleQueryChange("");
+                    handleSwitchScope("shared");
                   }}
                   className={cn("cursor-pointer rounded-sm font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
                 >
@@ -2860,7 +3040,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     <Input
                       type="search"
                       value={query}
-                      onChange={(e) => setQuery(e.target.value)}
+                      onChange={(e) => handleQueryChange(e.target.value)}
                       placeholder="Search everything"
                       aria-label="Filter monitor items"
                       className="h-8 bg-white pr-8 pl-8 [&::-webkit-search-cancel-button]:hidden"
@@ -2868,7 +3048,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     {query && (
                       <button
                         type="button"
-                        onClick={() => setQuery("")}
+                        onClick={() => handleQueryChange("")}
                         aria-label="Clear search"
                         className={cn("absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900", RING)}
                       >
@@ -2903,7 +3083,15 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   {openAsks.length > 0 ? (
                     <ul className="divide-y divide-zinc-100">
                       {openAsks.map((a) => (
-                        <AskCard key={a.id} ask={a} isNew={parsePhMs(a.updatedPh) > lastSeenMs} todayKey={snap.manilaDate} />
+                        <AskCard
+                          key={a.id}
+                          ask={a}
+                          isNew={!a.reviewed}
+                          todayKey={snap.manilaDate}
+                          busy={busyAskId === a.id}
+                          onItemState={scope === "personal" ? (it, p) => void handleItemState(it, p) : undefined}
+                          onAskStatus={(it, nextStatus) => void handleAskStatus(it, nextStatus)}
+                        />
                       ))}
                     </ul>
                   ) : (
@@ -2943,7 +3131,14 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     <CollapsibleContent>
                       <ul className="divide-y divide-zinc-100 border-t border-zinc-100">
                         {visibleAnswered.map((a) => (
-                          <AskCard key={a.id} ask={a} isNew={false} todayKey={snap.manilaDate} />
+                          <AskCard
+                            key={a.id}
+                            ask={a}
+                            isNew={false}
+                            todayKey={snap.manilaDate}
+                            busy={busyAskId === a.id}
+                            onAskStatus={(it, nextStatus) => void handleAskStatus(it, nextStatus)}
+                          />
                         ))}
                       </ul>
                       {answeredAsks.length > 15 && (
@@ -2975,11 +3170,35 @@ export function MonitorPage({ data }: { data: MonitorData }) {
               </TabsContent>
 
               <TabsContent value="tasks" className="mt-3 min-w-0">
-                <TasksView tasks={tasks} total={mine ? scopedTasks.length : snap.counts.activeTasks} todayKey={snap.manilaDate} hasFilter={narrowed} />
+                <TasksView
+                  tasks={tasks}
+                  total={snap.counts.activeTasks}
+                  todayKey={snap.manilaDate}
+                  hasFilter={narrowed}
+                  hasMore={snap.tasksHasMore}
+                  loadingMore={refreshing}
+                  onLoadMore={() => {
+                    const nextLim = Math.min(2000, tasksLimit + 100);
+                    setTasksLimit(nextLim);
+                    void fetchFresh(selectedHours, true, { tasksLimit: nextLim });
+                  }}
+                />
               </TabsContent>
 
               <TabsContent value="events" className="mt-3 min-w-0">
-                <FeedView events={events} total={snap.counts.eventsInWindow} hours={snap.windowHours} hasFilter={hasFilter} />
+                <FeedView
+                  events={events}
+                  total={snap.counts.eventsInWindow}
+                  hours={snap.windowHours}
+                  hasFilter={hasFilter}
+                  hasMore={snap.eventsHasMore}
+                  loadingMore={refreshing}
+                  onLoadMore={() => {
+                    const nextLim = Math.min(2000, eventsLimit + 100);
+                    setEventsLimit(nextLim);
+                    void fetchFresh(selectedHours, true, { eventsLimit: nextLim });
+                  }}
+                />
               </TabsContent>
 
               <TabsContent value="campaigns" className="mt-3 min-w-0 space-y-3">

@@ -1,3 +1,4 @@
+import { scopedSyncStateKey } from "./syncScope.js";
 import type { AmareWorkConnector } from "../connectors/amareWork.js";
 import type { CheckoutConnector } from "../connectors/checkout.js";
 import type { ComposioConnector } from "../connectors/composio.js";
@@ -73,11 +74,6 @@ export interface SyncEngineDeps {
 }
 
 const OVERLAP_MS = 15 * 60_000;
-
-function scopedSyncStateKey(base: "amare" | "gmail" | "drive", ownerUserId?: string): string {
-  const uid = ownerUserId || WORKSPACE_USER_ID;
-  return uid === WORKSPACE_USER_ID ? base : `${base}:${uid}`;
-}
 
 function formatManila(ts: number | string | null | undefined): string {
   return formatPhTime(ts) || "-";
@@ -1469,9 +1465,9 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
     for (const next of extra) allPages.push(...next.items);
   }
   const compactPages = allPages.map((p) => {
-    const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string };
+    const r = p as { id?: number; slug?: string; title?: string; modified?: string; status?: string; link?: string };
     const normMod = normalizeIsoUtc(r.modified || null, 8) || r.modified;
-    return { id: r.id, slug: r.slug, title: r.title, modified: normMod, status: r.status };
+    return { id: r.id, slug: r.slug, title: r.title, modified: normMod, status: r.status, link: r.link };
   });
   const newestMod = compactPages.reduce((acc, p) => {
     return maxIsoTimestamp(acc, p.modified || null) || acc;
@@ -1509,6 +1505,15 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
   if (removedIds.length > 0 && allPages.length >= first.total) {
     await deleteFtsDocKeys(deps.db, removedIds.map((id) => `wordpress:${id}`)).catch(() => {});
     await recordTombstones(deps.db, removedIds.map((id) => ({ source: "wordpress", entityType: "page", entityId: id, reason: "removed_or_unpublished" }))).catch(() => {});
+  }
+  if (allPages.length >= first.total) {
+    const activeWpKeys = new Set(compactPages.map((p) => `wordpress:${p.id ?? p.slug}`));
+    const indexedWp = await deps.db
+      .prepare("SELECT doc_key FROM search_docs WHERE source = 'wordpress' AND deleted = 0")
+      .all<{ doc_key: string }>()
+      .catch(() => ({ results: [] as Array<{ doc_key: string }> }));
+    const staleWpKeys = (indexedWp.results || []).map((r) => r.doc_key).filter((k) => !activeWpKeys.has(k));
+    if (staleWpKeys.length > 0) await deleteFtsDocKeys(deps.db, staleWpKeys).catch(() => {});
   }
   if (!prevCorrupt || allPages.length >= first.total) {
     await Promise.all([
@@ -1710,16 +1715,17 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
         title: String(c.slug || ""),
         body: `campaign ${c.slug} ${c.status || ""}`,
       })),
-      ...sum.recentPages.map((p) => ({
+      ...(sum.publishedPagesList && sum.publishedPagesList.length > 0 ? sum.publishedPagesList : sum.recentPages).map((p) => ({
         docKey: `cms:page:${p.slug || p.id}`,
         ownerUserId: WORKSPACE_USER_ID,
         source: "cms",
         refId: String(p.slug || p.id || ""),
         container: "cms_landing_pages",
         author: "",
-        ts: String(p.updatedAt || sum.newestAt || new Date().toISOString()),
-        title: String(p.slug || p.id || ""),
-        body: `landing_page ${p.slug || ""} ${p.status || ""}`,
+        ts: String((p as { updatedAt?: string }).updatedAt || sum.newestAt || new Date().toISOString()),
+        title: String((p as { title?: string }).title || p.slug || p.id || ""),
+        body: `landing_page ${p.slug || ""} ${(p as { title?: string }).title || ""} ${(p as { status?: string }).status || "published"}`,
+        link: p.slug ? `https://promo.tryzenith.ph/${p.slug}/` : null,
       })),
     ].filter((d) => Boolean(d.refId));
     if (cmsDocs.length > 0) await upsertFtsDocs(deps.db, cmsDocs).catch(() => {});
@@ -1782,7 +1788,7 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
   );
   await putSourceSnapshot(deps.db, "klaviyo_summary", sum);
   const klavDocs = [
-    ...sum.recentCampaigns.filter((c) => c.id).map((c) => ({
+    ...(sum.allCampaigns && sum.allCampaigns.length > 0 ? sum.allCampaigns : sum.recentCampaigns).filter((c) => c.id).map((c) => ({
       docKey: `klaviyo:campaign:${c.id}`,
       ownerUserId: WORKSPACE_USER_ID,
       source: "klaviyo",

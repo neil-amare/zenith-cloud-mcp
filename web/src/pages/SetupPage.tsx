@@ -16,6 +16,10 @@ const CARD = "rounded-xl border bg-white shadow-xs";
 const FIRST_PROMPT = "Give me today's Zenith brief in Philippine time.";
 const num = new Intl.NumberFormat("en-US");
 
+function countLabel(count: number | null, label: string) {
+  return count === null ? label : `${num.format(count)} ${label}`;
+}
+
 function agentPrompt(brand: string, mcpUrl: string, issuer: string): string {
   return [
     `Set up ${brand} Cloud MCP for me using ${mcpUrl} (Portal: ${issuer}).`,
@@ -25,16 +29,16 @@ function agentPrompt(brand: string, mcpUrl: string, issuer: string): string {
     `1) Which AI tools I use (Claude Desktop/web, ChatGPT web, Codex, Claude Code, Cursor, Devin, OpenCode, T3 Code).`,
     `2) Whether I only need shared Zenith reads (already active) or also want to connect my personal logins.`,
     `3) Whether to remove my old legacy local MCP servers and clean up old local profile folders.`,
-    `Then automate every local config edit for me (back up files first, never print my token), walk me step by step through only the hosted portal buttons I picked, and finish by running zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
+    `Then configure the apps I picked. Use --clients for a subset and --keep-legacy unless I requested removal. Back up files first. Keep my token private. Walk me through the portal buttons I picked. Finish with zenith_onboarding_guide and zenith_latest_brief in Philippine time (Asia/Manila, GMT+8).`,
   ].join("\n");
 }
 
 function installCommands(issuer: string) {
   return {
     detectBash: `curl -fsSL ${issuer}/install.mjs -o /tmp/zenith-install.mjs && node /tmp/zenith-install.mjs --detect-only`,
-    installBash: `curl -fsSL ${issuer}/install.mjs -o /tmp/zenith-install.mjs && ZENITH_MCP_TOKEN=zmcp_YOUR_TOKEN node /tmp/zenith-install.mjs`,
+    installBash: `curl -fsSL ${issuer}/install.mjs -o /tmp/zenith-install.mjs && node /tmp/zenith-install.mjs --keep-legacy`,
     detectPwsh: `irm ${issuer}/install.mjs -OutFile "$env:TEMP\\zenith-install.mjs"; node "$env:TEMP\\zenith-install.mjs" --detect-only`,
-    installPwsh: `irm ${issuer}/install.mjs -OutFile "$env:TEMP\\zenith-install.mjs"; $env:ZENITH_MCP_TOKEN="zmcp_YOUR_TOKEN"; node "$env:TEMP\\zenith-install.mjs"`,
+    installPwsh: `irm ${issuer}/install.mjs -OutFile "$env:TEMP\\zenith-install.mjs"; node "$env:TEMP\\zenith-install.mjs" --keep-legacy`,
   };
 }
 
@@ -42,7 +46,7 @@ function Hero({ data }: { data: SetupData }) {
   const lc = data.liveCounts;
   const stats = [
     { value: "Seconds, not 90 sec", note: "Cloud prepares the data ahead of time" },
-    { value: `All ${num.format(lc.checkoutPages)} checkout pages, not 20`, note: "Every page, every offer, every split test" },
+    { value: lc.checkoutPages === null ? "Checkout count unavailable" : countLabel(lc.checkoutPages, "checkout pages"), note: "Every page, every offer, every split test" },
     { value: "18x lighter on your chat", note: "More questions before a chat gets slow" },
     { value: "Nothing to install", note: "Paste one link and sign in" },
   ];
@@ -51,7 +55,7 @@ function Hero({ data }: { data: SetupData }) {
       <span className="inline-flex max-w-full items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-1 text-[12.5px] leading-5 text-zinc-600 shadow-xs">
         <StatusDot tone={lc.healthySources === lc.totalSources ? "success" : "muted"} />
         <span className="min-w-0 tabular-nums">
-          {lc.healthySources} of {lc.totalSources} sources live right now
+          {lc.healthySources} of {lc.totalSources} sources up to date
         </span>
       </span>
       <h1 className="mt-5 max-w-[17em] text-[32px] leading-[1.1] font-semibold tracking-[-0.035em] text-balance text-zinc-950 sm:text-[44px] sm:leading-[1.05]">
@@ -111,12 +115,12 @@ function rolePrompts(data: SetupData): RolePrompt[] {
     {
       role: "Campaign",
       prompt: "What sales are live on our Zenith pages right now, and which one ends next?",
-      back: `The ${lc.cmsActive} live campaigns with end dates in PHT.`,
+      back: `See ${countLabel(lc.cmsActive, "live campaigns")} with end dates in PHT.`,
     },
     {
       role: "Copy",
       prompt: "Pull the hero headline and main offer from every live Zenith landing page so I can compare them.",
-      back: `Headline, offer, and button text across ${lc.cmsPages} CMS pages.`,
+      back: `Headline, offer, and button text across ${countLabel(lc.cmsPages, "CMS pages")}.`,
     },
     {
       role: "Media",
@@ -131,12 +135,12 @@ function rolePrompts(data: SetupData): RolePrompt[] {
     {
       role: "Checkout",
       prompt: "Which checkout pages have a split test running, and what does each version charge?",
-      back: `Every running test across all ${num.format(lc.checkoutPages)} checkout pages.`,
+      back: `Running tests across ${countLabel(lc.checkoutPages, "checkout pages")}.`,
     },
     {
       role: "Lead",
       prompt: "Give me today's Zenith brief in Philippine time: what shipped, what's stuck, and what's due on Monday.",
-      back: `One screen across all 6 team tools and ${num.format(lc.mondayItems)} Monday tasks.`,
+      back: `A team summary covering ${countLabel(lc.mondayItems, "Monday tasks")}.`,
     },
   ];
 }
@@ -186,7 +190,7 @@ function compareRows(data: SetupData) {
     {
       topic: "What it sees",
       old: "First page only: 20 checkout pages, 30 CMS pages",
-      cloud: `Everything: all ${num.format(lc.checkoutPages)} checkout pages and ${num.format(lc.cmsPages)} CMS pages`,
+      cloud: `Search ${countLabel(lc.checkoutPages, "checkout pages")} and ${countLabel(lc.cmsPages, "CMS pages")}`,
     },
     { topic: "Freshness", old: "Only as fresh as your last run", cloud: "Chat every 5 min, boards and pages every 30 min, Checkout every 4 hr, 9 AM to 2 AM PHT" },
     { topic: "Chat space", old: "A chat gets slow after about 5 catch-ups", cloud: "About 90 catch-ups before a chat gets slow, 18x lighter" },
@@ -380,7 +384,7 @@ function CodePane({ data }: { data: SetupData }) {
             <CommandRow label="Install" id="cmdInstallPwsh" value={cmds.installPwsh} ariaLabel="Install and verify command" />
           </div>
         </TabsContent>
-        <p className="text-[13px] text-zinc-500">Scan only looks and changes nothing. Install needs a personal token from Connections.</p>
+        <p className="text-[13px] text-zinc-500">Scan lists the apps it finds. Set ZENITH_MCP_TOKEN using your personal token from Connections. Install keeps old entries. Add --clients=codex,cursor to choose specific apps.</p>
       </Tabs>
     </div>
   );
@@ -477,11 +481,11 @@ function ConnectedSection({ data }: { data: SetupData }) {
   const lc = data.liveCounts;
   const team: ToolRow[] = [
     { icon: "pumble", name: "Pumble", detail: "Team channels and threads" },
-    { icon: "monday", name: "Monday", detail: `All ${num.format(lc.mondayItems)} tasks with owners and due dates` },
-    { icon: "zenith_cms", name: "Zenith CMS", detail: `All ${num.format(lc.cmsPages)} pages, ${lc.cmsActive} live campaigns` },
-    { icon: "wordpress", name: "WordPress", detail: `All ${num.format(lc.wpPages)} published pages` },
-    { icon: "checkout", name: "Checkout", detail: `All ${num.format(lc.checkoutPages)} pages and ${num.format(lc.checkoutOffers)} offers` },
-    { icon: "klaviyo_amare", name: "Klaviyo", detail: `All ${num.format(lc.klaviyoCampaigns)} email campaigns, flows, and segments` },
+    { icon: "monday", name: "Monday", detail: `${countLabel(lc.mondayItems, "Tasks")} with owners and due dates` },
+    { icon: "zenith_cms", name: "Zenith CMS", detail: `${countLabel(lc.cmsPages, "Pages")}, ${countLabel(lc.cmsActive, "live campaigns")}` },
+    { icon: "wordpress", name: "WordPress", detail: countLabel(lc.wpPages, "Published pages") },
+    { icon: "checkout", name: "Checkout", detail: `${countLabel(lc.checkoutPages, "Pages")} and ${countLabel(lc.checkoutOffers, "offers")}` },
+    { icon: "klaviyo_amare", name: "Klaviyo", detail: `${countLabel(lc.klaviyoCampaigns, "Email campaigns")}, flows and segments` },
   ];
   const personal: ToolRow[] = [
     { icon: "google_workspace", name: "Gmail and Google Drive", detail: "Your own inbox and files. Only you can see them." },
@@ -502,7 +506,7 @@ function ConnectedSection({ data }: { data: SetupData }) {
           </Button>
         }
       >
-        The team tools are ready for everyone. Add your own accounts later, only if you want them.
+        Counts appear after a recent successful sync. Open Connections to check a login.
       </SectionHead>
       <div className="grid gap-3 md:grid-cols-2">
         <ToolList title="Working for everyone the second you sign in" note="Shared team data, kept up to date for you" rows={team} />
@@ -537,7 +541,7 @@ function MonitorSection({ data }: { data: SetupData }) {
             </Button>
             <span className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-500 tabular-nums">
               <StatusDot tone={lc.healthySources === lc.totalSources ? "success" : "muted"} />
-              {lc.healthySources} of {lc.totalSources} sources live
+              {lc.healthySources} of {lc.totalSources} sources up to date
             </span>
           </div>
         </div>

@@ -48,14 +48,14 @@ export interface ServiceCatalogEntry {
 
 /** Connections page rows, in display order. */
 export const SERVICE_CATALOG: readonly ServiceCatalogEntry[] = [
-  { id: "zenith_cms", name: "Zenith CMS", syncSrc: "cms", blurb: "Shared team sync covers all 96 pages and live campaigns automatically. Sign in with your Zenith Studio login only if you publish edits." },
+  { id: "zenith_cms", name: "Zenith CMS", syncSrc: "cms", blurb: "Use team access to read pages and campaigns. Sign in to publish as yourself." },
   { id: "amare_work_web", name: "Amare Work", syncSrc: "amare", blurb: "Hosted SMS login with automatic 30-day OAuth renewal." },
   { id: "monday", name: "Monday.com", syncSrc: "monday", blurb: "Sign in with your normal Monday email and password, or use the 1-click bookmark if you sign in with Google." },
   { id: "pumble", name: "Pumble", syncSrc: "pumble", blurb: "No workspace owner permissions needed. Sync your own signed-in Pumble tab with one bookmark click." },
   { id: "google_workspace", name: "Google Workspace", syncSrc: "gmail", personalOnly: true, blurb: "1-click Google sign-in for your private Gmail and Google Drive. Only you can see your inbox and files." },
-  { id: "wordpress", name: "WordPress", syncSrc: "wordpress", blurb: `Shared reads cover all ${BENCH.wpPages} published pages automatically. Approve on WordPress in 1 click only if you publish edits.` },
-  { id: "checkout", name: "Amare Checkout", syncSrc: "checkout", blurb: `Shared reads cover all ${BENCH.checkoutPages} pages, ${BENCH.checkoutOffers} offers, and ${BENCH.checkoutSplitTests} split tests. Connect your own login only if you edit offers or prices.` },
-  { id: "klaviyo_amare", name: "Klaviyo", syncSrc: "klaviyo", blurb: `Shared reads cover all ${BENCH.klaviyoCampaigns} campaigns, ${BENCH.klaviyoFlows} flows, ${BENCH.klaviyoLists} lists, and ${BENCH.klaviyoSegments} segments. Save a Private API Key for edits.` },
+  { id: "wordpress", name: "WordPress", syncSrc: "wordpress", blurb: "Use team access to read published pages. Sign in to publish edits." },
+  { id: "checkout", name: "Amare Checkout", syncSrc: "checkout", blurb: "Use team access to review pages, offers and split tests. Sign in to edit offers or prices." },
+  { id: "klaviyo_amare", name: "Klaviyo", syncSrc: "klaviyo", blurb: "Use team access to review campaigns, flows and audiences. Save a private API key to edit them." },
   { id: "github_amare", name: "GitHub", blurb: "Personal fine-grained token for repo, PR, and workflow tools." },
 ];
 
@@ -73,7 +73,7 @@ export interface ServiceView {
   state: "connected" | "shared" | "missing";
   /** e.g. "neil.d@amaregroup.ph via OAuth" */
   identity: string;
-  expiry: (TimeLabel & { warn: boolean }) | null;
+  expiry: (TimeLabel & { warn: boolean; expired?: boolean }) | null;
   sync: (TimeLabel & { prefix: string; failedStatus: string | null }) | null;
   /** True when the saved credential lives in the vault scope being edited. */
   ownScope: boolean;
@@ -120,13 +120,13 @@ export interface TeamAdoptionView {
 export interface LiveCountsView {
   healthySources: number;
   totalSources: number;
-  checkoutPages: number;
-  checkoutOffers: number;
-  cmsPages: number;
-  cmsActive: number;
-  klaviyoCampaigns: number;
-  mondayItems: number;
-  wpPages: number;
+  checkoutPages: number | null;
+  checkoutOffers: number | null;
+  cmsPages: number | null;
+  cmsActive: number | null;
+  klaviyoCampaigns: number | null;
+  mondayItems: number | null;
+  wpPages: number | null;
 }
 
 export interface RevealView {

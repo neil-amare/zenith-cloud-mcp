@@ -2,7 +2,7 @@
 
 ## System overview
 
-Zenith Cloud MCP consists of two Cloudflare Workers connected by a private Service Binding:
+Zenith Cloud MCP consists of three Cloudflare Workers connected through private service bindings.
 
 1. **`zenith-cloud-mcp-auth`** (`src/auth/index.ts`):
    - Multi-user `@amaregroup.ph` signup/login with PBKDF2-SHA256 password hashing (100,000 iterations) and HMAC-signed HttpOnly cookies.
@@ -15,6 +15,8 @@ Zenith Cloud MCP consists of two Cloudflare Workers connected by a private Servi
    - Instantiates every connector scoped to the caller's `userId`.
    - Runs the tiered background sync cron (`*/5 * * * *`) under `__workspace__` with atomic D1 distributed locks (`distributed_locks`).
    - Enriches every tool response automatically with Philippine Time (`Asia/Manila`, GMT+8) `*PH` sibling fields and relative ages via `src/shared/timePh.ts`, while keeping D1 storage and cursors strictly UTC/epoch ms.
+
+3. **`zenith-watchdog`** (`src/watchdog/index.ts`) reads the site inventory from the sync database. It queues page checks and records results in a separate health database. Auth and the gateway read results through `WATCHDOG`.
 
 ## Two-layer credential resolution
 
@@ -43,6 +45,11 @@ Run in order on a fresh D1 database:
 5. `migrations/0005_amare_pumble_reliability.sql` - Soft-delete column on `amare_posts`.
 6. `migrations/0006_multi_user.sql` - `users`, `user_api_tokens`, `user_credentials` (composite PK `(user_id, service)`), and `owner_user_id` columns on private tables.
 7. `migrations/0007_fts_and_feed_isolation.sql` - `owner_user_id` isolation on `change_feed` and `search_fts` so private user docs never leak into another teammate's search or brief.
+8. `0008_v2_turbo_search_and_indexes.sql` adds search tables, indexes and reply tracking.
+9. `0009_multi_user_isolation_and_sessions.sql` adds session versions and per-user Gmail and Drive keys.
+10. `0010_amare_pk_and_channel_policies.sql` adds per-user Amare keys and shared channel rules.
+
+Watchdog has its own migration history in `migrations-watchdog/`. See the [deployment instructions](../README.md) for both databases.
 
 ## Tiered sync schedule (Manila work hours)
 
