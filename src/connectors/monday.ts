@@ -87,7 +87,7 @@ export class MondayConnector {
     return this.reloginPromise;
   }
 
-  async loginWithCredentials(email: string, password: string): Promise<{ ok: boolean; userName?: string; error?: string }> {
+  async loginWithCredentials(email: string, password: string, expectedAccountEmail?: string): Promise<{ ok: boolean; userName?: string; error?: string; identityLinked?: boolean }> {
     if (!this.browserBinding) return { ok: false, error: "Cloudflare Browser Run binding is not configured" };
     const baseUrl = this.defaultBaseUrl.replace(/\/+$/, "");
     const { launch } = await import("@cloudflare/playwright");
@@ -132,6 +132,11 @@ export class MondayConnector {
       if (!verifyJson?.data?.me?.id || (Array.isArray(verifyJson.errors) && verifyJson.errors.length > 0)) {
         return { ok: false, error: "Monday login did not complete (wrong password, 2FA, or Google Sign-In required). Use Browser Session Sync below if you sign in with Google." };
       }
+      const providerEmail = String(verifyJson.data.me.email || "").trim().toLowerCase();
+      const expected = String(expectedAccountEmail || "").trim().toLowerCase();
+      if (this.userId !== WORKSPACE_USER_ID && expected && (!providerEmail || providerEmail !== expected)) {
+        return { ok: false, error: "Signed-in Monday account email does not match your Zenith account." };
+      }
       const updated: MondayCreds = { email, password, baseUrl, cookieHeader, csrfToken: undefined };
       await putCredential(
         this.db,
@@ -143,15 +148,18 @@ export class MondayConnector {
         null,
         this.userId,
       );
-      await upsertVerifiedIdentityLink(this.db, {
-        userId: this.userId,
-        service: "monday",
-        externalId: String(verifyJson.data.me.id),
-        externalEmail: verifyJson.data.me.email || email,
-        displayName: verifyJson.data.me.name || "",
-        verifiedBy: "provider_api",
-      });
-      return { ok: true, userName: verifyJson.data.me.name || email };
+      let identityLinked = false;
+      if (this.userId !== WORKSPACE_USER_ID && providerEmail && (!expected || providerEmail === expected)) {
+        identityLinked = await upsertVerifiedIdentityLink(this.db, {
+          userId: this.userId,
+          service: "monday",
+          externalId: String(verifyJson.data.me.id),
+          externalEmail: providerEmail,
+          displayName: verifyJson.data.me.name || "",
+          verifiedBy: "provider_api",
+        });
+      }
+      return { ok: true, userName: verifyJson.data.me.name || email, identityLinked };
     } finally {
       await browser.close().catch(() => {});
     }

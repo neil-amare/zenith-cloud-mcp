@@ -448,15 +448,34 @@ function Sparkline({ values }: { values: number[] }) {
   );
 }
 
-function SplitBar({ a, b, aClass, bClass, label }: { a: number; b: number; aClass: string; bClass: string; label: string }) {
-  const total = a + b;
+function SplitBar({
+  a,
+  b,
+  c = 0,
+  aClass,
+  bClass,
+  cClass = "bg-amber-300",
+  label,
+}: {
+  a: number;
+  b: number;
+  c?: number;
+  aClass: string;
+  bClass: string;
+  cClass?: string;
+  label: string;
+}) {
+  const total = a + b + c;
   const aPct = total > 0 ? (a / total) * 100 : 0;
+  const bPct = total > 0 ? (b / total) * 100 : 0;
+  const cPct = total > 0 ? Math.max(0, 100 - aPct - bPct) : 0;
   return (
     <div role="img" aria-label={label} className="flex h-1.5 w-full min-w-0 overflow-hidden rounded-full bg-zinc-100">
       {total > 0 && (
         <>
           <span className={cn("h-full", aClass)} style={{ width: `${aPct}%` }} />
-          <span className={cn("h-full", bClass)} style={{ width: `${100 - aPct}%` }} />
+          <span className={cn("h-full", bClass)} style={{ width: `${bPct}%` }} />
+          {c > 0 && <span className={cn("h-full", cClass)} style={{ width: `${cPct}%` }} />}
         </>
       )}
     </div>
@@ -698,12 +717,14 @@ function BreakdownPanel({
           </ul>
         ) : owners.length > 0 ? (
           <>
-            <div className="flex items-center gap-3 px-2 pb-1.5 text-[11px] text-zinc-500">
+            <div className="flex flex-wrap items-center gap-3 px-2 pb-1.5 text-[11px] text-zinc-600">
               <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-500" />Ready</span>
-              <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-300" />In progress</span>
+              <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-400" />Active workflow</span>
+              <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-amber-300" />Needs status review</span>
             </div>
             <ul className="grid min-w-0 gap-0.5">
               {owners.map((o) => {
+                const unk = o.unknown ?? 0;
                 const w = Math.max(10, (o.tasks / maxOwner) * 100);
                 const clickable = o.owner !== "Unassigned";
                 const body = (
@@ -715,10 +736,18 @@ function BreakdownPanel({
                         <span className="shrink-0 font-mono text-zinc-500 tabular-nums">{o.tasks}</span>
                       </span>
                       <span className="block min-w-0" style={{ width: `${w}%` }}>
-                        <SplitBar a={o.ready} b={o.inProgress} aClass="bg-emerald-500" bClass="bg-zinc-300" label={`${o.ready} ready, ${o.inProgress} in progress`} />
+                        <SplitBar
+                          a={o.ready}
+                          b={o.inProgress}
+                          c={unk}
+                          aClass="bg-emerald-500"
+                          bClass="bg-zinc-400"
+                          cClass="bg-amber-300"
+                          label={`${o.ready} ready, ${o.inProgress} active workflow, ${unk} needs status review`}
+                        />
                       </span>
-                      <span className="truncate text-[11px] text-zinc-500">
-                        {o.ready} ready · {o.inProgress} in progress
+                      <span className="truncate text-[11px] text-zinc-600">
+                        {o.ready} ready · {o.inProgress} active workflow{unk > 0 ? ` · ${unk} needs status review` : ""}
                       </span>
                     </span>
                   </>
@@ -2893,6 +2922,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const newAskCount = scopedOpenAsks.filter((a) => !a.reviewed).length;
   const readyTotal = snap.counts.readyTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.ready, 0);
   const progressTotal = snap.counts.inProgressTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + o.inProgress, 0);
+  const unknownTotal = snap.counts.unknownStatusTasks ?? (snap.ownerWorkload || []).reduce((s, o) => s + (o.unknown ?? 0), 0);
   const lastUpdateMs = Math.max(Date.parse(snap.generatedAt) || 0, lastCheckedMs || 0);
   const liveTone = refreshError ? "bg-red-500" : autoRefresh ? "bg-emerald-500" : "bg-zinc-400";
 
@@ -3150,9 +3180,17 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                   </button>
                 ) : undefined
               }
-              sub={`${readyTotal} ready · ${progressTotal} in progress`}
+              sub={`${readyTotal} ready · ${progressTotal} active workflow · ${unknownTotal} needs status review`}
             >
-              <SplitBar a={readyTotal} b={progressTotal} aClass="bg-emerald-500" bClass="bg-zinc-300" label={`${readyTotal} ready, ${progressTotal} in progress`} />
+              <SplitBar
+                a={readyTotal}
+                b={progressTotal}
+                c={unknownTotal}
+                aClass="bg-emerald-500"
+                bClass="bg-zinc-400"
+                cClass="bg-amber-300"
+                label={`${readyTotal} ready, ${progressTotal} active workflow, ${unknownTotal} needs status review`}
+              />
             </KpiCard>
             <KpiCard
               icon={<Rss />}

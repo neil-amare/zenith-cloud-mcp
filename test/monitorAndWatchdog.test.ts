@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
 import { liveSources } from "../src/auth/html.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
+import { verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../src/shared/identityLinks.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
@@ -487,6 +488,95 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(ms.first_connection_at).toBe("2026-12-10T01:00:00.000Z");
     expect(ms.first_connection_service).toBe("monday");
     expect(ms.first_brief_at).toBe("2026-12-12T02:00:00.000Z");
+  });
+
+  it("separates ready, active workflow (in_progress), and needs status review (unknown) so ready + inProgress + unknown === active", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const nowIso = new Date(now).toISOString();
+    const cols = JSON.stringify([{ id: "status", title: "Status", type: "status" }, { id: "owner", title: "Owner", type: "people" }]);
+    sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES ('b_stat', 'Status Board', 'active', 'public', ?, ?)").run(cols, nowIso);
+    const ins = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, group_title, updated_at, columns_json, captured_at) VALUES (?, 'b_stat', ?, 'G', ?, ?, ?)");
+    ins.run("s1", "Ready task", nowIso, JSON.stringify({ status: "Ready", owner: "Mika Santos" }), nowIso);
+    ins.run("s2", "In progress task", nowIso, JSON.stringify({ status: "In Progress", owner: "Mika Santos" }), nowIso);
+    ins.run("s3", "Stuck task", nowIso, JSON.stringify({ status: "Stuck", owner: "Mika Santos" }), nowIso);
+    ins.run("s4", "Unknown status task", nowIso, JSON.stringify({ status: "Ideation", owner: "Mika Santos" }), nowIso);
+    ins.run("s5", "Blank status unassigned", nowIso, JSON.stringify({ status: "", owner: "" }), nowIso);
+    ins.run("s6", "Done task", nowIso, JSON.stringify({ status: "Done", owner: "Mika Santos" }), nowIso);
+    ins.run("s7", "Scrap task", nowIso, JSON.stringify({ status: "Scrap", owner: "Mika Santos" }), nowIso);
+
+    const snap = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", nowMs: now });
+    expect(snap.counts.readyTasks).toBe(1);
+    expect(snap.counts.inProgressTasks).toBe(2);
+    expect(snap.counts.unknownStatusTasks).toBe(2);
+    expect(snap.counts.activeTasks).toBe(5);
+    expect(snap.counts.readyTasks + snap.counts.inProgressTasks + snap.counts.unknownStatusTasks).toBe(snap.counts.activeTasks);
+    const mika = snap.ownerWorkload.find((o) => o.owner === "Mika Santos");
+    expect(mika).toMatchObject({ tasks: 4, ready: 1, inProgress: 2, unknown: 1 });
+    const unass = snap.ownerWorkload.find((o) => o.owner === "Unassigned");
+    expect(unass).toMatchObject({ tasks: 1, ready: 0, inProgress: 0, unknown: 1 });
+  });
+
+  it("verifies personal Monday (apiToken vs cookie endpoint) and Pumble identities with strict email match and fail-closed checks", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const seenUrls: string[] = [];
+    const fakeFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      seenUrls.push(u);
+      if (u.includes("api.monday.com/v2")) {
+        return new Response(JSON.stringify({ data: { me: { id: "98765", name: "Neil D", email: "neil.d@amaregroup.ph" } } }), { status: 200 });
+      }
+      if (u.includes("tryzenith.monday.com/v2")) {
+        return new Response(JSON.stringify({ data: { me: { id: "55555", name: "Other", email: "other@amaregroup.ph" } } }), { status: 200 });
+      }
+      if (u.includes("workspaceUsers/me")) {
+        return new Response(JSON.stringify({ workspaceUser: { id: "pum_123", name: "Neil D", email: "neil.d@amaregroup.ph" } }), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    // apiToken hits api.monday.com/v2 and links on exact email match
+    const okMon = await verifyAndLinkPersonalMonday(db, {
+      userId: "usr_neil",
+      expectedEmail: "neil.d@amaregroup.ph",
+      baseUrl: "https://tryzenith.monday.com",
+      cred: { apiToken: "tok_abc" },
+      fetchImpl: fakeFetch,
+    });
+    expect(okMon.ok).toBe(true);
+    expect(okMon.linked).toBe(true);
+    expect(seenUrls[0]).toBe("https://api.monday.com/v2");
+
+    // Cookie hits subdomain /v2 and fails closed on email mismatch without echoing personal emails
+    const badMon = await verifyAndLinkPersonalMonday(db, {
+      userId: "usr_neil",
+      expectedEmail: "neil.d@amaregroup.ph",
+      baseUrl: "https://tryzenith.monday.com",
+      cred: { cookieHeader: "session=x" },
+      fetchImpl: fakeFetch,
+    });
+    expect(badMon.ok).toBe(false);
+    expect(badMon.linked).toBe(false);
+    expect(badMon.error).not.toContain("other@amaregroup.ph");
+    expect(badMon.error).not.toContain("neil.d@amaregroup.ph");
+
+    // Pumble verifies via workspaceUsers/me and links exact match
+    const okPum = await verifyAndLinkPersonalPumble(db, {
+      userId: "usr_neil",
+      expectedEmail: "neil.d@amaregroup.ph",
+      cred: { workspaceId: "ws_abc", authToken: "ptok" },
+      fetchImpl: fakeFetch,
+    });
+    expect(okPum.ok).toBe(true);
+    expect(okPum.linked).toBe(true);
+
+    const rows = sqlite.prepare("SELECT service, workspace_ref, external_id, verified_by FROM user_identity_links WHERE user_id = 'usr_neil' ORDER BY service").all() as Array<{ service: string; workspace_ref: string; external_id: string; verified_by: string }>;
+    expect(rows).toEqual([
+      { service: "monday", workspace_ref: "", external_id: "98765", verified_by: "provider_api" },
+      { service: "pumble", workspace_ref: "ws_abc", external_id: "pum_123", verified_by: "provider_api" },
+    ]);
   });
 
   it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {

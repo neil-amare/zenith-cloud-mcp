@@ -190,6 +190,7 @@ export interface MonitorOwnerLoad {
   tasks: number;
   ready: number;
   inProgress: number;
+  unknown: number;
 }
 
 export interface MonitorSplitView {
@@ -1172,26 +1173,31 @@ export async function buildMonitorSnapshot(
   let unassignedTasks = 0;
   let readyTasks = 0;
   let inProgressTasks = 0;
+  let unknownOpenTasks = 0;
   let openActiveTasks = 0;
   for (const t of actionableTasks) {
     const isReady = t.statusBucket === "ready";
+    const isInProgress = t.statusBucket === "in_progress";
     if (isReady) readyTasks++;
-    else inProgressTasks++;
+    else if (isInProgress) inProgressTasks++;
+    else unknownOpenTasks++;
     openActiveTasks++;
     const owners = splitOwners(t.owner);
     if (owners.length === 0) {
       unassignedTasks++;
-      const cur = ownerMap.get("Unassigned") || { owner: "Unassigned", tasks: 0, ready: 0, inProgress: 0 };
+      const cur = ownerMap.get("Unassigned") || { owner: "Unassigned", tasks: 0, ready: 0, inProgress: 0, unknown: 0 };
       cur.tasks++;
       if (isReady) cur.ready++;
-      else cur.inProgress++;
+      else if (isInProgress) cur.inProgress++;
+      else cur.unknown++;
       ownerMap.set("Unassigned", cur);
     } else {
       for (const person of owners) {
-        const cur = ownerMap.get(person) || { owner: person, tasks: 0, ready: 0, inProgress: 0 };
+        const cur = ownerMap.get(person) || { owner: person, tasks: 0, ready: 0, inProgress: 0, unknown: 0 };
         cur.tasks++;
         if (isReady) cur.ready++;
-        else cur.inProgress++;
+        else if (isInProgress) cur.inProgress++;
+        else cur.unknown++;
         ownerMap.set(person, cur);
       }
     }
@@ -1205,6 +1211,7 @@ export async function buildMonitorSnapshot(
       tasks: restOwners.reduce((s, o) => s + o.tasks, 0),
       ready: restOwners.reduce((s, o) => s + o.ready, 0),
       inProgress: restOwners.reduce((s, o) => s + o.inProgress, 0),
+      unknown: restOwners.reduce((s, o) => s + o.unknown, 0),
     });
   }
   const ownerWorkload = topSix;
@@ -1284,7 +1291,7 @@ export async function buildMonitorSnapshot(
       activeTasks: openActiveTasks,
       completedTasks: completedTasksCount,
       excludedTasks: excludedTasksCount,
-      unknownStatusTasks: unknownStatusTasksCount,
+      unknownStatusTasks: unknownOpenTasks,
       readyTasks,
       inProgressTasks,
       tasksMatched: actionableTasks.length,

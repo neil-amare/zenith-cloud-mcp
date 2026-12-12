@@ -321,12 +321,12 @@ function monitor(empty: boolean): PortalData {
     ownerWorkload: empty
       ? []
       : [
-          { owner: "Reinart Dela Cruz", tasks: 14, ready: 5, inProgress: 9 },
-          { owner: "Mika Santos", tasks: 11, ready: 7, inProgress: 4 },
-          { owner: "Maximiliano Bartholomew Villanueva-Santiago", tasks: 9, ready: 2, inProgress: 7 },
-          { owner: "Ana Cruz", tasks: 7, ready: 3, inProgress: 4 },
-          { owner: "Jo Reyes", tasks: 5, ready: 1, inProgress: 4 },
-          { owner: "Unassigned", tasks: 3, ready: 0, inProgress: 3 },
+          { owner: "Reinart Dela Cruz", tasks: 14, ready: 5, inProgress: 7, unknown: 2 },
+          { owner: "Mika Santos", tasks: 11, ready: 7, inProgress: 3, unknown: 1 },
+          { owner: "Maximiliano Bartholomew Villanueva-Santiago", tasks: 9, ready: 2, inProgress: 6, unknown: 1 },
+          { owner: "Ana Cruz", tasks: 7, ready: 3, inProgress: 4, unknown: 0 },
+          { owner: "Jo Reyes", tasks: 5, ready: 1, inProgress: 3, unknown: 1 },
+          { owner: "Unassigned", tasks: 3, ready: 0, inProgress: 2, unknown: 1 },
         ],
     topicGroups: [],
     prefs: { roleView: "all", lang: "en", digestOptIn: false, digestChannel: "none", quietStartPh: "21:00", quietEndPh: "08:00" },

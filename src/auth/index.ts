@@ -1,6 +1,6 @@
 import { siteCheckRequest } from "./siteChecks.js";
 import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
-import { revokeIdentityLink, upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
+import { revokeIdentityLink, upsertVerifiedIdentityLink, verifyAndLinkPersonalMonday, verifyAndLinkPersonalPumble } from "../shared/identityLinks.js";
 import { recordAdoptionMilestone } from "../shared/portalInbox.js";
 import { formatPhTime } from "../shared/timePh.js";
 import {
@@ -342,9 +342,21 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         if (!workspaceId || (!authToken && !cookieHeader)) {
           return Response.json({ ok: false, error: "Could not find Pumble workspaceId or authToken in this tab. Make sure app.pumble.com is signed in." }, { status: 400, headers: corsHeaders });
         }
-        // Resolve selfUserId automatically via Pumble API if the bookmarklet did not capture it from localStorage
-        let resolvedSelfUserId = body.selfUserId ? String(body.selfUserId).trim() : "";
-        if (!resolvedSelfUserId) {
+        // Always verify via Pumble API directly; never trust client-submitted selfUserId for identity linking
+        let resolvedSelfUserId = "";
+        let verifiedLinked = false;
+        if (pending.scope === "personal") {
+          const check = await verifyAndLinkPersonalPumble(this.env.DB, {
+            userId: pending.userId,
+            expectedEmail: pending.email,
+            cred: { workspaceId, authToken, cookieHeader },
+          });
+          if (!check.ok) {
+            return Response.json({ ok: false, error: check.error || "Could not verify your Pumble account." }, { status: 401, headers: corsHeaders });
+          }
+          resolvedSelfUserId = check.externalId || "";
+          verifiedLinked = check.linked;
+        } else {
           try {
             const infoRes = await fetch(`https://api-ga.pumble.com/workspaces/${encodeURIComponent(workspaceId)}/workspaceUsers/me`, {
               headers: {
@@ -376,7 +388,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           null,
           targetUserId,
         );
-        await logAudit(this.env.DB, pending.email, "pumble", "session_import", true, 0, { scope: pending.scope });
+        await logAudit(this.env.DB, pending.email, "pumble", "session_import", true, 0, { scope: pending.scope, verifiedLinked });
         return Response.json({ ok: true, service: "pumble", message: "Pumble session synced to your encrypted Zenith vault." }, { headers: corsHeaders });
       }
       if (body.service === "monday") {
@@ -401,6 +413,34 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
             { status: 401, headers: corsHeaders },
           );
         }
+        let verifiedLinked = false;
+        if (pending.scope === "personal") {
+          const monEmail = String(monMe.email || "").trim().toLowerCase();
+          const expectedEmail = pending.email.trim().toLowerCase();
+          if (!monEmail || monEmail !== expectedEmail) {
+            return Response.json(
+              {
+                ok: false,
+                error: monEmail
+                  ? "Signed-in Monday account email does not match your Zenith account."
+                  : "Monday did not return a verified email address for this session.",
+              },
+              { status: 401, headers: corsHeaders },
+            );
+          }
+          const saved = await upsertVerifiedIdentityLink(this.env.DB, {
+            userId: pending.userId,
+            service: "monday",
+            externalId: String(monMe.id).trim(),
+            externalEmail: monEmail,
+            displayName: String(monMe.name || "").trim(),
+            verifiedBy: "provider_api",
+          });
+          if (!saved) {
+            return Response.json({ ok: false, error: "Monday verified, but saving the identity link failed." }, { status: 500, headers: corsHeaders });
+          }
+          verifiedLinked = true;
+        }
         await putCredential(
           this.env.DB,
           this.env.VAULT_KEY,
@@ -411,7 +451,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           null,
           targetUserId,
         );
-        await logAudit(this.env.DB, pending.email, "monday", "session_import", true, 0, { scope: pending.scope });
+        await logAudit(this.env.DB, pending.email, "monday", "session_import", true, 0, { scope: pending.scope, verifiedLinked });
         return Response.json({ ok: true, service: "monday", message: `Monday connected as ${monMe.name || monMe.email}.` }, { headers: corsHeaders });
       }
       return Response.json({ ok: false, error: "Unsupported service" }, { status: 400, headers: corsHeaders });
@@ -1548,20 +1588,55 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           if (!st.webAlive && !st.nativeTools) throw new Error("Sign in to Amare Work again.");
           summary = st.webAlive ? "Amare Work is connected." : "Amare Work tools are connected. Use SMS sign-in to sync messages.";
         } else if (service === "monday") {
-          const mon = new MondayConnector(this.env.DB, this.env.VAULT_KEY, this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
-          const r = await mon.graphql("query { me { id name } }");
-          const me = (r.data as { data?: { me?: { name?: string } } } | null)?.data?.me;
-          if (!me?.name) throw new Error("Monday session rejected");
-          summary = `Monday live as ${me.name}`;
+          if (reqScope === "personal") {
+            const personalCred = await getCredential<{ apiToken?: string; cookieHeader?: string; baseUrl?: string }>(
+              this.env.DB,
+              this.env.VAULT_KEY,
+              "monday",
+              user.id,
+              { allowWorkspaceFallback: false },
+            );
+            const check = await verifyAndLinkPersonalMonday(this.env.DB, {
+              userId: user.id,
+              expectedEmail: user.email,
+              baseUrl: this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com",
+              cred: personalCred?.data || null,
+            });
+            if (!check.ok) throw new Error(check.error || "Monday session rejected");
+            summary = `Monday live as ${check.name || check.email} (verified ID linked)`;
+          } else {
+            const mon = new MondayConnector(this.env.DB, this.env.VAULT_KEY, this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
+            const r = await mon.graphql("query { me { id name } }");
+            const me = (r.data as { data?: { me?: { name?: string } } } | null)?.data?.me;
+            if (!me?.name) throw new Error("Monday session rejected");
+            summary = `Monday live as ${me.name}`;
+          }
         } else if (service === "pumble") {
-          const pum = new PumbleConnector(this.env.DB, this.env.VAULT_KEY, "https://api-ga.pumble.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
-          const st = await pum.status();
-          if (!st.credentialConnected) throw new Error("No Pumble session saved");
-          const cred = await getCredential<{ workspaceId?: string }>(this.env.DB, this.env.VAULT_KEY, "pumble", targetUserId, { allowWorkspaceFallback: true });
-          if (!cred?.data.workspaceId) throw new Error("Missing workspaceId");
-          const u = await pum.apiRequest(`/workspaces/${cred.data.workspaceId}/workspaceUsers`);
-          const count = Array.isArray(u.data) ? u.data.length : 0;
-          summary = `Pumble live (${count} workspace members reachable)`;
+          if (reqScope === "personal") {
+            const personalCred = await getCredential<{ workspaceId?: string; authToken?: string; cookieHeader?: string }>(
+              this.env.DB,
+              this.env.VAULT_KEY,
+              "pumble",
+              user.id,
+              { allowWorkspaceFallback: false },
+            );
+            const check = await verifyAndLinkPersonalPumble(this.env.DB, {
+              userId: user.id,
+              expectedEmail: user.email,
+              cred: personalCred?.data || null,
+            });
+            if (!check.ok) throw new Error(check.error || "Pumble session rejected");
+            summary = `Pumble live as ${check.name || check.email} (verified ID linked)`;
+          } else {
+            const pum = new PumbleConnector(this.env.DB, this.env.VAULT_KEY, "https://api-ga.pumble.com", this.env.BROWSER, targetUserId, this.env.ISSUER);
+            const st = await pum.status();
+            if (!st.credentialConnected) throw new Error("No Pumble session saved");
+            const cred = await getCredential<{ workspaceId?: string }>(this.env.DB, this.env.VAULT_KEY, "pumble", targetUserId, { allowWorkspaceFallback: true });
+            if (!cred?.data.workspaceId) throw new Error("Missing workspaceId");
+            const u = await pum.apiRequest(`/workspaces/${cred.data.workspaceId}/workspaceUsers`);
+            const count = Array.isArray(u.data) ? u.data.length : 0;
+            summary = `Pumble live (${count} workspace members reachable)`;
+          }
         } else if (service === "klaviyo_amare") {
           const kl = new KlaviyoConnector(this.env.DB, this.env.VAULT_KEY, targetUserId, false, this.env.ISSUER);
           const lists = await kl.listLists();
@@ -1671,7 +1746,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         targetUserId,
         this.env.ISSUER,
       );
-      const loginRes = await monday.loginWithCredentials(email, password).catch((e) => ({ ok: false, error: String(e), userName: undefined }));
+      const loginRes = await monday.loginWithCredentials(email, password, reqScope === "personal" ? user.email : undefined).catch((e) => ({ ok: false, error: String(e), userName: undefined }));
       await logAudit(this.env.DB, user.email, "monday", "hosted_browser_login", loginRes.ok, 0, { scope: reqScope, error: loginRes.error });
       if (!loginRes.ok) {
         return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(loginRes.error || "Monday login failed")}`, 302);
