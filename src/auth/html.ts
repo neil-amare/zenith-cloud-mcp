@@ -324,8 +324,8 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
     .tile-pair .tile + .tile { margin-left: -4px; box-shadow: 0 0 0 2px var(--surface); }
 
     /* Panels and tables */
-    .panel { background: var(--surface); border: 1px solid var(--line-ctrl); border-radius: 10px; overflow: hidden; }
-    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .panel { background: var(--surface); border: 1px solid var(--line-ctrl); border-radius: 10px; overflow: hidden; min-width: 0; max-width: 100%; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; max-width: 100%; }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     th, td { text-align: left; padding: 10px 16px; height: 44px; line-height: 20px; border-bottom: 1px solid var(--line-row); vertical-align: middle; }
     th { height: 36px; padding-top: 8px; padding-bottom: 8px; font-size: 12px; font-weight: 500; color: var(--dim); white-space: nowrap; border-bottom-color: var(--line); }
@@ -556,7 +556,8 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
     .footer .brand { font-size: 12.5px; }
 
     @media (max-width: 760px) {
-      body { overflow-x: clip; }
+      html, body { overflow-x: clip; max-width: 100%; }
+      .shell, main, section { min-width: 0; max-width: 100%; }
       .t-display { font-size: 32px; }
       .hero { padding-top: 48px; }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
