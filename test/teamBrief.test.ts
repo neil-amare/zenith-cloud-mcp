@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { handleMcpRequest, resetMcpHandlerCaches, type GatewayDepsEnv } from "../src/mcp/handler.js";
 import { visibleSyncStates } from "../src/shared/syncScope.js";
 
@@ -44,6 +44,17 @@ async function brief(args: object) {
   expect(result.isError, result.content[0].text).toBeFalsy();
   return JSON.parse(result.content[0].text);
 }
+
+it("requests optional health only for compact, unfiltered briefs", async () => {
+  const getSiteHealth = vi.fn().mockRejectedValue(new Error("Watchdog offline"));
+  env.WATCHDOG = { getSiteHealth } as unknown as GatewayDepsEnv["WATCHDOG"];
+  await brief({ full: true });
+  await brief({ view: "team" });
+  await brief({ sources: ["monday"] });
+  expect(getSiteHealth).not.toHaveBeenCalled();
+  expect((await brief({})).live.siteHealth).toBeUndefined();
+  expect(getSiteHealth).toHaveBeenCalledOnce();
+});
 
 it("matches discovery and execution to the current app permissions for the same user", async () => {
   const list = async (scope: string) => (await rpc("tools/list", {}, [scope])).tools.map((t) => t.name);

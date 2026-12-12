@@ -463,7 +463,7 @@ export function registerIntelligenceTools(
         ]);
       }
 
-      const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap] = await Promise.all([
+      const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap, siteHealth] = await Promise.all([
         listAllSyncStates(deps.db),
         deps.db
           .prepare(`SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE ${visibleOwnerSql} AND ts >= ?3${sourceSql} ORDER BY ts DESC LIMIT 60`)
@@ -497,8 +497,8 @@ export function registerIntelligenceTools(
         includes("wordpress") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "wordpress_diff") : null,
         includes("cms") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "cms_summary") : null,
         includes("klaviyo") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "klaviyo_summary") : null,
+        watchdog && !filtered && !full ? watchdog.getSiteHealth().catch(() => null) : null,
       ]);
-      const siteHealth = watchdog && !filtered ? await watchdog.getSiteHealth().catch(() => null) : null;
 
       const filteredFeed = feedRows.results;
       const totalFeedInWindow = feedTotalRow?.c ?? filteredFeed.length;
