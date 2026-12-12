@@ -21,12 +21,14 @@ export function groupSamples(samples: ProbeSample[], url: string) {
   const groups = new Map<string, number[]>();
   let excluded = 0;
   for (const row of samples) {
-    const cache = row.cache_status.toUpperCase();
+    const rawCache = (row.cache_status || "").trim().toUpperCase();
+    const isCheckout = url.startsWith("https://ck.tryzenith.ph/");
+    const cache = rawCache || (isCheckout ? "UNCACHED" : "");
     if (
       row.verdict !== "pass" ||
       row.ttfb_ms <= 0 ||
       !cache ||
-      row.final_url.replace(/\/+$/, "") !== url.replace(/\/+$/, "")
+      row.final_url.replace(/\/+$/, "").toLowerCase() !== url.replace(/\/+$/, "").toLowerCase()
     ) {
       excluded++;
       continue;
@@ -50,7 +52,7 @@ export function groupSamples(samples: ProbeSample[], url: string) {
 export function safeCheckout(raw: string): URL | null {
   try {
     const url = new URL(raw);
-    if (url.origin !== "https://ck.tryzenith.ph" || url.username || url.password || !/^\/[\w-]+\/?$/.test(url.pathname))
+    if (url.origin !== "https://ck.tryzenith.ph" || url.username || url.password || !/^\/[\w.-]+(?:\/[\w.-]+)*\/?$/.test(url.pathname))
       return null;
     return url;
   } catch {
@@ -68,7 +70,7 @@ export async function checkoutSource(db: D1Database, target: string) {
     .prepare(
       `SELECT t.url, h.checked_ms, h.summary_json
     FROM targets t JOIN target_health h USING(target_id)
-    WHERE t.target_id=?1 AND t.enabled=1 AND t.kind='landing_page'`,
+    WHERE t.target_id=?1 AND t.enabled=1 AND t.kind IN ('landing_page', 'checkout_page')`,
     )
     .bind(target)
     .first<{ url: string; checked_ms: number; summary_json: string }>();

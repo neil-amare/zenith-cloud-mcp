@@ -5,6 +5,7 @@ import { formatPhTime } from "../shared/timePh.js";
 
 const landingOrigins = new Set(["https://promo.tryzenith.ph", "https://lp.tryzenith.ph"]);
 const checkoutOrigin = "https://ck.tryzenith.ph";
+const checkoutAssetOrigins = new Set([checkoutOrigin, "https://assets.amaregroup.ph"]);
 
 export function inspectOffer(text: string, expected: CheckoutExpectation) {
   const visible = text.replace(/\s+/g, " ").toLowerCase();
@@ -64,7 +65,7 @@ async function visit(
           new URL(req.frame().url()).origin === checkoutOrigin) {
         return route.continue();
       }
-      const allowed = url.origin === landing.origin || url.origin === checkoutOrigin;
+      const allowed = url.origin === landing.origin || checkoutAssetOrigins.has(url.origin);
       const passive = ["document", "stylesheet", "image", "font", "script"].includes(req.resourceType());
       if (req.method() !== "GET" || !allowed || !passive) return route.abort();
       if (req.isNavigationRequest() && url.href !== landing.href && url.href !== checkout.href) return route.abort();

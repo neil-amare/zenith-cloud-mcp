@@ -1,4 +1,4 @@
-import type { ProbeCheckItem, ProbeVerdict } from "./types.js";
+import type { ProbeCheckItem, ProbeTelemetry, ProbeVerdict } from "./types.js";
 
 export interface LiveProbeOutput {
   verdict: ProbeVerdict;
@@ -14,11 +14,76 @@ export interface LiveProbeOutput {
     zenithTrack: boolean;
     campaignState: string | null;
   };
+  telemetry: ProbeTelemetry;
   checks: ProbeCheckItem[];
   errorText: string | null;
 }
 
 const PROBE_UA = "ZenithWatchdog/1.0 (+https://zenith-auth.zeian.cc)";
+const CHECKOUT_API_ORIGIN = "https://api.amaregroup.ph";
+const MAX_REDIRECT_HOPS = 5;
+
+export function parseProbeTelemetry(headers: Headers, redirectHops: number): ProbeTelemetry {
+  const placement = headers.get("cf-placement")?.trim() || null;
+  const ray = headers.get("cf-ray")?.trim() || "";
+  const rayColo = ray.includes("-") ? ray.split("-").pop() || null : null;
+  const apoVia = headers.get("cf-apo-via")?.trim() || null;
+  const zsCache = headers.get("x-zs-cache")?.trim() || null;
+  const rawAge = headers.get("age");
+  const parsedAge = rawAge != null && rawAge.trim() !== "" ? Number(rawAge) : NaN;
+  const cacheAgeSec = Number.isFinite(parsedAge) && parsedAge >= 0 ? Math.round(parsedAge) : null;
+  const cc = headers.get("cache-control") || "";
+  const maxAgeMatch = cc.match(/\b(?:s-maxage|max-age)=(\d+)\b/i);
+  const cacheMaxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : null;
+  const st = headers.get("server-timing") || "";
+  const edgeMatch = st.match(/\bcfEdge;dur=([\d.]+)/i);
+  const originMatch = st.match(/\bcfOrigin;dur=([\d.]+)/i);
+  const cfEdgeMs = edgeMatch && Number.isFinite(Number(edgeMatch[1])) ? Math.round(Number(edgeMatch[1])) : null;
+  const cfOriginMs = originMatch && Number.isFinite(Number(originMatch[1])) ? Math.round(Number(originMatch[1])) : null;
+  return {
+    cfPlacement: placement,
+    cfRayColo: rayColo,
+    cfApoVia: apoVia,
+    zsCache,
+    cacheAgeSec,
+    cacheMaxAgeSec,
+    cfEdgeMs,
+    cfOriginMs,
+    redirectHops,
+  };
+}
+
+async function fetchFollowingRedirects(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ res: Response; finalUrl: string; firstHopTtfbMs: number; finalHopTtfbMs: number; redirectHops: number }> {
+  let currentUrl = url;
+  let redirectHops = 0;
+  let firstHopTtfbMs = 0;
+  let finalHopTtfbMs = 0;
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const hopStarted = Date.now();
+    const res = await fetch(currentUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const hopMs = Math.max(1, Date.now() - hopStarted);
+    if (hop === 0) firstHopTtfbMs = hopMs;
+    finalHopTtfbMs = hopMs;
+    const location = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && location && hop < MAX_REDIRECT_HOPS) {
+      redirectHops++;
+      await res.body?.cancel().catch(() => {});
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    return { res, finalUrl: res.url || currentUrl, firstHopTtfbMs, finalHopTtfbMs, redirectHops };
+  }
+  throw new Error("Too many redirects");
+}
 
 function decodeHtmlEntities(raw: string): string {
   return raw
@@ -85,20 +150,22 @@ export async function runHttpProbe(args: {
   let httpStatus = 0;
   let cacheStatus = "";
   let finalUrl = args.url;
+  let telemetry: ProbeTelemetry = { redirectHops: 0 };
   try {
-    const res = await fetch(args.url, {
-      method: "GET",
-      redirect: "follow",
-      headers: {
+    const fetched = await fetchFollowingRedirects(
+      args.url,
+      {
         "User-Agent": PROBE_UA,
         Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
       },
-      signal: AbortSignal.timeout(10_000),
-    });
-    const ttfbMs = Math.max(1, Date.now() - started);
+      10_000,
+    );
+    const res = fetched.res;
+    const ttfbMs = fetched.redirectHops > 0 ? fetched.finalHopTtfbMs : fetched.firstHopTtfbMs;
     httpStatus = res.status;
     cacheStatus = (res.headers.get("cf-cache-status") || "").toUpperCase();
-    finalUrl = res.url || args.url;
+    finalUrl = fetched.finalUrl || args.url;
+    telemetry = parseProbeTelemetry(res.headers, fetched.redirectHops);
 
     if (httpStatus === 403) {
       checks.push({ code: "probe_blocked", verdict: "blocked", severity: "warning", message: "Edge firewall blocked Watchdog probe (HTTP 403)." });
@@ -110,6 +177,7 @@ export async function runHttpProbe(args: {
         finalUrl,
         checkoutLinks: [],
         tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        telemetry,
         checks,
         errorText: "HTTP 403 probe blocked",
       };
@@ -125,6 +193,7 @@ export async function runHttpProbe(args: {
         finalUrl,
         checkoutLinks: [],
         tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        telemetry,
         checks,
         errorText: `HTTP ${httpStatus}`,
       };
@@ -143,6 +212,71 @@ export async function runHttpProbe(args: {
     if (cacheStatus === "STALE" || cacheStatus === "UPDATING") {
       checks.push({ code: "stale_cache", verdict: "warn", severity: "warning", message: "The edge served a stale cached response." });
     }
+    if (args.kind === "checkout_page") {
+      const slugPath = new URL(finalUrl).pathname.replace(/\/+$/, "");
+      const apiStarted = Date.now();
+      let apiStatus = 0;
+      let apiTtfbMs = 0;
+      let apiOk = false;
+      let apiMessage = "";
+      try {
+        const checkoutOrigin = new URL(finalUrl).origin;
+        const apiRes = await fetch(`${CHECKOUT_API_ORIGIN}/api/v1/pages${slugPath}`, {
+          method: "GET",
+          headers: {
+            "User-Agent": PROBE_UA,
+            Accept: "application/json",
+            Origin: checkoutOrigin,
+            Referer: `${checkoutOrigin}/`,
+          },
+          signal: AbortSignal.timeout(10_000),
+        });
+        apiTtfbMs = Math.max(1, Date.now() - apiStarted);
+        apiStatus = apiRes.status;
+        const apiText = (await apiRes.text()).slice(0, 100_000);
+        if (apiStatus === 200) {
+          apiOk = true;
+          try {
+            const parsed = JSON.parse(apiText) as { page?: { status?: string }; offers?: unknown[]; data?: { offers?: unknown[] } };
+            const offersCount = Array.isArray(parsed.offers) ? parsed.offers.length : Array.isArray(parsed.data?.offers) ? parsed.data.offers.length : null;
+            apiMessage = offersCount != null ? `Checkout API HTTP 200 in ${apiTtfbMs} ms (${offersCount} offers).` : `Checkout API HTTP 200 in ${apiTtfbMs} ms.`;
+          } catch {
+            apiMessage = `Checkout API HTTP 200 in ${apiTtfbMs} ms.`;
+          }
+        } else {
+          apiMessage = `Checkout API returned HTTP ${apiStatus} (shell returned HTTP ${httpStatus}).`;
+        }
+      } catch (err) {
+        apiTtfbMs = Math.max(1, Date.now() - apiStarted);
+        apiMessage = `Checkout API failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`;
+      }
+      telemetry.checkoutApiStatus = apiStatus;
+      telemetry.checkoutApiTtfbMs = apiTtfbMs;
+      checks.push({
+        code: "checkout_api",
+        verdict: apiOk ? "pass" : "fail",
+        severity: "critical",
+        message: apiMessage,
+      });
+      if (apiTtfbMs > 1800) {
+        checks.push({ code: "slow_ttfb", verdict: "warn", severity: "warning", message: `Slow checkout API response (${apiTtfbMs} ms).` });
+      }
+      const hasFail = checks.some((c) => c.verdict === "fail");
+      const hasWarn = checks.some((c) => c.verdict === "warn");
+      return {
+        verdict: hasFail ? "fail" : hasWarn ? "warn" : "pass",
+        httpStatus: apiOk ? httpStatus : apiStatus || httpStatus,
+        ttfbMs,
+        cacheStatus,
+        finalUrl,
+        checkoutLinks: [],
+        tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        telemetry,
+        checks,
+        errorText: hasFail ? apiMessage : null,
+      };
+    }
+
     if (args.kind === "health_endpoint") {
       let okJson = false;
       try {
@@ -165,6 +299,7 @@ export async function runHttpProbe(args: {
         finalUrl,
         checkoutLinks: [],
         tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+        telemetry,
         checks,
         errorText: okJson ? null : "Health endpoint failed",
       };
@@ -241,6 +376,7 @@ export async function runHttpProbe(args: {
         finalUrl,
         checkoutLinks: signals.checkoutLinks,
         tracking: signals.tracking,
+        telemetry,
         checks,
         errorText: hasFail ? checks.find((c) => c.verdict === "fail")?.message || "Check failed" : null,
       };
@@ -255,6 +391,7 @@ export async function runHttpProbe(args: {
       finalUrl,
       checkoutLinks: [],
       tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+      telemetry,
       checks,
       errorText: failure?.message || null,
     };
@@ -269,6 +406,7 @@ export async function runHttpProbe(args: {
       finalUrl,
       checkoutLinks: [],
       tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
+      telemetry,
       checks,
       errorText: msg.slice(0, 220),
     };

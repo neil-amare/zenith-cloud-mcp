@@ -20,9 +20,9 @@ import { CheckoutConnector } from "../src/connectors/checkout.js";
 import { ZenithCmsConnector } from "../src/connectors/zenithCms.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
-import { extractCheckoutLinks, runHttpProbe } from "../src/watchdog/probe.js";
+import { extractCheckoutLinks, parseProbeTelemetry, runHttpProbe } from "../src/watchdog/probe.js";
 import { incidentPage } from "../src/watchdog/evidence.js";
-import WatchdogWorker, { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
+import WatchdogWorker, { buildSiteHealthSummary, evaluateMigrationPair, parseLiveCheckoutInventory, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
 import { WORKSPACE_USER_ID } from "../src/shared/users.js";
 
 function makeSqliteD1(dir: string): { sqlite: DatabaseSync; db: D1Database } {
@@ -367,7 +367,86 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
     expect(summary.counts.incidentsShown).toBe(50);
     // Failed CMS-only pair must NOT inflate pairedCount
     expect(summary.migrations.pairedCount).toBe(1);
-    expect(summary.migrations.cmsOnlyCount).toBe(2);
+    // Only cms-only-fail remains CMS-only now that ghost lp-1-8 is not hardcoded
+    expect(summary.migrations.cmsOnlyCount).toBe(1);
+  });
+
+  it("classifies EXPIRED cache as different cache state, excludes redirects from medians, tracks stale age, and parses live checkout inventory", async () => {
+    const now = Date.parse("2026-12-12T12:00:00.000Z");
+    const fresh = now - 60_000;
+    const expiredPair = evaluateMigrationPair({
+      wpUrl: "https://lp.tryzenith.ph/adv13/",
+      cmsUrl: "https://promo.tryzenith.ph/adv13/",
+      currentStage: "mapped",
+      nowMs: now,
+      wp: { verdict: "pass", ttfb_ms: 551, checked_ms: fresh, cache_status: "EXPIRED", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 0, finalUrl: "https://lp.tryzenith.ph/adv13/", checkoutLinks: [] },
+      cms: { verdict: "pass", ttfb_ms: 215, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 0, finalUrl: "https://promo.tryzenith.ph/adv13/", checkoutLinks: [] },
+    });
+    expect(expiredPair.speedComparable).toBe(false);
+    expect(expiredPair.speedNote).toContain("different cache states");
+
+    const cmsOnlyPair = evaluateMigrationPair({
+      wpUrl: "",
+      cmsUrl: "https://promo.tryzenith.ph/only/",
+      currentStage: "cms_only",
+      nowMs: now,
+      cms: { verdict: "pass", ttfb_ms: 150, checked_ms: fresh, cache_status: "HIT", tracking_ok: 1, broken_checkout_count: 0, checkout_links_count: 2, finalUrl: "https://promo.tryzenith.ph/only/", checkoutLinks: ["https://ck.tryzenith.ph/checkout-cream1"] },
+    });
+    expect(cmsOnlyPair.checkoutState).toBe("not_applicable");
+
+    const tel = parseProbeTelemetry(new Headers({
+      "cf-placement": "remote-HKG",
+      "cf-ray": "a68d9f7afab853ce-CGY",
+      "cf-apo-via": "tcache",
+      "x-zs-cache": "miss",
+      "age": "3200",
+      "cache-control": "public, max-age=60, must-revalidate",
+      "server-timing": "cfCacheStatus;desc=\"HIT\", cfEdge;dur=117,cfOrigin;dur=0",
+    }), 0);
+    expect(tel).toMatchObject({
+      cfPlacement: "remote-HKG",
+      cfRayColo: "CGY",
+      cfApoVia: "tcache",
+      zsCache: "miss",
+      cacheAgeSec: 3200,
+      cacheMaxAgeSec: 60,
+      cfEdgeMs: 117,
+      cfOriginMs: 0,
+      redirectHops: 0,
+    });
+
+    const inv = parseLiveCheckoutInventory({
+      pages: [
+        { "Page↕": "Night Cream /checkout-cream1-300off-ctrl · /checkout-cream1-300off", "Stage↕": "In a split test", "Orders · 7d↕": "862", _href: "http://app.amaregroup.ph/admin/brand/zenith/pages/workspace/314" },
+        { "Page↕": "Old Ended /checkout-old-ended", "Stage↕": "Switched off", "Orders · 7d↕": "0" },
+        { "Page↕": "Draft Deal /checkout-draft-deal", "Stage↕": "Draft", "Orders · 7d↕": "0" },
+      ],
+    });
+    expect(inv.livePaths.has("/checkout-cream1-300off")).toBe(true);
+    expect(inv.livePaths.has("/checkout-old-ended")).toBe(false);
+    expect(inv.livePaths.has("/checkout-draft-deal")).toBe(false);
+    expect(inv.livePaths.has("314")).toBe(false);
+    expect(inv.liveItems.map((i) => i.slug)).toEqual(["checkout-cream1-300off", "checkout-cream1-300off-ctrl"]);
+
+    const sync = makeSqliteD1("migrations");
+    const health = makeSqliteD1("migrations-watchdog");
+    openDbs.push(sync.sqlite, health.sqlite);
+    const env = { SYNC_DB: sync.db, HEALTH_DB: health.db } as unknown as WatchdogEnv;
+    const liveNow = Date.now();
+    const liveFresh = liveNow - 60_000;
+    health.sqlite.prepare("INSERT INTO targets(target_id,slug,source,url,kind,interval_s,updated_ms) VALUES('cms:a','a','cms','https://promo.tryzenith.ph/a/','landing_page',1800,?1),('cms:redir','redir','cms','https://promo.tryzenith.ph/redir/','landing_page',1800,?1),('ck:checkout-cream1','checkout-cream1','checkout','https://ck.tryzenith.ph/checkout-cream1','checkout_page',900,?1)").run(liveNow);
+    health.sqlite.prepare("INSERT INTO target_health(target_id,checked_ms,verdict,http_status,ttfb_ms,cache_status,summary_json) VALUES('cms:a',?1,'pass',200,150,'HIT',?2),('cms:redir',?1,'pass',200,999,'HIT',?3),('ck:checkout-cream1',?1,'pass',200,45,'',?4)").run(
+      liveFresh,
+      JSON.stringify({ finalUrl: "https://promo.tryzenith.ph/a/", telemetry: { cacheAgeSec: 3000, cacheMaxAgeSec: 60 } }),
+      JSON.stringify({ finalUrl: "https://promo.tryzenith.ph/a/" }),
+      JSON.stringify({ finalUrl: "https://ck.tryzenith.ph/checkout-cream1", telemetry: { checkoutApiStatus: 200, checkoutApiTtfbMs: 185 } }),
+    );
+    const sum = await buildSiteHealthSummary(env);
+    expect(sum.performance.cmsMedianTtfbMs).toBe(150);
+    expect(sum.performance.redirectedCount).toBe(1);
+    expect(sum.performance.cacheStaleCount).toBe(1);
+    expect(sum.performance.checkoutMedianShellTtfbMs).toBe(45);
+    expect(sum.performance.checkoutMedianApiTtfbMs).toBe(185);
   });
 });
 

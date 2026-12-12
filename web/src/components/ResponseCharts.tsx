@@ -29,7 +29,7 @@ export function ResponseTrend({ days }: { days: SpeedSample[] }) {
   const [cache, setCache] = React.useState("");
   const selected = caches.includes(cache) ? cache : caches[0];
   const samples = days.filter((d) => d.cache === selected);
-  const scale = Math.max(...samples.map((d) => d.medianMs));
+  const scale = Math.max(1, ...samples.map((d) => d.medianMs));
   const today = Date.now() + 8 * 3600000;
   if (!days.length) return <p className="text-sm">Waiting for a successful check that stayed on this page.</p>;
   return (

@@ -268,13 +268,14 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
             <div className="flex flex-col gap-3 border-b border-zinc-100 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h2 tabIndex={-1} ref={listTitle} className="scroll-mt-20 text-sm font-semibold text-zinc-950">Monitored pages ({filteredTargets.length} of {allTargets.length})</h2>
-                <p className="text-xs text-zinc-600">Search every monitored CMS and WordPress URL. Checking verifies live HTTP status, checkout buttons against Checkout inventory, and analytics script tags in page HTML.</p>
+                <p className="text-xs text-zinc-600">Search every monitored CMS, WordPress, and Checkout URL. Checking verifies live HTTP status, checkout API hydration, checkout links against live Checkout inventory, and analytics script tags in page HTML.</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <select className="h-9 max-w-full rounded-md border px-2 text-sm" aria-label="Website" value={site} onChange={e => { setSite(e.target.value); setPage(1); }}>
                   <option value="all">All websites</option>
                   <option value="cms">Zenith CMS</option>
                   <option value="wordpress">WordPress</option>
+                  <option value="checkout">Checkout</option>
                   <option value="campaign">Campaign pages</option>
                 </select>
                 <div className="relative w-full sm:w-64">
@@ -330,16 +331,30 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                         </div>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-600">
                           <span className="font-mono">HTTP {t.httpStatus || "pending"}</span>
-                          <span className="tabular-nums">{t.ttfbMs ? `${t.ttfbMs} ms server response` : "Not timed yet"}</span>
-                          {t.cacheStatus && <span>Cache: {t.cacheStatus}</span>}
-                          <span>
-                            {t.checkoutLinksCount > 0
-                              ? `${t.checkoutLinksCount} checkout URLs · ${t.inventoryChecked ? "Paths in inventory" : "Review needed"}`
-                              : "No checkout links in HTML"}
+                          <span className="tabular-nums">
+                            {t.kind === "checkout_page"
+                              ? t.telemetry?.checkoutApiTtfbMs
+                                ? `API ${t.telemetry.checkoutApiTtfbMs} ms · Shell ${t.ttfbMs} ms`
+                                : t.ttfbMs
+                                  ? `${t.ttfbMs} ms shell`
+                                  : "Not timed yet"
+                              : t.ttfbMs
+                                ? `${t.ttfbMs} ms server response`
+                                : "Not timed yet"}
                           </span>
+                          {t.cacheStatus && <span>Cache: {t.cacheStatus}</span>}
+                          {t.telemetry?.cfPlacement && <span>Placement: {t.telemetry.cfPlacement}</span>}
+                          {t.telemetry?.cfApoVia && <span>Edge: {t.telemetry.cfApoVia}</span>}
+                          {t.kind === "landing_page" && (
+                            <span>
+                              {t.checkoutLinksCount > 0
+                                ? `${t.checkoutLinksCount} checkout URLs · ${t.inventoryChecked ? "Paths in live inventory" : "Review needed"}`
+                                : "No checkout links in HTML"}
+                            </span>
+                          )}
                           <span>
                             {t.stale || !t.checkedPh ? "Waiting for check" : t.trackingEvidence === "not_applicable"
-                              ? "Service endpoint"
+                              ? t.kind === "checkout_page" ? "Checkout API checked" : "Service endpoint"
                               : t.trackingOk
                                 ? "Tracking markup present"
                                 : "No tracking script found"}
@@ -347,7 +362,7 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                           {!delayed && t.checkedLabel && <span title={t.checkedPh || ""}>Checked {t.checkedLabel}</span>}
                           {!delayed && t.stale && t.duePh && <span>Scheduled for {t.duePh}</span>}
                         </div>
-                        {t.kind==="landing_page" && t.checkedPh && <PageEvidence target={t.targetId} admin={data.user.role==="admin"}/>}
+                        {(t.kind==="landing_page" || t.kind==="checkout_page") && t.checkedPh && <PageEvidence target={t.targetId} admin={data.user.role==="admin"}/>}
                         {t.redirected && t.finalUrl && (
                           <p className="text-xs text-amber-800 break-all">Final destination: {t.finalUrl}</p>
                         )}

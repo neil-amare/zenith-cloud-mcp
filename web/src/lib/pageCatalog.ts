@@ -8,7 +8,10 @@ interface ItemBase {
   slowest: number;
 }
 export type CatalogItem = ItemBase &
-  ({ kind: "paired" | "cms_only"; pair: MigrationPairView } | { kind: "wp_only"; target: WatchdogTargetHealthView });
+  (
+    | { kind: "paired" | "cms_only"; pair: MigrationPairView }
+    | { kind: "wp_only" | "checkout"; target: WatchdogTargetHealthView }
+  );
 
 export function pageCatalog(health: SiteHealthSummary | null): CatalogItem[] {
   const targets = new Map(health?.targets.map((t) => [t.targetId, t]));
@@ -41,16 +44,27 @@ export function pageCatalog(health: SiteHealthSummary | null): CatalogItem[] {
     });
   }
   for (const target of targets.values()) {
-    if (target.source !== "wordpress" || target.kind !== "landing_page" || pairedSlugs.has(target.slug)) continue;
-    rows.push({
-      kind: "wp_only",
-      target,
-      slug: target.slug,
-      search: [target.slug, target.title, target.url, target.campaignSlug].join(" ").toLowerCase(),
-      campaign: Boolean(target.campaignSlug),
-      redirect: Boolean(target.redirected),
-      slowest: target.ttfbMs || 0,
-    });
+    if (target.source === "wordpress" && target.kind === "landing_page" && !pairedSlugs.has(target.slug)) {
+      rows.push({
+        kind: "wp_only",
+        target,
+        slug: target.slug,
+        search: [target.slug, target.title, target.url, target.campaignSlug].join(" ").toLowerCase(),
+        campaign: Boolean(target.campaignSlug),
+        redirect: Boolean(target.redirected),
+        slowest: target.ttfbMs || 0,
+      });
+    } else if (target.source === "checkout" && target.kind === "checkout_page") {
+      rows.push({
+        kind: "checkout",
+        target,
+        slug: target.slug,
+        search: [target.slug, target.title, target.url].join(" ").toLowerCase(),
+        campaign: false,
+        redirect: Boolean(target.redirected),
+        slowest: target.telemetry?.checkoutApiTtfbMs || target.ttfbMs || 0,
+      });
+    }
   }
   return rows;
 }
@@ -77,7 +91,7 @@ export function matchesCategory(item: CatalogItem, category: string) {
       return (
         item.kind === category ||
         speedGroup(item) === category ||
-        (item.kind !== "wp_only" && item.pair.stage === category)
+        ((item.kind === "paired" || item.kind === "cms_only") && item.pair.stage === category)
       );
   }
 }

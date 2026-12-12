@@ -53,6 +53,20 @@ export interface WatchdogIncidentView {
   resolvedPh?: string | null;
 }
 
+export interface ProbeTelemetry {
+  cfPlacement?: string | null;
+  cfRayColo?: string | null;
+  cfApoVia?: string | null;
+  zsCache?: string | null;
+  cacheAgeSec?: number | null;
+  cacheMaxAgeSec?: number | null;
+  cfEdgeMs?: number | null;
+  cfOriginMs?: number | null;
+  redirectHops?: number;
+  checkoutApiStatus?: number | null;
+  checkoutApiTtfbMs?: number | null;
+}
+
 export interface WatchdogTargetHealthView {
   targetId: string;
   source: string;
@@ -77,6 +91,7 @@ export interface WatchdogTargetHealthView {
   stale?: boolean;
   duePh?: string | null;
   inventoryChecked?: boolean;
+  telemetry?: ProbeTelemetry;
   checks: ProbeCheckItem[];
 }
 
@@ -104,6 +119,10 @@ export interface MigrationPairView {
   trackingParity: boolean;
   checkoutParity: boolean;
   notes: string;
+  cmsVerdict?: ProbeVerdict;
+  cmsHttpStatus?: number;
+  cmsPlacement?: string | null;
+  wpApoVia?: string | null;
   review?: ReviewRecord;
   reviewEligible?: boolean;
 }
@@ -128,13 +147,22 @@ export interface SiteHealthSummary {
   performance: {
     cmsMedianTtfbMs: number | null;
     wpMedianTtfbMs: number | null;
+    checkoutMedianShellTtfbMs?: number | null;
+    checkoutMedianApiTtfbMs?: number | null;
     pairedComparableCount: number;
     pairedCmsMeanMs: number | null;
     pairedWpMeanMs: number | null;
+    pairedCmsMedianMs?: number | null;
+    pairedWpMedianMs?: number | null;
     /** Unrounded ratio delta from exact paired totals: positive = CMS faster, negative = CMS slower (e.g. -306.2%). */
     pairedDeltaPct: number | null;
+    /** Median of per-pair deltas ((wp - cms) / wp * 100), resistant to bimodal WordPress edge hits. */
+    pairedMedianDeltaPct?: number | null;
+    wpFastClusterCount?: number;
+    wpSlowClusterCount?: number;
     cacheHitRatePct: number | null;
     cacheStaleCount: number;
+    cacheExpiredCount?: number;
     redirectedCount: number;
   };
   incidents: WatchdogIncidentView[];

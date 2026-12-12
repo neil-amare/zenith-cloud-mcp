@@ -30,12 +30,33 @@ const STAGE_LABELS: Record<
 export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
   const { health, delayed, refreshing, reload } = useSiteHealth(data.siteHealth);
   const [query, setQuery] = React.useState(() => new URLSearchParams(location.search).get("q") || "");
+  const [sweeping, setSweeping] = React.useState(false);
+
   const refresh = async () => {
     try {
       await reload(true);
-      toast.success("Refreshed speed and migration data");
+      toast.success("Reloaded latest stored checks");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not refresh");
+    }
+  };
+
+  const runLiveSweep = async () => {
+    setSweeping(true);
+    try {
+      const res = await fetch("/monitor/site-health/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as { result?: { checked?: number } };
+      await reload(true);
+      toast.success(`Probed ${body.result?.checked ?? 16} priority pages live`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not run live probe");
+    } finally {
+      setSweeping(false);
     }
   };
 
@@ -64,11 +85,12 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
     ["paired", "Paired pages"],
     ["cms_only", "CMS only"],
     ["wp_only", "WordPress only"],
+    ["checkout", "Checkout pages"],
   ];
   const categories = [
     ["all", "All results"],
     ["campaign", "Campaign pages"],
-    ["redirect", "Redirects"],
+    ["redirect", "Redirected in this view"],
     ...(migration
       ? [
           ["parity_failed", "Check differences"],
@@ -117,11 +139,8 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
   const current = Math.min(totalPages, page);
   const first = (current - 1) * size;
   const slice = filtered.slice(first, first + size);
-  const scale = Math.max(
-    0,
-    ...filtered.filter((item) => matchesCategory(item, "comparable")).map((item) => item.slowest),
-  );
   const comparable = rows.filter((item) => matchesCategory(item, "comparable"));
+  const scale = Math.max(0, ...comparable.map((item) => item.slowest));
   const wins = comparable.filter((item) => speedGroup(item) === "cms_faster").length;
   const losses = comparable.filter((item) => speedGroup(item) === "wp_faster").length;
   React.useEffect(() => {
@@ -169,16 +188,20 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                   {migration ? "Page speed" : "Migration review"}
                 </a>
               </Button>
-              <Button size="sm" disabled={refreshing} onClick={() => void refresh()}>
+              <Button size="sm" variant="outline" disabled={refreshing || sweeping} onClick={() => void refresh()}>
                 <RefreshCw className={cn("size-4", refreshing && "animate-spin")} />
-                Refresh
+                Reload stored
+              </Button>
+              <Button size="sm" disabled={sweeping || refreshing} onClick={() => void runLiveSweep()}>
+                <RefreshCw className={cn("size-4", sweeping && "animate-spin")} />
+                Probe live now
               </Button>
             </div>
           </div>
           <p className="max-w-prose text-sm text-zinc-700">
             {migration
               ? "Check the page, purchase options and tracking before you approve a switch. Each decision needs a reviewer and a reference."
-              : "These times measure how long the server takes to start responding. Lower is faster. Real visitor load times are unavailable."}
+              : "Server first-byte response time measured from a Cloudflare Worker, not a real Philippines visitor browser. WordPress APO hits can complete inside the same datacenter in 5 to 20 ms while CMS Worker routes can run in a remote placement. Lower is faster."}
           </p>
           {!health || delayed ? (
             <p role="alert">Updates delayed. Waiting for fresh website checks. Retrying automatically.</p>
@@ -191,10 +214,26 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                 >
                   <figure className="min-w-0 space-y-4">
                     <figcaption className="space-y-1">
-                      <h2 className="text-lg font-semibold">Average response across comparable pages</h2>
-                      <p className="text-sm text-zinc-700">{comparison}</p>
+                      <h2 className="text-lg font-semibold">Paired server TTFB across comparable pages</h2>
+                      <p className="text-sm text-zinc-700">
+                        {comparison} (pooled mean ratio across {comparable.length} pairs)
+                        {perf?.pairedCmsMedianMs != null && perf?.pairedWpMedianMs != null
+                          ? ` · Medians: CMS ${perf.pairedCmsMedianMs} ms, WordPress ${perf.pairedWpMedianMs} ms`
+                          : ""}
+                      </p>
                     </figcaption>
                     <ResponseBars cms={perf?.pairedCmsMeanMs} wp={perf?.pairedWpMeanMs} />
+                    {(perf?.wpFastClusterCount ?? 0) > 0 && (perf?.wpSlowClusterCount ?? 0) > 0 && (
+                      <p className="text-xs text-zinc-600">
+                        WordPress readings split into two clusters: {perf?.wpFastClusterCount} fast in-colo edge hits (&le;50 ms) and {perf?.wpSlowClusterCount} slower checks (&gt;50 ms). Treat large ratios as datacenter path differences, not full browser load speed.
+                      </p>
+                    )}
+                    {perf?.checkoutMedianApiTtfbMs != null && (
+                      <p className="text-xs text-zinc-700">
+                        Checkout median API hydration: {perf.checkoutMedianApiTtfbMs} ms
+                        {perf.checkoutMedianShellTtfbMs != null ? ` (HTML shell ${perf.checkoutMedianShellTtfbMs} ms)` : ""}
+                      </p>
+                    )}
                   </figure>
                   <div className="min-w-0 space-y-2 md:border-l md:pl-5">
                     <p className="text-sm font-semibold">
@@ -238,7 +277,7 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                 {health.generatedAtPh} ·{" "}
                 {migration
                   ? "Similar page names suggest a pair. Only a confirmed routing change counts as switched."
-                  : "Only fresh, passing checks within 10 minutes, with the same cache status and no redirect, count toward the means."}
+                  : `Paired checks count when both sides pass without redirecting, share the same cache label, are within their per-page freshness window (15 min to 4 hr), and were probed within 10 minutes of each other. Showing ${rows.length} rows across ${health.counts.totalTargets} monitored targets (${perf?.redirectedCount ?? 0} redirected across all targets).`}
               </p>
               <div className="rounded-xl border bg-white">
                 <div className="space-y-3 border-b p-4">
@@ -350,15 +389,23 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                 {totalPages > 1 && <div className="border-b">{pagination}</div>}
                 <ul className="divide-y">
                   {slice.map((item) => {
-                    if (item.kind === "wp_only") {
+                    if ("target" in item) {
                       const t = item.target;
+                      const isCheckout = item.kind === "checkout";
                       return (
                         <li key={t.targetId} className="space-y-2 break-words p-4 text-sm">
                           <a href={t.url} className="inline-flex min-h-8 items-center font-semibold underline">
                             {t.slug}
                           </a>
+                          {t.verdict !== "pass" && (
+                            <Badge variant={t.verdict === "fail" ? "destructive" : "warning"} className="ml-2">
+                              {t.verdict === "fail" ? `Failing (HTTP ${t.httpStatus || "err"})` : t.verdict}
+                            </Badge>
+                          )}
                           <p>
-                            WordPress only {migration ? "" : t.ttfbMs ? " · " + t.ttfbMs + " ms" : " · Waiting"}
+                            {isCheckout
+                              ? `Checkout · API ${t.telemetry?.checkoutApiTtfbMs ? t.telemetry.checkoutApiTtfbMs + " ms" : "pending"} (HTTP ${(t.telemetry?.checkoutApiStatus ?? t.httpStatus) || "pending"}) · Shell ${t.ttfbMs ? t.ttfbMs + " ms" : "pending"}`
+                              : `WordPress only${migration ? "" : t.ttfbMs ? " · " + t.ttfbMs + " ms" : " · Waiting"}`}
                             {t.redirected ? " · Redirected" : ""}
                             {t.stale ? " · Overdue" : ""}
                           </p>
@@ -377,6 +424,11 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                           ) : (
                             <Badge variant={p.speedComparable ? "secondary" : "outline"}>
                               {p.speedComparable ? "Comparable" : p.wpUrl ? "Excluded from comparison" : "CMS only"}
+                            </Badge>
+                          )}
+                          {!migration && !p.wpUrl && p.cmsVerdict && p.cmsVerdict !== "pass" && (
+                            <Badge variant={p.cmsVerdict === "fail" ? "destructive" : "warning"}>
+                              {p.cmsVerdict === "fail" ? `Failing (HTTP ${p.cmsHttpStatus || "err"})` : p.cmsVerdict}
                             </Badge>
                           )}
                           <div className="flex flex-wrap gap-3 text-sm sm:ml-auto">
@@ -455,6 +507,13 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
                               </p>
                             )}
                             {p.wpUrl && <p className="break-words text-xs text-zinc-600">{p.speedNote}</p>}
+                            {(p.cmsPlacement || p.wpApoVia) && (
+                              <p className="break-words text-xs text-zinc-500">
+                                {[p.cmsPlacement ? `CMS placement: ${p.cmsPlacement}` : "", p.wpApoVia ? `WP edge: ${p.wpApoVia}` : ""]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                            )}
                           </>
                         )}
                         <PageEvidence
