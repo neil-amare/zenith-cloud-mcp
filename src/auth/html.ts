@@ -79,7 +79,7 @@ function pageShell(title: string, data: PortalData, fallback = ""): Response {
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light">
   <title>${esc(title)}</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=2">
@@ -101,6 +101,8 @@ function pageShell(title: string, data: PortalData, fallback = ""): Response {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
     },
   });
 }
@@ -378,7 +380,7 @@ export function renderConnectionsPage(opts: {
     : "";
 
   const services: ServiceView[] = SERVICE_CATALOG.filter((c) => !c.personalOnly || opts.editingScope === "personal").map((c) => {
-    const v = byId.get(c.id);
+    const v = c.id === "amare_work_web" ? (byId.get("amare_work_web") || byId.get("amare_work_oauth")) : byId.get(c.id);
     const state: ServiceView["state"] =
       !v || !v.connected ? "missing" : v.scope === "workspace" && opts.editingScope === "personal" ? "shared" : "connected";
 

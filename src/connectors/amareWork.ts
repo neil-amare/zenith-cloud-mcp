@@ -727,6 +727,8 @@ export class AmareWorkConnector {
         let beforeSeq: number | undefined;
         const threadRootsToFetch: string[] = [];
         const seenInConv = new Set<string>();
+        let reachedEndOfWindow = false;
+        let threadFetchTruncated = false;
         for (let page = 0; page < 4; page++) {
           const qs = beforeSeq !== undefined ? `?before=${encodeURIComponent(String(beforeSeq))}` : "";
           const postsRaw = (await this.callWebApi(`/api/messages/conversations/${encodeURIComponent(conv.id)}/posts${qs}`)) as {
@@ -734,7 +736,10 @@ export class AmareWorkConnector {
             hasMore?: boolean;
           };
           const posts = Array.isArray(postsRaw?.posts) ? postsRaw.posts : [];
-          if (posts.length === 0) break;
+          if (posts.length === 0) {
+            reachedEndOfWindow = true;
+            break;
+          }
           let minSeq = Number.POSITIVE_INFINITY;
           let oldestMs = Number.POSITIVE_INFINITY;
           for (const p of posts) {
@@ -746,15 +751,23 @@ export class AmareWorkConnector {
             const tsMs = p.createdAt ? Date.parse(normalizeIsoUtc(String(p.createdAt)) || "") : 0;
             if (tsMs > 0 && tsMs < oldestMs) oldestMs = tsMs;
             const replyCount = Number(p.replyCount || p.repliesCount || (p.thread as { replyCount?: number } | undefined)?.replyCount || 0);
-            if (replyCount > 0 && id && threadRootsToFetch.length < 10) {
-              threadRootsToFetch.push(id);
+            if (replyCount > 0 && id) {
+              if (threadRootsToFetch.length < 15) threadRootsToFetch.push(id);
+              else threadFetchTruncated = true;
             }
           }
-          if (!Number.isFinite(minSeq) || minSeq === beforeSeq || (oldestMs < safeCutoffMs && page >= 0)) break;
-          if (postsRaw?.hasMore === false) break;
+          if (!Number.isFinite(minSeq) || minSeq === beforeSeq || (oldestMs < safeCutoffMs && page >= 0)) {
+            reachedEndOfWindow = true;
+            break;
+          }
+          if (postsRaw?.hasMore === false) {
+            reachedEndOfWindow = true;
+            break;
+          }
           beforeSeq = minSeq;
         }
         // Fetch thread replies for active threads (AW-13)
+        let convThreadFailed = false;
         for (const rootId of threadRootsToFetch) {
           try {
             const tRaw = (await this.callWebApi(`/api/messages/posts/${encodeURIComponent(rootId)}/thread`)) as {
@@ -767,11 +780,12 @@ export class AmareWorkConnector {
               absorbPost(conv, r, rootId);
             }
           } catch (e) {
+            convThreadFailed = true;
             convErrors.push({ convId: conv.id, name: `${conv.name} (thread ${rootId})`, error: e instanceof Error ? e.message : String(e) });
           }
         }
-        // Soft-delete posts in the recent 48h window that disappeared from a clean conversation fetch (AW-15)
-        if (seenInConv.size > 0) {
+        // Only soft-delete missing posts when we reached the end of the 48h window with zero thread truncation/errors
+        if (seenInConv.size > 0 && reachedEndOfWindow && !threadFetchTruncated && !convThreadFailed) {
           const recentIso = new Date(Date.now() - 48 * 3600_000).toISOString();
           const storedRecent = await this.db
             .prepare("SELECT id FROM amare_posts WHERE owner_user_id = ?1 AND conv_id = ?2 AND COALESCE(deleted, 0) = 0 AND created_at >= ?3")
@@ -782,8 +796,9 @@ export class AmareWorkConnector {
           if (missing.length > 0) {
             const delStmts: D1PreparedStatement[] = [];
             for (const mid of missing) {
-              delStmts.push(this.db.prepare("UPDATE amare_posts SET deleted = 1 WHERE id = ?1").bind(mid));
-              delStmts.push(this.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`amare:${mid}`));
+              delStmts.push(this.db.prepare("UPDATE amare_posts SET deleted = 1 WHERE owner_user_id = ?1 AND id = ?2").bind(this.userId, mid));
+              delStmts.push(this.db.prepare("DELETE FROM search_docs WHERE doc_key IN (?1, ?2)").bind(`amare:${this.userId}:${mid}`, `amare:${mid}`));
+              delStmts.push(this.db.prepare("DELETE FROM search_fts WHERE doc_key IN (?1, ?2)").bind(`amare:${this.userId}:${mid}`, `amare:${mid}`));
             }
             for (let i = 0; i < delStmts.length; i += 60) {
               await this.db.batch(delStmts.slice(i, i + 60)).catch(() => {});
@@ -802,7 +817,7 @@ export class AmareWorkConnector {
           .prepare(
             `INSERT INTO amare_posts (id, conv_id, conv_name, author_name, body, created_at, thread_root_id, links_json, captured_at, owner_user_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET body = excluded.body, conv_name = excluded.conv_name, links_json = excluded.links_json, deleted = 0, captured_at = excluded.captured_at`,
+             ON CONFLICT(owner_user_id, id) DO UPDATE SET body = excluded.body, conv_name = excluded.conv_name, links_json = excluded.links_json, deleted = 0, captured_at = excluded.captured_at`,
           )
           .bind(p.id, p.convId, p.convName, p.authorName, p.body, p.createdAt, p.threadRootId, JSON.stringify(p.links), now, this.userId),
       );

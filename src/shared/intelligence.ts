@@ -365,7 +365,7 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     db.prepare("SELECT id, COALESCE(NULLIF(display_name, ''), name) as name FROM pumble_people").all<{ id: string; name: string }>(),
     db
       .prepare(
-        "SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id WHERE m.deleted = 0 AND c.kind NOT IN ('direct', 'self') AND COALESCE(c.is_private, 0) = 0 ORDER BY m.ts DESC LIMIT 2000",
+        "SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id WHERE m.deleted = 0 AND c.kind NOT IN ('direct', 'self') AND NOT EXISTS (SELECT 1 FROM shared_channel_policies p WHERE p.source = 'pumble' AND p.channel_id = c.id AND p.allowed = 0) ORDER BY m.ts DESC LIMIT 2000",
       )
       .all<{ id: string; ch: string; author: string; text: string; ts: number }>(),
     db
@@ -374,7 +374,9 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
       )
       .all<{ id: string; board: string; name: string; creator: string; updated_at: string; search_text: string }>(),
     db
-      .prepare("SELECT id, item_id, item_name, author_name, body, created_at FROM monday_updates ORDER BY created_at DESC LIMIT 500")
+      .prepare(
+        "SELECT u.id, u.item_id, u.item_name, u.author_name, u.body, u.created_at FROM monday_updates u LEFT JOIN monday_boards b ON b.id = u.board_id WHERE LOWER(COALESCE(b.kind, '')) != 'private' ORDER BY u.created_at DESC LIMIT 500",
+      )
       .all<{ id: string; item_id: string; item_name: string; author_name: string; body: string; created_at: string }>(),
     db
       .prepare("SELECT id, owner_user_id, conv_id, conv_name, author_name, body, created_at FROM amare_posts WHERE COALESCE(deleted, 0) = 0 ORDER BY created_at DESC LIMIT 2000")
@@ -721,8 +723,10 @@ export function diffWordPressPages(
     else if (old.modified !== p.modified || normTitle(old.title) !== normTitle(p.title) || old.status !== p.status) modified.push(p);
   }
   const curIds = new Set(cur.map((p) => String(p.id ?? p.slug ?? "")));
-  const removedCount = prev.filter((p) => !curIds.has(String(p.id ?? p.slug ?? ""))).length;
-  return { added: added.slice(0, 20), modified: modified.slice(0, 20), addedTotal: added.length, modifiedTotal: modified.length, removedCount };
+  const removedIds = prev
+    .map((p) => String(p.id ?? p.slug ?? ""))
+    .filter((id) => Boolean(id) && !curIds.has(id));
+  return { added, modified, addedTotal: added.length, modifiedTotal: modified.length, removedCount: removedIds.length, removedIds };
 }
 
 export function extractAskCandidates(items: Array<{ id: string; source: string; ref: string; author: string; text: string; ts: string }>) {

@@ -421,6 +421,7 @@ export class KlaviyoConnector {
       emailCampaignsCount: emailCampaigns.count,
       smsCampaignsCount: smsCampaigns.count,
       newestAt,
+      allCampaigns: sortedCampaigns,
       recentCampaigns: sortedCampaigns.slice(0, 50),
       flows: flows.flows,
     };

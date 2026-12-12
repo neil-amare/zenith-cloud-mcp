@@ -30,20 +30,26 @@ export const MONITOR_CATEGORIES: readonly MonitorCategoryMeta[] = [
 
 export function categorizeItem(text: string, source: string, container = ""): MonitorCategory {
   const hay = `${source} ${container} ${text}`.toLowerCase();
-  if (source === "checkout" || /\b(checkout|split test|offer|upsell|bump|price|pricing|cart|order|cod)\b/.test(hay)) {
-    return "checkout";
-  }
-  if (source === "klaviyo" || /\b(klaviyo|email flow|newsletter|campaign email|sms flow|segment|deliverability)\b/.test(hay)) {
-    return "email_klaviyo";
-  }
-  if (/\b(12\.12|1212|payday|christmas|sale|promo|campaign|launch|countdown|flip|switch|black friday|bundle)\b/.test(hay)) {
-    return "campaigns";
-  }
-  if (source === "cms" || source === "wordpress" || /\b(lp-|landing page|wordpress|wp-admin|emdash|cms|funnel|blog|hero|copy|creative|page)\b/.test(hay)) {
+  if (source === "checkout") return "checkout";
+  if (source === "klaviyo") return "email_klaviyo";
+  if (source === "cms" || source === "wordpress") {
+    if (/\b(12\.12|1212|payday|christmas|sale|campaign|promo|black friday)\b/.test(hay)) return "campaigns";
     return "landing_pages";
   }
-  if (/\b(refactor|pr #|pull request|deploy|worker|staging|ci|github|bug|fix|mcp|cloudflare|d1|oauth|token|migration|cutover|engr-)\b/.test(hay)) {
+  if (/\b(refactor|pr #|pull request|deploy|worker|staging|ci\b|github|mcp|cloudflare|d1|oauth|migration|cutover|engr-)\b/.test(hay)) {
     return "engineering";
+  }
+  if (/\b(checkout|split test|upsell|order bump|pricing test|cart|cod order)\b/.test(hay)) {
+    return "checkout";
+  }
+  if (/\b(klaviyo|email flow|newsletter|campaign email|sms flow|deliverability)\b/.test(hay)) {
+    return "email_klaviyo";
+  }
+  if (/\b(12\.12|1212|payday|christmas|sale switch|sale flip|campaign|launch|countdown|black friday|big pack)\b/.test(hay)) {
+    return "campaigns";
+  }
+  if (/\b(lp-|landing page|wordpress|wp-admin|emdash|cms|funnel|blog|hero section)\b/.test(hay)) {
+    return "landing_pages";
   }
   return "team_ops";
 }
@@ -117,14 +123,42 @@ export interface MonitorCampaignView {
   slug: string;
   status: string;
   landingPage: string | null;
+  startAtIso: string | null;
+  endAtIso: string | null;
   endsAt: string | null;
   kind: "active" | "draft_in_window";
+}
+
+export interface MonitorCalendarItem {
+  id: string;
+  dateKey: string;
+  kind: "task" | "campaign_end" | "campaign_start" | "ask";
+  title: string;
+  subtitle: string;
+  status: string;
+  owner: string;
+  category: MonitorCategory;
+  overdue: boolean;
+}
+
+export interface MonitorDayActivity {
+  dateKey: string;
+  label: string;
+  count: number;
+}
+
+export interface MonitorOwnerLoad {
+  owner: string;
+  tasks: number;
+  ready: number;
+  inProgress: number;
 }
 
 export interface MonitorSplitView {
   name: string;
   status: string;
   leader: string;
+  leaderChanged: boolean;
   day: string;
   visitors: number;
   orders: number;
@@ -142,6 +176,8 @@ export interface MonitorSnapshot {
     openAsks: number;
     answeredAsks: number;
     activeTasks: number;
+    overdueItems: number;
+    unassignedTasks: number;
     eventsInWindow: number;
     eventsShown: number;
     activeCampaigns: number;
@@ -156,6 +192,9 @@ export interface MonitorSnapshot {
   events: MonitorEventView[];
   campaigns: MonitorCampaignView[];
   splits: MonitorSplitView[];
+  calendarItems: MonitorCalendarItem[];
+  activityByDay: MonitorDayActivity[];
+  ownerWorkload: MonitorOwnerLoad[];
   stats: {
     cmsPages: number;
     cmsPublished: number;
@@ -192,6 +231,7 @@ function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardCo
   const statusIds: string[] = [];
   const peopleIds: string[] = [];
   const dateIds: string[] = [];
+  const fallbackDateIds: string[] = [];
   for (const c of cols) {
     const id = String(c?.id || "");
     const type = String(c?.type || "").toLowerCase();
@@ -201,11 +241,13 @@ function parseBoardColumnSchema(columnsJson: string | null | undefined): BoardCo
       statusIds.push(id);
     } else if (type === "people" || type === "multiple_person" || title.includes("owner") || title.includes("assign") || title.includes("person")) {
       peopleIds.push(id);
-    } else if (type === "date" || title.includes("due") || title.includes("date")) {
+    } else if (title.includes("due") || title.includes("deadline") || title.includes("launch") || title.includes("target")) {
       dateIds.push(id);
+    } else if (type === "date" && !title.includes("created") && !title.includes("updated")) {
+      fallbackDateIds.push(id);
     }
   }
-  return { statusIds, peopleIds, dateIds };
+  return { statusIds, peopleIds, dateIds: [...dateIds, ...fallbackDateIds] };
 }
 
 function extractMondayFields(
@@ -270,6 +312,7 @@ export async function buildMonitorSnapshot(
     klavSnap,
     chkDiff,
     wpDiff,
+    dailyFeedRes,
   ] = await Promise.all([
     listAllSyncStates(db).catch(() => []),
     db
@@ -377,6 +420,16 @@ export async function buildMonitorSnapshot(
     getSourceSnapshot<Record<string, unknown>>(db, "klaviyo_summary").catch(() => null),
     getSourceSnapshot<Record<string, unknown>>(db, "checkout_diff").catch(() => null),
     getSourceSnapshot<Record<string, unknown>>(db, "wordpress_diff").catch(() => null),
+    db
+      .prepare(
+        `SELECT date(datetime(substr(ts, 1, 19), '+8 hours')) as manila_day, COUNT(*) as c
+         FROM change_feed
+         WHERE owner_user_id IN (?1, ?2) AND ts >= ?3
+         GROUP BY manila_day`,
+      )
+      .bind(actorUserId, WORKSPACE_USER_ID, new Date(nowMs - 7 * 86400_000).toISOString())
+      .all<{ manila_day: string; c: number }>()
+      .catch(() => ({ results: [] as Array<{ manila_day: string; c: number }> })),
   ]);
 
   const boardSchemas = new Map<string, BoardColumnSchema>();
@@ -485,7 +538,7 @@ export async function buildMonitorSnapshot(
   });
 
   const cmsPayload = (cmsSnap?.payload || {}) as {
-    activeCampaigns?: Array<{ slug?: string; status?: string; landingPage?: string | null; endAt?: string | null; endsAtLabel?: string | null }>;
+    activeCampaigns?: Array<{ slug?: string; status?: string; landingPage?: string | null; startAt?: string | null; endAt?: string | null; endsAtLabel?: string | null }>;
     draftCampaignsInWindow?: Array<{ slug?: string; status?: string; landingPage?: string | null }>;
     landingPagesCount?: number;
     publishedLandingPages?: number;
@@ -496,6 +549,8 @@ export async function buildMonitorSnapshot(
       slug: String(c.slug || ""),
       status: String(c.status || "published"),
       landingPage: c.landingPage || null,
+      startAtIso: c.startAt || null,
+      endAtIso: c.endAt || null,
       endsAt: c.endsAtLabel || (c.endAt ? formatPhTime(c.endAt) : null),
       kind: "active" as const,
     })),
@@ -503,13 +558,15 @@ export async function buildMonitorSnapshot(
       slug: String(c.slug || ""),
       status: String(c.status || "draft"),
       landingPage: c.landingPage || null,
+      startAtIso: null,
+      endAtIso: null,
       endsAt: null,
       kind: "draft_in_window" as const,
     })),
   ].filter((c) => Boolean(c.slug));
 
   const chkPayload = (chkDiff?.payload || {}) as {
-    splitDeltas?: Array<{ name: string; status: string; leader: string; day: string; visitors: number; orders: number; ordersDelta?: number }>;
+    splitDeltas?: Array<{ name: string; status: string; leader: string; leaderChanged?: boolean; day: string; visitors: number; orders: number; ordersDelta?: number }>;
     changedPagesCount?: number;
     changedOffersCount?: number;
   };
@@ -517,6 +574,7 @@ export async function buildMonitorSnapshot(
     name: s.name,
     status: s.status,
     leader: s.leader,
+    leaderChanged: Boolean(s.leaderChanged),
     day: s.day,
     visitors: Number(s.visitors || 0),
     orders: Number(s.orders || 0),
@@ -584,6 +642,113 @@ export async function buildMonitorSnapshot(
 
   const healthySources = sources.filter((s) => s.status === "complete").length;
 
+  // Build unified calendar items (Monday due dates, campaign windows, ask due dates)
+  const calendarItems: MonitorCalendarItem[] = [];
+  const todayDateKey = formatPhDateStamp(nowMs);
+  const isoToDateKey = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
+    const trimmed = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) return null;
+    return formatPhDateStamp(parsed);
+  };
+  for (const t of tasks) {
+    const dk = isoToDateKey(t.dueDate);
+    if (!dk) continue;
+    const isDone = /^\s*(done|published|live|complete|completed)\b/i.test(t.status);
+    calendarItems.push({
+      id: `task:${t.id}`,
+      dateKey: dk,
+      kind: "task",
+      title: t.name,
+      subtitle: `${t.boardName} · ${t.groupTitle}`,
+      status: t.status,
+      owner: t.owner,
+      category: t.category,
+      overdue: dk < todayDateKey && !isDone,
+    });
+  }
+  for (const c of campaigns) {
+    const endDk = isoToDateKey(c.endAtIso);
+    if (endDk) {
+      calendarItems.push({
+        id: `camp-end:${c.slug}`,
+        dateKey: endDk,
+        kind: "campaign_end",
+        title: `Campaign ends: ${c.slug}`,
+        subtitle: c.landingPage ? `Landing page: ${c.landingPage}` : "Zenith CMS",
+        status: c.kind === "active" ? "Running" : "Draft",
+        owner: "Zenith CMS",
+        category: "campaigns",
+        overdue: false,
+      });
+    }
+    const startDk = isoToDateKey(c.startAtIso);
+    if (startDk && startDk !== endDk) {
+      calendarItems.push({
+        id: `camp-start:${c.slug}`,
+        dateKey: startDk,
+        kind: "campaign_start",
+        title: `Campaign starts: ${c.slug}`,
+        subtitle: c.landingPage ? `Landing page: ${c.landingPage}` : "Zenith CMS",
+        status: c.kind === "active" ? "Running" : "Draft",
+        owner: "Zenith CMS",
+        category: "campaigns",
+        overdue: false,
+      });
+    }
+  }
+  for (const a of openAsks) {
+    const dk = isoToDateKey(a.dueDate);
+    if (!dk) continue;
+    calendarItems.push({
+      id: `ask:${a.id}`,
+      dateKey: dk,
+      kind: "ask",
+      title: a.text.slice(0, 100),
+      subtitle: `${a.source} · ${a.container}`,
+      status: "Open ask",
+      owner: a.owner,
+      category: a.category,
+      overdue: dk < todayDateKey,
+    });
+  }
+  calendarItems.sort((a, b) => a.dateKey.localeCompare(b.dateKey) || a.title.localeCompare(b.title));
+
+  // Build 7-day activity histogram (Manila dates)
+  const dayCounts = new Map<string, number>();
+  const dayOrder: MonitorDayActivity[] = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const dMs = nowMs - offset * 86400_000;
+    const dk = formatPhDateStamp(dMs);
+    const label = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric" }).format(new Date(dMs));
+    dayCounts.set(dk, 0);
+    dayOrder.push({ dateKey: dk, label, count: 0 });
+  }
+  for (const row of dailyFeedRes.results || []) {
+    if (row.manila_day && dayCounts.has(row.manila_day)) {
+      dayCounts.set(row.manila_day, Number(row.c || 0));
+    }
+  }
+  const activityByDay = dayOrder.map((d) => ({ ...d, count: dayCounts.get(d.dateKey) || 0 }));
+
+  // Build owner workload breakdown across active Monday tasks
+  const ownerMap = new Map<string, MonitorOwnerLoad>();
+  let unassignedTasks = 0;
+  for (const t of tasks) {
+    const key = t.owner || "Unassigned";
+    if (key === "Unassigned") unassignedTasks++;
+    const cur = ownerMap.get(key) || { owner: key, tasks: 0, ready: 0, inProgress: 0 };
+    cur.tasks++;
+    const notReady = /\b(not|un|pending|waiting)\s+(ready|published|live|done)\b/i.test(t.status);
+    if (!notReady && /\b(ready|published|done|live|complete|completed)\b/i.test(t.status)) cur.ready++;
+    else cur.inProgress++;
+    ownerMap.set(key, cur);
+  }
+  const ownerWorkload = [...ownerMap.values()].sort((a, b) => b.tasks - a.tasks).slice(0, 6);
+  const overdueItems = calendarItems.filter((c) => c.overdue).length;
+
   return {
     generatedAt: new Date(nowMs).toISOString(),
     generatedAtPh: formatPhTime(nowMs) || "",
@@ -595,6 +760,8 @@ export async function buildMonitorSnapshot(
       openAsks: Number(openAsksTotalRes?.c ?? openAsks.length),
       answeredAsks: Number(answeredAsksTotalRes?.c ?? answeredAsks.length),
       activeTasks: Number(mondayTotalRes?.c ?? tasks.length),
+      overdueItems,
+      unassignedTasks,
       eventsInWindow: Number(feedTotalRes?.c ?? events.length),
       eventsShown: events.length,
       activeCampaigns: campaigns.filter((c) => c.kind === "active").length,
@@ -609,6 +776,9 @@ export async function buildMonitorSnapshot(
     events,
     campaigns,
     splits,
+    calendarItems,
+    activityByDay,
+    ownerWorkload,
     stats: {
       cmsPages: Number(cmsPayload.landingPagesCount || 0),
       cmsPublished: Number(cmsPayload.publishedLandingPages || 0),

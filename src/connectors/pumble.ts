@@ -1,5 +1,5 @@
 import { humanHeaders, humanPause } from "../shared/human.js";
-import { normalizeIsoUtc, resolvePumbleMentions, upsertFtsDocs } from "../shared/intelligence.js";
+import { deleteFtsDocKeys, normalizeIsoUtc, resolvePumbleMentions, upsertFtsDocs } from "../shared/intelligence.js";
 import { extractLinks, scrubSecrets } from "../shared/redaction.js";
 import { assertSameOriginPath } from "../shared/urlGuard.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
@@ -480,10 +480,7 @@ export class PumbleConnector {
       try {
         const deletedIds = (clean.messages || []).filter((m) => m.id && m.deleted).map((m) => String(m.id));
         if (deletedIds.length > 0) {
-          const delStmts = deletedIds.map((id) => this.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`pumble:${id}`));
-          for (let i = 0; i < delStmts.length; i += 60) {
-            await this.db.batch(delStmts.slice(i, i + 60));
-          }
+          await deleteFtsDocKeys(this.db, deletedIds.map((id) => `pumble:${id}`)).catch(() => {});
         }
         const ppl = await this.getPeopleMap();
         const chMap = new Map((clean.channels || []).map((c) => [String(c.id), String(c.name || c.id)]));
@@ -613,10 +610,21 @@ export class PumbleConnector {
     }
 
     const rawChannels = [...channelMap.values()];
-    // Shared workspace sync only indexes public team channels (never 1:1 DMs, self-notes, or private channels)
+    // Load admin channel policies so shared sync never indexes 1:1 DMs or self-notes,
+    // and respects explicit per-channel deny/allow overrides for private team channels.
+    const policyRows = await this.db
+      .prepare("SELECT channel_id, allowed FROM shared_channel_policies WHERE source = 'pumble'")
+      .all<{ channel_id: string; allowed: number }>()
+      .catch(() => ({ results: [] as Array<{ channel_id: string; allowed: number }> }));
+    const policyMap = new Map(policyRows.results.map((r) => [r.channel_id, r.allowed === 1]));
     const channels = (
       this.userId === WORKSPACE_USER_ID
-        ? rawChannels.filter((ch) => ch.kind !== "direct" && ch.kind !== "self" && !ch.isPrivate)
+        ? rawChannels.filter((ch) => {
+            if (ch.kind === "direct" || ch.kind === "self") return false;
+            const explicit = policyMap.get(ch.id);
+            if (explicit !== undefined) return explicit;
+            return true;
+          })
         : rawChannels
     ).sort((a, b) => b.remoteLastMsgTs - a.remoteLastMsgTs);
     if (channels.length === 0) {
@@ -711,14 +719,15 @@ export class PumbleConnector {
 
     const maxPagesPerChannel = 6;
     for (const ch of wanted) {
-      // Only trust recorded complete per-channel watermarks (never MAX(ts) from a truncated first run)
-      const prevComplete = prevCompleteWatermarks[ch.id] ?? 0;
+      // Only trust recorded complete per-channel watermarks when stored messages actually exist for this channel
+      const storedMaxTs = existingChannelMaxTs.get(ch.id) || 0;
+      const prevComplete = storedMaxTs > 0 ? (prevCompleteWatermarks[ch.id] ?? 0) : 0;
       const prevWatermark = prevComplete;
       // Skip already-caught-up channels whose remote last message timestamp is not newer than our completed watermark
       if (prevComplete > 0 && ch.remoteLastMsgTs > 0 && ch.remoteLastMsgTs <= prevComplete) {
         channelWatermarks[ch.id] = {
           name: ch.name,
-          newestTs: Math.max(prevComplete, existingChannelMaxTs.get(ch.id) || 0),
+          newestTs: Math.max(prevComplete, storedMaxTs),
           remoteLastMsgTs: ch.remoteLastMsgTs,
           fetched: 0,
           pages: 0,
@@ -729,11 +738,12 @@ export class PumbleConnector {
       }
       // Re-read a 15-minute overlap before the channel watermark so late-indexed or edited messages aren't missed
       const overlapWatermark = prevWatermark > 15 * 60_000 ? prevWatermark - 15 * 60_000 : 0;
-      let chNewest = existingChannelMaxTs.get(ch.id) || prevWatermark;
+      let chNewest = storedMaxTs;
       let fetched = 0;
       let pages = 0;
       let threadsFetched = 0;
       let reachedWatermarkOrEnd = false;
+      let chHadError = false;
       const threadsToFetch: Array<{ rootId: string; lastReplyAt: number }> = [];
 
       if (subrequests >= maxSubrequests) {
@@ -837,18 +847,22 @@ export class PumbleConnector {
           } catch (e) {
             anyPartial = true;
             reachedWatermarkOrEnd = false;
+            chHadError = true;
             channelErrors.push({ channelId: ch.id, name: ch.name, error: `thread ${t.rootId}: ${e instanceof Error ? e.message : String(e)}` });
           }
         }
       } catch (e) {
         anyPartial = true;
+        chHadError = true;
         channelErrors.push({ channelId: ch.id, name: ch.name, error: e instanceof Error ? e.message : String(e) });
       }
 
-      // On initial backfill of deep historical channels (>300 older messages), treat the channel as caught up
-      // once we have paged 6 pages (300 newest msgs) AND reached the remote newest timestamp with 0 errors.
-      const initialBackfillCaughtUp = prevComplete === 0 && pages >= maxPagesPerChannel && chNewest >= ch.remoteLastMsgTs;
-      const chComplete = (reachedWatermarkOrEnd || initialBackfillCaughtUp) && (ch.remoteLastMsgTs === 0 || chNewest >= ch.remoteLastMsgTs);
+      const initialBackfillCaughtUp =
+        prevComplete === 0 && !chHadError && pages >= maxPagesPerChannel && fetched > 0 && chNewest >= ch.remoteLastMsgTs;
+      const chComplete =
+        !chHadError &&
+        (reachedWatermarkOrEnd || initialBackfillCaughtUp) &&
+        (ch.remoteLastMsgTs === 0 || chNewest >= ch.remoteLastMsgTs);
       if (!chComplete) {
         anyPartial = true;
       }
@@ -1107,7 +1121,7 @@ export class PumbleConnector {
     const cap = Math.min(Math.max(limit, 1), 300);
     const visibilityClause =
       this.userId === WORKSPACE_USER_ID
-        ? "AND c.kind NOT IN ('direct', 'self') AND COALESCE(c.is_private, 0) = 0"
+        ? "AND c.kind NOT IN ('direct', 'self') AND NOT EXISTS (SELECT 1 FROM shared_channel_policies p WHERE p.source = 'pumble' AND p.channel_id = c.id AND p.allowed = 0)"
         : "";
     const [rows, ppl] = await Promise.all([
       this.db

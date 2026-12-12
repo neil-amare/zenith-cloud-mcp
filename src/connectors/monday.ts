@@ -534,8 +534,18 @@ export class MondayConnector {
     }
     let leftBoards: Array<Record<string, unknown>> = [];
     if (cred.data.apiToken) {
-      const bRes = await this.graphql("query { boards(limit: 50, state: active) { id name state board_kind workspace_id } }");
-      leftBoards = ((bRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards || []).filter((b) => b.id);
+      const seenBoardIds = new Set<string>();
+      for (let bp = 1; bp <= 5; bp++) {
+        const bRes = await this.graphql(`query ($page: Int!) { boards(limit: 50, page: $page, state: active) { id name state board_kind workspace_id } }`, { page: bp });
+        const pageBoards = ((bRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards || []).filter((b) => b.id);
+        for (const b of pageBoards) {
+          const id = String(b.id);
+          if (seenBoardIds.has(id)) continue;
+          seenBoardIds.add(id);
+          leftBoards.push(b);
+        }
+        if (pageBoards.length < 50) break;
+      }
     } else {
       const init = await this.webRequest("/leftpane/initial_entities");
       leftBoards = ((init.data as { boards?: Array<Record<string, unknown>> } | null)?.boards || []).filter((b) => b.id && !b.deleted);
@@ -685,11 +695,11 @@ export class MondayConnector {
               const delStmts: D1PreparedStatement[] = [];
               for (const id of removedIds) {
                 delStmts.push(this.db.prepare("UPDATE monday_items SET deleted = 1 WHERE id = ?1").bind(id));
-                delStmts.push(this.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`monday:${id}`));
               }
               for (let i = 0; i < delStmts.length; i += 60) {
                 await this.db.batch(delStmts.slice(i, i + 60));
               }
+              await deleteFtsDocKeys(this.db, removedIds.map((id) => `monday:${id}`)).catch(() => {});
             }
           }
         }
@@ -893,7 +903,7 @@ export class MondayConnector {
           `query ($ids: [ID!]) {
             items(ids: $ids) {
               id name board { id }
-              updates(limit: 10) {
+              updates(limit: 25) {
                 id text_body body created_at creator { name }
                 replies { id text_body body created_at creator { name } }
               }
@@ -948,12 +958,14 @@ export class MondayConnector {
           .bind(u.id, u.itemId, u.itemName, u.boardId, u.authorName, u.body, u.createdAt, now),
       );
     }
-    // Reconcile deleted comments on polled items when batch succeeded without errors (M24)
+    // Reconcile deleted comments only on items whose updates did not hit the per-item limit of 25
     if (errors.length === 0 && items.length > 0) {
       const seenUpdateIds = new Set(saved.map((u) => u.id));
       for (const it of items) {
         const iid = String(it.id || "");
         if (!iid) continue;
+        const rawUpds = Array.isArray(it.updates) ? it.updates : [];
+        if (rawUpds.length >= 25) continue;
         const existingUpds = await this.db
           .prepare("SELECT id FROM monday_updates WHERE item_id = ?1")
           .bind(iid)
@@ -962,6 +974,7 @@ export class MondayConnector {
         for (const row of existingUpds.results) {
           if (!seenUpdateIds.has(row.id)) {
             stmts.push(this.db.prepare("DELETE FROM monday_updates WHERE id = ?1").bind(row.id));
+            stmts.push(this.db.prepare("DELETE FROM search_docs WHERE doc_key = ?1").bind(`monday_update:${row.id}`));
             stmts.push(this.db.prepare("DELETE FROM search_fts WHERE doc_key = ?1").bind(`monday_update:${row.id}`));
           }
         }

@@ -4,7 +4,7 @@ import {
   type AuthRequest,
 } from "@cloudflare/workers-oauth-provider";
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { hmacSign, hmacVerify, pkceChallenge, randomToken, timingSafeEqual } from "../shared/crypto.js";
+import { decryptJson, encryptJson, hmacSign, hmacVerify, pkceChallenge, randomToken, timingSafeEqual } from "../shared/crypto.js";
 import { extractSetCookies, mergeSetCookies } from "../shared/cookies.js";
 import { humanHeaders } from "../shared/human.js";
 import { ALL_SCOPES } from "../shared/scopes.js";
@@ -191,12 +191,25 @@ async function clearLoginFailures(req: Request, kv: KVNamespace): Promise<void> 
 
 function isCrossOriginPost(req: Request, issuer: string): boolean {
   const origin = req.headers.get("origin");
-  if (!origin) return false;
-  try {
-    return new URL(origin).origin !== new URL(issuer).origin;
-  } catch {
-    return true;
+  const expectedOrigin = new URL(issuer).origin;
+  if (origin) {
+    try {
+      return new URL(origin).origin !== expectedOrigin;
+    } catch {
+      return true;
+    }
   }
+  const fetchSite = (req.headers.get("sec-fetch-site") || "").toLowerCase();
+  if (fetchSite === "cross-site") return true;
+  const referer = req.headers.get("referer");
+  if (referer) {
+    try {
+      return new URL(referer).origin !== expectedOrigin;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
@@ -318,6 +331,24 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         if (!workspaceId || (!authToken && !cookieHeader)) {
           return Response.json({ ok: false, error: "Could not find Pumble workspaceId or authToken in this tab. Make sure app.pumble.com is signed in." }, { status: 400, headers: corsHeaders });
         }
+        // Resolve selfUserId automatically via Pumble API if the bookmarklet did not capture it from localStorage
+        let resolvedSelfUserId = body.selfUserId ? String(body.selfUserId).trim() : "";
+        if (!resolvedSelfUserId) {
+          try {
+            const infoRes = await fetch(`https://api-ga.pumble.com/workspaces/${encodeURIComponent(workspaceId)}/workspaceUsers/me`, {
+              headers: {
+                ...humanHeaders("https://app.pumble.com"),
+                ...(authToken ? { authtoken: authToken } : {}),
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+              },
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (infoRes.ok) {
+              const info = (await infoRes.json().catch(() => null)) as { id?: string; workspaceUser?: { id?: string } } | null;
+              resolvedSelfUserId = String(info?.id || info?.workspaceUser?.id || "").trim();
+            }
+          } catch {}
+        }
         await putCredential(
           this.env.DB,
           this.env.VAULT_KEY,
@@ -327,10 +358,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
             workspaceId,
             ...(authToken ? { authToken } : {}),
             ...(body.refreshToken ? { refreshToken: String(body.refreshToken).trim() } : {}),
-            ...(body.selfUserId ? { selfUserId: String(body.selfUserId).trim() } : {}),
+            ...(resolvedSelfUserId ? { selfUserId: resolvedSelfUserId } : {}),
             ...(cookieHeader ? { cookieHeader } : {}),
           },
-          { workspaceId, connectedVia: "browser_one_click_sync" },
+          { workspaceId, ...(resolvedSelfUserId ? { selfUserId: resolvedSelfUserId } : {}), connectedVia: "browser_one_click_sync" },
           null,
           targetUserId,
         );
@@ -342,18 +373,35 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         if (!cookieHeader) {
           return Response.json({ ok: false, error: "No Monday cookie header provided." }, { status: 400, headers: corsHeaders });
         }
+        const monBase = (this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com").replace(/\/+$/, "");
+        const verifyRes = await fetch(`${monBase}/v2`, {
+          method: "POST",
+          headers: humanHeaders(monBase, { Cookie: cookieHeader, "Content-Type": "application/json", "api-version": "2025-04" }),
+          body: JSON.stringify({ query: "query { me { id name email } }" }),
+          signal: AbortSignal.timeout(12_000),
+        }).catch(() => null);
+        const verifyJson = verifyRes?.ok
+          ? ((await verifyRes.json().catch(() => null)) as { data?: { me?: { id?: string; name?: string; email?: string } }; errors?: unknown[] } | null)
+          : null;
+        const monMe = verifyJson?.data?.me;
+        if (!monMe?.id) {
+          return Response.json(
+            { ok: false, error: "Could not verify your Monday session cookie. Make sure tryzenith.monday.com is signed in, or use the email/password login." },
+            { status: 401, headers: corsHeaders },
+          );
+        }
         await putCredential(
           this.env.DB,
           this.env.VAULT_KEY,
           "monday",
           "session_cookie",
-          { cookieHeader, baseUrl: this.env.MONDAY_BASE_URL || "https://tryzenith.monday.com" },
-          { connectedVia: "browser_one_click_sync" },
+          { cookieHeader, baseUrl: monBase },
+          { userName: monMe.name || monMe.email, email: monMe.email, connectedVia: "browser_one_click_sync" },
           null,
           targetUserId,
         );
         await logAudit(this.env.DB, pending.email, "monday", "session_import", true, 0, { scope: pending.scope });
-        return Response.json({ ok: true, service: "monday", message: "Monday session synced to your encrypted Zenith vault." }, { headers: corsHeaders });
+        return Response.json({ ok: true, service: "monday", message: `Monday connected as ${monMe.name || monMe.email}.` }, { headers: corsHeaders });
       }
       return Response.json({ ok: false, error: "Unsupported service" }, { status: 400, headers: corsHeaders });
     }
@@ -386,8 +434,8 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         mcpUrl: this.env.MCP_SERVER_URL,
         user,
         snapshot,
-        flash: url.searchParams.get("flash") || undefined,
-        error: url.searchParams.get("error") || undefined,
+        flash: url.searchParams.get("flash")?.slice(0, 160) || undefined,
+        error: url.searchParams.get("error")?.slice(0, 200) || undefined,
       });
     }
 
@@ -403,13 +451,25 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
 
     if (url.pathname === "/monitor/asks/update" && request.method === "POST") {
       const user = await getSignedInUser(request, this.env);
-      if (!user) return Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
-      const form = await request.formData();
-      const askId = String(form.get("askId") || "").trim();
-      const nextStatus = String(form.get("status") || "").trim();
+      const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
+      if (!user) {
+        return wantsJson ? Response.json({ ok: false, error: "unauthorized" }, { status: 401 }) : Response.redirect(`${this.env.ISSUER}/login?next=/monitor`, 302);
+      }
+      const ct = request.headers.get("Content-Type") || "";
+      let askId = "";
+      let nextStatus = "";
+      if (ct.includes("application/json")) {
+        const body = (await request.json().catch(() => null)) as { askId?: string; status?: string } | null;
+        askId = String(body?.askId || "").trim();
+        nextStatus = String(body?.status || "").trim();
+      } else {
+        const form = await request.formData();
+        askId = String(form.get("askId") || "").trim();
+        nextStatus = String(form.get("status") || "").trim();
+      }
       if (askId && (nextStatus === "cleared" || nextStatus === "open" || nextStatus === "answered")) {
         const now = new Date().toISOString();
-        await this.env.DB
+        const upd = await this.env.DB
           .prepare(
             `UPDATE open_asks
              SET status = ?1,
@@ -420,7 +480,18 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           )
           .bind(nextStatus, now, `Cleared in Monitor by ${user.email}`, askId, user.id, WORKSPACE_USER_ID)
           .run();
+        const changed = Number(upd.meta?.changes ?? 0);
+        if (changed === 0) {
+          await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", false, 0, { askId, nextStatus, reason: "not_found_or_forbidden" });
+          if (wantsJson) return Response.json({ ok: false, error: "Ask not found or not editable by this account" }, { status: 404 });
+          return Response.redirect(`${this.env.ISSUER}/monitor?error=${encodeURIComponent("Ask not found or cannot be updated.")}`, 302);
+        }
         await logAudit(this.env.DB, user.email, "monitor", "update_ask_status", true, 0, { askId, nextStatus });
+        if (wantsJson) {
+          return Response.json({ ok: true, askId, status: nextStatus, updatedAt: now });
+        }
+      } else if (wantsJson) {
+        return Response.json({ ok: false, error: "invalid_request" }, { status: 400 });
       }
       return Response.redirect(`${this.env.ISSUER}/monitor?flash=${encodeURIComponent(nextStatus === "cleared" ? "Marked ask as done" : "Reopened ask")}`, 302);
     }
@@ -1495,9 +1566,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (!r2.ok) {
         return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent(`SMS send failed (${r2.status})`)}`, 302);
       }
+      const encPending = await encryptJson(this.env.VAULT_KEY, { cookieHeader: m2.header, email, password, targetUserId });
       await this.env.OAUTH_KV.put(
         `pending:aw:sms:${targetUserId}`,
-        JSON.stringify({ cookieHeader: m2.header, email, password, targetUserId }),
+        JSON.stringify(encPending),
         { expirationTtl: 600 },
       );
       return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&sms=sent&flash=${encodeURIComponent("SMS code sent. Enter the 6-digit code below.")}`, 302);
@@ -1513,7 +1585,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       if (!pendingRaw) {
         return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&error=${encodeURIComponent("SMS session expired. Click Send SMS Code again.")}`, 302);
       }
-      const pending = JSON.parse(pendingRaw) as { cookieHeader: string; email: string; password: string };
+      const encObj = JSON.parse(pendingRaw) as { ciphertext?: string; iv?: string; cookieHeader?: string; email?: string; password?: string };
+      const pending = encObj.ciphertext && encObj.iv
+        ? await decryptJson<{ cookieHeader: string; email: string; password: string }>(this.env.VAULT_KEY, encObj.ciphertext, encObj.iv)
+        : (encObj as { cookieHeader: string; email: string; password: string });
       const code = String(form.get("code") || "").replace(/\D/g, "").slice(0, 6);
       const r3 = await fetch(`${awBase}/api/auth/two-factor/verify-otp`, {
         method: "POST",

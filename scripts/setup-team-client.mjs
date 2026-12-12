@@ -174,16 +174,9 @@ function patchCodexToml(filePath) {
 for (const file of CODEX_FILES) patchCodexToml(file);
 for (const t of JSON_TARGETS) patchJsonConfig(t);
 
-const removedFolders = [];
-if (cleanupFolders && !dryRun) {
-  for (const dir of detected.legacyFoldersFound) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    removedFolders.push(dir);
-  }
-}
-
-// Verify live MCP endpoint with caller's token without ever printing the token
+// Verify live MCP endpoint BEFORE removing legacy folders so a broken token never destroys fallback configs
 let mcpStatus = "unreachable";
+let mcpVerified = false;
 try {
   const res = await fetch(mcpUrl, {
     method: "POST",
@@ -195,10 +188,22 @@ try {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenith_onboarding_guide", arguments: {} } }),
   });
   mcpStatus = `HTTP ${res.status}`;
+  if (res.ok) {
+    const bodyText = await res.text();
+    mcpVerified = bodyText.includes('"result"') && !bodyText.includes('"error"');
+  }
 } catch {}
 
+const removedFolders = [];
+if (cleanupFolders && !dryRun && mcpVerified) {
+  for (const dir of detected.legacyFoldersFound) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    removedFolders.push(dir);
+  }
+}
+
 console.log(JSON.stringify({
-  ok: mcpStatus === "HTTP 200",
+  ok: mcpVerified,
   mcpUrl,
   updatedConfigs: updated,
   removedLegacyServers: removedLegacy,

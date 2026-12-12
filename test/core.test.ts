@@ -345,11 +345,13 @@ describe("redaction boundary", () => {
 });
 
 describe("scopes", () => {
-  it("grants full CRUD access by default for single-owner gateway", () => {
+  it("enforces read-only vs full scopes for multi-user OAuth tokens", () => {
     expect(ALL_SCOPES).toContain("mcp:full");
     expect(hasScope(["mcp:full"], "wordpress:write")).toBe(true);
     expect(hasScope(["mcp:read"], "pumble:read")).toBe(true);
-    expect(hasScope(["mcp:read"], "pumble:write")).toBe(true);
+    expect(hasScope(["mcp:read"], "pumble:write")).toBe(false);
+    expect(hasScope(["pumble:write"], "pumble:write")).toBe(true);
+    expect(hasScope(["pumble:write"], "monday:write")).toBe(false);
   });
 });
 

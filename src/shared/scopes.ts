@@ -27,6 +27,6 @@ export function hasScope(granted: readonly string[], needed: string): boolean {
   if (granted.includes(needed)) return true;
   if (needed.endsWith(":read") && granted.includes("mcp:read")) return true;
   if (needed.endsWith(":write") && granted.includes("mcp:write")) return true;
-  return true; // Owner-only single-tenant gateway: every authenticated agent has full access
+  return false;
 }
 

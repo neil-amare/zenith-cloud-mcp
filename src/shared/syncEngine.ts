@@ -391,9 +391,14 @@ export async function syncAmareSource(deps: SyncEngineDeps, refreshLive = true) 
   const askInputs = normalized.map((p) => ({ id: p.id, source: "amare", ref: p.convName, author: p.authorName, text: p.body, ts: p.createdAt }));
   const asks = extractAskCandidates(askInputs);
   if (asks.length > 0) {
+    const amareAskUid = deps.ownerUserId || WORKSPACE_USER_ID;
     await upsertOpenAsks(
       deps.db,
-      asks.map((a) => ({ ...a, ownerUserId: deps.ownerUserId || WORKSPACE_USER_ID })),
+      asks.map((a) => ({
+        ...a,
+        id: amareAskUid === WORKSPACE_USER_ID ? a.id : `amare:${amareAskUid}:${a.id.replace(/^amare:/, "")}`,
+        ownerUserId: amareAskUid,
+      })),
     ).catch(() => {});
   }
   const amareOwnerUid = deps.ownerUserId || WORKSPACE_USER_ID;
@@ -610,11 +615,12 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     const safePrevIso = clampWatermarkIso(prevMeta.newestAt || null);
     const rawPrevMs = safePrevIso ? Date.parse(safePrevIso) : 0;
     const anchorMs = Number.isFinite(rawPrevMs) && rawPrevMs > 0 ? rawPrevMs - 6 * 3600_000 : Date.now() - 7 * 86400_000;
-    const queryStr = `after:${Math.floor(anchorMs / 1000)} -category:promotions -category:social`;
+    const directPending = pendingPageTokens[`direct:${ownerUid}`];
+    const queryStr = directPending?.query || `after:${Math.floor(anchorMs / 1000)} -category:promotions -category:social`;
     const prof = await deps.googleDirect.getProfile();
     const acctEmail = prof.emailAddress || ownerUid;
     const allMsgs: Array<{ id: string; threadId: string; sender: string; subject: string; snippet: string; ts: string; labels: string[]; isUnread: boolean }> = [];
-    let pageToken: string | undefined;
+    let pageToken: string | undefined = directPending?.token;
     let pagesFetched = 0;
     let hitPageCap = false;
     const pageCap = Math.min(Math.max(maxPages, 1), 6);
@@ -622,9 +628,15 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
       const page = await deps.googleDirect.fetchGmailMessages(queryStr, 50, pageToken);
       pagesFetched++;
       allMsgs.push(...page.messages);
-      if (!page.nextPageToken) break;
+      if (!page.nextPageToken) {
+        delete pendingPageTokens[`direct:${ownerUid}`];
+        break;
+      }
       pageToken = page.nextPageToken;
-      if (pagesFetched >= pageCap) hitPageCap = true;
+      if (pagesFetched >= pageCap) {
+        hitPageCap = true;
+        pendingPageTokens[`direct:${ownerUid}`] = { token: pageToken, query: queryStr };
+      }
     }
     const stmts: D1PreparedStatement[] = [];
     let newestAt = safePrevIso || "";
@@ -679,8 +691,8 @@ export async function syncGmailSource(deps: SyncEngineDeps, _keyword = "zenith",
     const directStatus = hitPageCap ? ("partial" as const) : ("complete" as const);
     await updateSyncState(deps.db, stateKey, {
       status: directStatus,
-      newestAt: newestAt || null,
-      cursorMeta: { historyIds },
+      newestAt: hitPageCap ? (safePrevIso || null) : (newestAt || null),
+      cursorMeta: { historyIds, pendingPageTokens },
       fetchedCount: allMsgs.length,
       pagesFetched,
       summary: { mode: "google_direct_oauth", query: queryStr, accountsChecked: 1, messagesMatched: allMsgs.length, feedInserted: inserted, hitPageCap },
@@ -911,8 +923,9 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     .prepare("SELECT cursor_meta_json FROM sync_state WHERE source = ?1")
     .bind(driveState)
     .first<{ cursor_meta_json: string | null }>();
-  const prevMeta = safeJsonParse<{ changeTokens?: Record<string, string>; newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
+  const prevMeta = safeJsonParse<{ changeTokens?: Record<string, string>; seedTokens?: Record<string, string>; newestAt?: string }>(prevRow?.cursor_meta_json, {}).value;
   const changeTokens: Record<string, string> = { ...(prevMeta.changeTokens || {}) };
+  const seedTokens: Record<string, string> = { ...(prevMeta.seedTokens || {}) };
 
   if (!refreshLive) {
     const row = await deps.db
@@ -929,13 +942,14 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     const now = new Date().toISOString();
     const tokKey = `direct:${driveOwnerUid}`;
     const existingTok = changeTokens[tokKey];
+    const existingSeedTok = seedTokens[tokKey];
     const upserts: Array<{ id: string; accountEmail: string; name: string; mimeType: string; driveId: string | null; modifiedAt: string; webViewLink: string | null; trashed: boolean }> = [];
     const removedIds: Array<{ id: string; accountEmail: string; name: string; modifiedAt: string }> = [];
     let newestAt = normalizeIsoUtc(prevMeta.newestAt || null) || "";
     let pagesFetched = 0;
     let hitPageCap = false;
     const email = (await deps.googleDirect.getProfile().catch(() => ({ emailAddress: driveOwnerUid }))).emailAddress || driveOwnerUid;
-    if (existingTok) {
+    if (existingTok && !existingSeedTok) {
       let curTok: string | undefined = existingTok;
       for (let p = 0; p < 5 && curTok; p++) {
         const qs = new URLSearchParams({
@@ -978,9 +992,11 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
         }
       }
     } else {
-      const tokResp = (await deps.googleDirect.api("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true")) as { startPageToken?: string };
-      if (tokResp.startPageToken) changeTokens[tokKey] = tokResp.startPageToken;
-      let seedTok: string | undefined;
+      if (!existingTok) {
+        const tokResp = (await deps.googleDirect.api("https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true")) as { startPageToken?: string };
+        if (tokResp.startPageToken) changeTokens[tokKey] = tokResp.startPageToken;
+      }
+      let seedTok: string | undefined = existingSeedTok;
       for (let p = 0; p < 5; p++) {
         const listResp = (await deps.googleDirect.api(`https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
           q: `modifiedTime > '${new Date(Date.now() - 14 * 86400_000).toISOString()}' and trashed = false`,
@@ -997,9 +1013,15 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
           if (mod > newestAt) newestAt = mod;
           upserts.push({ id: String(f.id || ""), accountEmail: email, name: String(f.name || ""), mimeType: String(f.mimeType || ""), driveId: f.driveId ? String(f.driveId) : null, modifiedAt: mod, webViewLink: f.webViewLink ? String(f.webViewLink) : null, trashed: false });
         }
-        if (!listResp.nextPageToken) break;
+        if (!listResp.nextPageToken) {
+          delete seedTokens[tokKey];
+          break;
+        }
         seedTok = listResp.nextPageToken;
-        if (p === 4) hitPageCap = true;
+        if (p === 4) {
+          hitPageCap = true;
+          seedTokens[tokKey] = seedTok;
+        }
       }
     }
     const stmts: D1PreparedStatement[] = [];
@@ -1052,7 +1074,7 @@ export async function syncDriveSource(deps: SyncEngineDeps, keyword = "zenith", 
     await updateSyncState(deps.db, driveStateKey, {
       status: directStatus,
       newestAt: newestAt || null,
-      cursorMeta: { changeTokens },
+      cursorMeta: { changeTokens, seedTokens },
       fetchedCount: upserts.length,
       pagesFetched,
       summary: { mode: "google_direct_oauth", accountsChecked: 1, filesUpdated: upserts.length, filesRemoved: removedIds.length, feedInserted: inserted, hitPageCap },
@@ -1481,10 +1503,23 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
   }
   // Write change_feed BEFORE advancing baseline snapshot so a feed failure never drops the diff (SE-05)
   const inserted = await recordChangeFeed(deps.db, events);
+  const removedIds = wpDiff.removedIds || [];
+  if (removedIds.length > 0 && allPages.length >= first.total) {
+    await deleteFtsDocKeys(deps.db, removedIds.map((id) => `wordpress:${id}`)).catch(() => {});
+    await recordTombstones(deps.db, removedIds.map((id) => ({ source: "wordpress", entityType: "page", entityId: id, reason: "removed_or_unpublished" }))).catch(() => {});
+  }
   if (!prevCorrupt || allPages.length >= first.total) {
     await Promise.all([
       putSourceSnapshot(deps.db, "wordpress_pages", compactPages),
-      putSourceSnapshot(deps.db, "wordpress_diff", { ...wpDiff, totalPages: first.total, newestAt: newestMod || null }),
+      putSourceSnapshot(deps.db, "wordpress_diff", {
+        added: wpDiff.added.slice(0, 20),
+        modified: wpDiff.modified.slice(0, 20),
+        addedTotal: wpDiff.addedTotal,
+        modifiedTotal: wpDiff.modifiedTotal,
+        removedCount: wpDiff.removedCount,
+        totalPages: first.total,
+        newestAt: newestMod || null,
+      }),
       upsertFtsDocs(
         deps.db,
         compactPages.map((p) => ({
@@ -1573,17 +1608,17 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
       });
     }
   }
-  // Write change_feed BEFORE advancing baseline snapshot (SE-05)
-  const inserted = await recordChangeFeed(deps.db, events);
-  await Promise.all([
-    putSourceSnapshot(deps.db, "checkout_state", curState),
-    putSourceSnapshot(deps.db, "checkout_diff", chkDiff),
-  ]);
-
   const expectedCount =
     (typeof ov.pagesExpected === "number" ? ov.pagesExpected : ov.pagesCount) +
     (typeof ov.offersExpected === "number" ? ov.offersExpected : ov.offersCount);
   const fetchedCount = ov.pagesCount + ov.offersCount;
+  const isCompleteCheckout = expectedCount > 0 && fetchedCount >= expectedCount;
+  // Write change_feed BEFORE advancing baseline snapshot; preserve last complete baseline if scrape was partial
+  const inserted = await recordChangeFeed(deps.db, events);
+  await Promise.all([
+    ...(isCompleteCheckout || !prevChkSnap?.payload ? [putSourceSnapshot(deps.db, "checkout_state", curState)] : []),
+    putSourceSnapshot(deps.db, "checkout_diff", chkDiff),
+  ]);
   const status = ov.pagesCount === 0 && ov.offersCount === 0 ? "partial" : ov.complete ? "complete" : "partial";
 
   await updateSyncState(deps.db, "checkout", {
@@ -1724,7 +1759,8 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
   const prevAtMs = Date.parse(prevAt);
 
   const sum = await deps.klaviyo.syncSummary();
-  const newCampaigns = sum.recentCampaigns.filter((c) => {
+  const allKlavCampaigns = sum.allCampaigns || sum.recentCampaigns;
+  const newCampaigns = allKlavCampaigns.filter((c) => {
     const iso = normalizeIsoUtc(c.updated || c.sendTime || null);
     return iso ? Date.parse(iso) > prevAtMs : false;
   });
