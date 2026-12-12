@@ -910,7 +910,7 @@ function AskCard({
               href={ask.evidenceUrl}
               target="_blank"
               rel="noreferrer"
-              className={cn("inline-flex items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+              className={cn("inline-flex min-h-8 items-center gap-0.5 rounded-sm px-1 text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
             >
               Open source
               <ArrowUpRight className="size-3" />
@@ -1475,7 +1475,7 @@ function FeedView({
                             href={ev.link}
                             target="_blank"
                             rel="noreferrer"
-                            className={cn("inline-flex items-center gap-0.5 rounded-sm text-[11.5px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+                            className={cn("inline-flex min-h-8 items-center gap-0.5 rounded-sm px-1 text-[11.5px] text-zinc-600 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
                           >
                             View source
                             <ArrowUpRight className="size-3" />
@@ -3008,7 +3008,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 {snap.scope === "personal" && snap.identityStatus?.note && (
                   <p className="text-xs text-amber-800">
                     {snap.identityStatus.note}{" "}
-                    <a href="/connections" className="underline hover:text-amber-950">Open Connections</a>
+                    <a href="/connections" className={cn("inline-flex min-h-8 items-center underline hover:text-amber-950", RING)}>Open Connections</a>
                   </p>
                 )}
                 {snap.scope === "shared" && snap.counts.privateHiddenCount > 0 && (
@@ -3317,7 +3317,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     handleQueryChange("");
                     handleSwitchScope("shared");
                   }}
-                  className={cn("cursor-pointer rounded-sm font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
+                  className={cn("inline-flex min-h-8 cursor-pointer items-center rounded-sm px-1 font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-4 hover:text-zinc-950", RING)}
                 >
                   Show everything
                 </button>

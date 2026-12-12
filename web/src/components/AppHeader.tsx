@@ -23,7 +23,7 @@ const FOCUS = "focus-visible:ring-[3px] focus-visible:ring-zinc-400/40";
 
 const NAV = [
   { href: "/setup", page: "setup", label: "Start", icon: BookOpen },
-  { href: "/benchmarks", page: "benchmarks", label: "Why switch", icon: Sparkles },
+  { href: "/benchmarks", page: "benchmarks", label: "AI benchmarks", icon: Sparkles },
   { href: "/monitor", page: "monitor", label: "Team Monitor", icon: Activity },
   { href: "/site-health", page: "site-health", label: "Website Health", icon: Globe },
   { href: "/page-speed", page: "page-speed", label: "Page Speed", icon: Gauge },
