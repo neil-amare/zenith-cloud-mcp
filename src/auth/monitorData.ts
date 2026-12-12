@@ -214,6 +214,10 @@ export interface MonitorSnapshot {
   scope: "shared" | "personal";
   query: string;
   parsedQueryTokens: string[];
+  category: MonitorCategory | "all";
+  taskFilter: string;
+  tasksLimit: number;
+  eventsLimit: number;
   tasksOffset: number;
   eventsOffset: number;
   todaySummary: string;
@@ -1277,6 +1281,10 @@ export async function buildMonitorSnapshot(
     scope,
     query: parsedQ.raw,
     parsedQueryTokens: parsedQ.tokensApplied,
+    category: category ?? "all",
+    taskFilter: opts.taskFilter || "all",
+    tasksLimit,
+    eventsLimit,
     tasksOffset,
     eventsOffset,
     todaySummary,

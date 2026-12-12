@@ -1850,21 +1850,38 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     }
   }, [category, endpoint, eventsOffset, query, scope, selectedHours, taskFilter, tasksOffset, todayOnly]);
 
+  const initialFetch = React.useRef(fetchFresh);
   React.useEffect(() => {
     const tick = () => {
       if (document.visibilityState === "visible") void fetchFresh();
     };
-    const pending = window.setTimeout(() => void fetchFresh(), 250);
-    const interval = window.setInterval(tick, 60_000);
+    const initial = data.snapshot;
+    const age = Date.now() - Date.parse(initial.generatedAt);
+    const reuse = initialFetch.current === fetchFresh && age >= 0 && age < 60_000 &&
+      initial.category === category && initial.taskFilter === taskFilter &&
+      initial.tasksLimit === 60 && initial.eventsLimit === 80 &&
+      initial.tasksOffset === tasksOffset && initial.eventsOffset === eventsOffset &&
+      initial.query === query.trim() && initial.windowHours === selectedHours && initial.todayPh === todayOnly;
+    let interval: number | undefined;
+    const pending = window.setTimeout(() => {
+      if (reuse) tick();
+      else void fetchFresh();
+      interval = window.setInterval(tick, 60_000);
+    }, reuse ? 60_000 - age : 250);
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) tick();
+    };
+    window.addEventListener("pageshow", restore);
     document.addEventListener("visibilitychange", tick);
     return () => {
       window.clearTimeout(pending);
       window.clearInterval(interval);
+      window.removeEventListener("pageshow", restore);
       document.removeEventListener("visibilitychange", tick);
       abortRef.current?.abort();
       reqSeqRef.current++;
     };
-  }, [fetchFresh]);
+  }, [fetchFresh, data.snapshot, category, taskFilter, tasksOffset, eventsOffset, query, selectedHours, todayOnly]);
 
   const reloadAfterAction = React.useCallback(async () => {
     etagRef.current = null;
