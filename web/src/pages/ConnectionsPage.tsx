@@ -119,7 +119,7 @@ function ExternalLink({ href, children }: { href: string; children: React.ReactN
       href={href}
       target="_blank"
       rel="noreferrer"
-      className="inline-flex items-center gap-1 rounded-sm text-[13px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 outline-none hover:text-zinc-950 hover:decoration-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35"
+      className="inline-flex min-h-8 items-center gap-1 rounded-sm py-1 text-[13px] text-zinc-500 underline decoration-zinc-300 underline-offset-4 outline-none hover:text-zinc-950 hover:decoration-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35"
     >
       {children}
       <ArrowUpRight className="size-3.5" />
@@ -131,7 +131,7 @@ function FoldOut({ title, children, defaultOpen = false }: { title: string; chil
   const [open, setOpen] = React.useState(defaultOpen);
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+      <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
         {title}
         <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
       </CollapsibleTrigger>
@@ -1127,7 +1127,7 @@ function EndpointChip({ mcpUrl }: { mcpUrl: string }) {
         style={{ width: `${Math.min(Math.max(mcpUrl.length, 12), 48)}ch` }}
         className="h-6 max-w-full min-w-0 flex-1 bg-transparent font-mono text-xs text-zinc-600 outline-none focus:text-zinc-950"
       />
-      <Button type="button" size="icon-xs" variant="ghost" onClick={copy} aria-label="Copy MCP URL">
+      <Button type="button" size="icon-sm" variant="ghost" onClick={copy} aria-label="Copy MCP URL">
         <CopyIcon copied={copied} />
       </Button>
     </div>

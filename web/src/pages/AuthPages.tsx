@@ -38,8 +38,8 @@ function AuthLayout({
   const isZenith = brand.toLowerCase() === "zenith";
   return (
     <div className="flex min-h-dvh flex-col bg-background">
-      <header className="flex items-center justify-between gap-3 px-5 py-5 text-[13px] sm:px-6">
-        <a href="/setup" className="inline-flex items-center gap-1.5 rounded-md text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+      <header className="flex items-center justify-between gap-3 px-5 py-4 text-[13px] sm:px-6">
+        <a href="/setup" className="inline-flex min-h-8 items-center gap-1.5 rounded-md py-1 text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
           <ArrowLeft className="size-3.5" />
           {brand} Cloud MCP
         </a>
@@ -71,7 +71,7 @@ function ErrorAlert({ message }: { message: string | null }) {
 }
 
 function AltLink({ children }: { children: React.ReactNode }) {
-  return <p className="mt-5 text-center text-[13px] text-zinc-500 [&_a]:font-medium [&_a]:text-zinc-950 [&_a]:underline-offset-4 hover:[&_a]:underline">{children}</p>;
+  return <p className="mt-5 text-center text-[13px] text-zinc-500 [&_a]:inline-flex [&_a]:min-h-7 [&_a]:items-center [&_a]:font-medium [&_a]:text-zinc-950 [&_a]:underline-offset-4 hover:[&_a]:underline">{children}</p>;
 }
 
 export function LoginPage({ data }: { data: LoginData }) {
@@ -86,7 +86,7 @@ export function LoginPage({ data }: { data: LoginData }) {
         </>
       }
       topRight={
-        <a href={`/signup?next=${nextQ}`} className="text-zinc-500 hover:text-zinc-950">
+        <a href={`/signup?next=${nextQ}`} className="inline-flex min-h-8 items-center rounded-md px-2 text-zinc-500 hover:text-zinc-950">
           Create account
         </a>
       }
@@ -138,7 +138,7 @@ export function SignupPage({ data }: { data: SignupData }) {
         )
       }
       topRight={
-        <a href={`/login?next=${nextQ}`} className="text-zinc-500 hover:text-zinc-950">
+        <a href={`/login?next=${nextQ}`} className="inline-flex min-h-8 items-center rounded-md px-2 text-zinc-500 hover:text-zinc-950">
           Sign in
         </a>
       }

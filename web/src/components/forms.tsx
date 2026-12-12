@@ -110,14 +110,21 @@ export function Field({
 export function PasswordInput({ className, ...props }: Omit<React.ComponentProps<typeof Input>, "type">) {
   const [show, setShow] = React.useState(false);
   return (
-    <div className="relative">
-      <Input type={show ? "text" : "password"} className={cn("pr-16", className)} {...props} />
+    <div className="flex h-9 w-full items-center rounded-lg border border-input bg-white pr-1 shadow-xs transition-[color,box-shadow,border-color] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/35">
+      <input
+        type={show ? "text" : "password"}
+        className={cn(
+          "h-full min-w-0 flex-1 rounded-l-lg bg-transparent px-3 text-sm text-foreground outline-none placeholder:text-zinc-400 disabled:pointer-events-none disabled:opacity-50",
+          className,
+        )}
+        {...props}
+      />
       <button
         type="button"
         onClick={() => setShow((s) => !s)}
         aria-pressed={show}
         aria-label={show ? "Hide password" : "Show password"}
-        className="absolute top-1/2 right-1 inline-flex h-7 -translate-y-1/2 cursor-pointer items-center gap-1.5 rounded-[5px] px-2 text-[12.5px] font-medium text-zinc-500 transition-colors outline-none hover:bg-zinc-100 hover:text-zinc-900 focus-visible:ring-[3px] focus-visible:ring-ring/35"
+        className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[5px] px-2 text-[12.5px] font-medium text-zinc-500 transition-colors outline-none hover:bg-zinc-100 hover:text-zinc-900 focus-visible:ring-[3px] focus-visible:ring-ring/35"
       >
         {show ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
         {show ? "Hide" : "Show"}

@@ -417,7 +417,7 @@ function BenchmarksSection({ brand }: { brand: string }) {
       </div>
 
       <Collapsible open={open} onOpenChange={setOpen} className="mt-4">
-        <CollapsibleTrigger className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
+        <CollapsibleTrigger className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md py-1 text-[13px] font-medium text-zinc-500 outline-none hover:text-zinc-950 focus-visible:ring-[3px] focus-visible:ring-ring/35">
           Full 9-source comparison
           <ChevronDown className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")} />
         </CollapsibleTrigger>
