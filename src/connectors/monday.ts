@@ -11,6 +11,89 @@ export function stripHtmlTags(s: string): string {
   return s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
+export interface NormalizedMondayColumn {
+  id: string;
+  title: string;
+  type: string;
+  doneLabels?: string[];
+}
+
+/** Parse Monday status column settings_str (`done_colors` + `labels`) into done label titles. Returns undefined when metadata is absent. */
+export function extractDoneLabelsFromSettings(settingsStr: unknown): string[] | undefined {
+  if (typeof settingsStr !== "string" || !settingsStr.trim()) return undefined;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(settingsStr) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+  const rawDone = parsed.done_colors;
+  const rawLabels = parsed.labels;
+  if (!Array.isArray(rawDone) || !rawLabels || typeof rawLabels !== "object") return undefined;
+  const labelMap = rawLabels as Record<string, unknown>;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const idx of rawDone) {
+    const key = String(idx);
+    const rawTitle = labelMap[key];
+    if (typeof rawTitle !== "string") continue;
+    const title = rawTitle.trim();
+    if (!title) continue;
+    const lower = title.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(title);
+  }
+  return out;
+}
+
+/** Extract linked subitem board IDs from Monday subtasks column settings_str (`boardIds`). */
+export function extractSubitemBoardIds(columns: unknown[]): string[] {
+  const ids = new Set<string>();
+  for (const raw of columns) {
+    if (!raw || typeof raw !== "object") continue;
+    const col = raw as { type?: string; settings_str?: unknown };
+    if (String(col.type || "").toLowerCase() !== "subtasks") continue;
+    if (typeof col.settings_str !== "string" || !col.settings_str.trim()) continue;
+    try {
+      const parsed = JSON.parse(col.settings_str) as { boardIds?: unknown[] };
+      if (Array.isArray(parsed?.boardIds)) {
+        for (const bid of parsed.boardIds) {
+          const clean = String(bid ?? "").trim();
+          if (/^\d+$/.test(clean)) ids.add(clean);
+        }
+      }
+    } catch {}
+  }
+  return [...ids];
+}
+
+/** Normalize Monday board columns for storage in monday_boards.columns_json, attaching doneLabels on status columns when available. */
+export function normalizeBoardColumns(columns: unknown[]): NormalizedMondayColumn[] {
+  const out: NormalizedMondayColumn[] = [];
+  for (const raw of columns) {
+    if (!raw || typeof raw !== "object") continue;
+    const col = raw as { id?: unknown; title?: unknown; type?: unknown; settings_str?: unknown; doneLabels?: unknown };
+    const id = String(col.id || "").trim();
+    if (!id) continue;
+    const title = String(col.title || id).trim();
+    const type = String(col.type || "").trim();
+    const entry: NormalizedMondayColumn = { id, title, type };
+    const isStatusCol = type.toLowerCase() === "status" || type.toLowerCase() === "color";
+    if (isStatusCol) {
+      if (typeof col.settings_str === "string") {
+        const doneLabels = extractDoneLabelsFromSettings(col.settings_str);
+        if (doneLabels !== undefined) entry.doneLabels = doneLabels;
+      } else if (Array.isArray(col.doneLabels)) {
+        entry.doneLabels = col.doneLabels.map((x) => String(x || "").trim()).filter(Boolean);
+      }
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
 function compactColumns(raw: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (!raw || typeof raw !== "object") return out;
@@ -550,9 +633,11 @@ export class MondayConnector {
       return { mode: "snapshot_only", complete: false, message: "No live Monday token or cookie in vault yet; serving D1 snapshot store." };
     }
     let leftBoards: Array<Record<string, unknown>> = [];
+    let discoveryCapped = false;
     if (cred.data.apiToken) {
       const seenBoardIds = new Set<string>();
-      for (let bp = 1; bp <= 5; bp++) {
+      const maxDiscoveryPages = 5;
+      for (let bp = 1; bp <= maxDiscoveryPages; bp++) {
         const bRes = await this.graphql(`query ($page: Int!) { boards(limit: 50, page: $page, state: active) { id name state board_kind workspace_id } }`, { page: bp });
         const pageBoards = ((bRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards || []).filter((b) => b.id);
         for (const b of pageBoards) {
@@ -562,6 +647,7 @@ export class MondayConnector {
           leftBoards.push(b);
         }
         if (pageBoards.length < 50) break;
+        if (bp === maxDiscoveryPages) discoveryCapped = true;
       }
     } else {
       const init = await this.webRequest("/leftpane/initial_entities");
@@ -577,7 +663,18 @@ export class MondayConnector {
     const boards: MondayIngestPayload["boards"] = [];
     const items: MondayIngestPayload["items"] = [];
     const boardErrors: Array<{ boardId: string; error: string }> = [];
-    const boardCoverage: Array<{ boardId: string; name: string; expected: number | null; visible: number; fetched: number; pages: number; complete: boolean }> = [];
+    const boardCoverage: Array<{
+      boardId: string;
+      name: string;
+      expected: number | null;
+      visible: number;
+      active: number;
+      archived: number;
+      fetched: number;
+      pages: number;
+      complete: boolean;
+      subitemBoardIds: string[];
+    }> = [];
     let totalPagesFetched = 0;
     let anyIncomplete = false;
     let boardsPolled = 0;
@@ -597,9 +694,29 @@ export class MondayConnector {
       };
     }
 
-    const targets = boardIds?.length ? boardIds : leftBoards.map((b) => String(b.id));
-    for (const bid of targets) {
+    const queue: string[] = [];
+    const queuedSet = new Set<string>();
+    const enqueueBoard = (id: string) => {
+      const clean = String(id || "").trim();
+      if (!clean || queuedSet.has(clean)) return;
+      queuedSet.add(clean);
+      queue.push(clean);
+    };
+    for (const id of boardIds?.length ? boardIds : leftBoards.map((b) => String(b.id))) {
+      enqueueBoard(id);
+    }
+    const discoveredSubitemParents = new Map<string, string[]>();
+    const discoveredSubitemIds = new Set<string>();
+    const allowAutoSubitemDiscovery = !boardIds?.length;
+    const polledBoardIds = new Set<string>();
+    const failedBoardIds = new Set<string>();
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      const bid = queue[qi];
       const seenIdsOnBoard = new Set<string>();
+      let activeOnBoard = 0;
+      let archivedOnBoard = 0;
+      let subitemBoardIdsOnBoard: string[] = [];
       let boardPages = 0;
       let expectedCount: number | null = null;
       let boardName = bid;
@@ -609,8 +726,9 @@ export class MondayConnector {
         const q = `query ($ids: [ID!]) {
           boards(ids: $ids) {
             id name state board_kind workspace_id items_count
+            workspace { id }
             groups { id title color }
-            columns { id title type }
+            columns { id title type settings_str }
             items_page(limit: 200) {
               cursor
               items {
@@ -625,7 +743,14 @@ export class MondayConnector {
         }`;
         const gqlRes = await this.graphql(q, { ids: [bid] });
         boardsPolled++;
-        const gBoards = ((gqlRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards) || [];
+        const rawBoards = (gqlRes.data as { data?: { boards?: Array<Record<string, unknown>> } } | null)?.data?.boards;
+        if (!Array.isArray(rawBoards) || rawBoards.length === 0) {
+          boardComplete = false;
+          anyIncomplete = true;
+          failedBoardIds.add(bid);
+          boardErrors.push({ boardId: bid, error: "Monday GraphQL returned no board data" });
+        }
+        const gBoards = Array.isArray(rawBoards) ? rawBoards : [];
         const absorbItems = (boardId: string, pageItems: Array<Record<string, unknown>>) => {
           for (const it of pageItems) {
             const itemId = String(it.id || "");
@@ -658,6 +783,10 @@ export class MondayConnector {
             if (assigneeIds.size > 0) cvMap.__assigneeIds = [...assigneeIds];
             if (teamIds.size > 0) cvMap.__teamIds = [...teamIds];
             const stateStr = String(it.state || "active").toLowerCase();
+            const isArchived = stateStr === "archived";
+            const isDeleted = stateStr === "deleted";
+            if (isArchived) archivedOnBoard++;
+            else if (!isDeleted) activeOnBoard++;
             const creatorObj = it.creator as { name?: string } | null | undefined;
             const parentObj = it.parent_item as { id?: string } | null | undefined;
             items.push({
@@ -667,8 +796,8 @@ export class MondayConnector {
               group: it.group as { id?: string; title?: string } | undefined,
               creator: creatorObj?.name || undefined,
               parentId: parentObj?.id ? String(parentObj.id) : null,
-              archived: stateStr === "archived",
-              deleted: stateStr === "deleted",
+              archived: isArchived,
+              deleted: isDeleted,
               createdAt: normalizeIsoUtc(typeof it.created_at === "string" ? it.created_at : null) ?? undefined,
               updatedAt: normalizeIsoUtc(typeof it.updated_at === "string" ? it.updated_at : null) ?? undefined,
               columnValues: cvMap,
@@ -682,24 +811,44 @@ export class MondayConnector {
           if (this.userId === WORKSPACE_USER_ID && boardKind === "private") {
             continue;
           }
+          polledBoardIds.add(String(gb.id));
           expectedCount = typeof gb.items_count === "number" ? gb.items_count : null;
+          const rawCols = Array.isArray(gb.columns) ? (gb.columns as unknown[]) : [];
+          const normalizedCols = normalizeBoardColumns(rawCols);
+          subitemBoardIdsOnBoard = extractSubitemBoardIds(rawCols);
+          if (allowAutoSubitemDiscovery && subitemBoardIdsOnBoard.length > 0) {
+            discoveredSubitemParents.set(String(gb.id), subitemBoardIdsOnBoard);
+            for (const subBid of subitemBoardIdsOnBoard) {
+              discoveredSubitemIds.add(subBid);
+              enqueueBoard(subBid);
+            }
+          }
+          const wsObj = gb.workspace as { id?: string | number } | null | undefined;
+          const wsIdRaw = gb.workspace_id ?? wsObj?.id;
           boards.push({
             id: String(gb.id),
             name: boardName,
             state: String(gb.state || "active"),
             kind: boardKind || undefined,
-            workspaceId: gb.workspace_id !== undefined && gb.workspace_id !== null ? String(gb.workspace_id) : undefined,
+            workspaceId: wsIdRaw !== undefined && wsIdRaw !== null && String(wsIdRaw).trim() ? String(wsIdRaw).trim() : undefined,
             itemsCount: expectedCount ?? undefined,
             groups: Array.isArray(gb.groups) ? (gb.groups as unknown[]) : [],
-            columns: Array.isArray(gb.columns) ? (gb.columns as unknown[]) : [],
+            columns: normalizedCols,
           });
-          const firstPage = gb.items_page as { cursor?: string | null; items?: Array<Record<string, unknown>> } | undefined;
+          const firstPage = gb.items_page as { cursor?: string | null; items?: Array<Record<string, unknown>> } | null | undefined;
+          if (!firstPage || !Array.isArray(firstPage.items)) {
+            boardComplete = false;
+            anyIncomplete = true;
+            failedBoardIds.add(String(gb.id));
+            boardErrors.push({ boardId: String(gb.id), error: "Missing items_page payload in board response" });
+            continue;
+          }
           boardPages++;
           totalPagesFetched++;
-          absorbItems(String(gb.id), firstPage?.items || []);
+          absorbItems(String(gb.id), firstPage.items);
 
-          let cursor = firstPage?.cursor || null;
-          const maxPagesPerBoard = 12;
+          let cursor = firstPage.cursor || null;
+          const maxPagesPerBoard = 25;
           while (cursor && boardPages < maxPagesPerBoard) {
             await humanPause(60, 140);
             const nextQ = `query ($cursor: String!) {
@@ -716,16 +865,28 @@ export class MondayConnector {
             }`;
             const nextRes = await this.graphql(nextQ, { cursor });
             const np = (nextRes.data as { data?: { next_items_page?: { cursor?: string | null; items?: Array<Record<string, unknown>> } } } | null)?.data?.next_items_page;
+            if (!np || !Array.isArray(np.items)) {
+              boardComplete = false;
+              anyIncomplete = true;
+              failedBoardIds.add(String(gb.id));
+              boardErrors.push({ boardId: String(gb.id), error: `Missing next_items_page payload on page ${boardPages + 1}` });
+              cursor = null;
+              break;
+            }
             boardPages++;
             totalPagesFetched++;
-            absorbItems(String(gb.id), np?.items || []);
-            cursor = np?.cursor || null;
+            absorbItems(String(gb.id), np.items);
+            cursor = np.cursor || null;
           }
           if (cursor) {
             boardComplete = false;
             anyIncomplete = true;
+            failedBoardIds.add(String(gb.id));
+            boardErrors.push({ boardId: String(gb.id), error: `Pagination hit page cap (${maxPagesPerBoard}) before cursor completed` });
           }
-          if (boardComplete && seenIdsOnBoard.size > 0) {
+          // Never retire local items if the fetch was incomplete OR if Monday reported more items than returned (unexplained shortfall)
+          const hasUnexplainedShortfall = expectedCount !== null && seenIdsOnBoard.size < expectedCount;
+          if (boardComplete && !hasUnexplainedShortfall && (seenIdsOnBoard.size > 0 || expectedCount === 0)) {
             const existingRows = await this.db
               .prepare("SELECT id FROM monday_items WHERE board_id = ?1 AND deleted = 0")
               .bind(String(gb.id))
@@ -746,33 +907,109 @@ export class MondayConnector {
       } catch (e) {
         boardComplete = false;
         anyIncomplete = true;
+        failedBoardIds.add(bid);
         boardErrors.push({ boardId: bid, error: e instanceof Error ? e.message : String(e) });
       }
-      // Monday's items_count includes restricted/hidden items the logged-in user cannot view;
-      // pagination is complete whenever cursor reached null without errors.
-      const visibleTotal = boardComplete ? seenIdsOnBoard.size : (expectedCount ?? seenIdsOnBoard.size);
       boardCoverage.push({
         boardId: bid,
         name: boardName,
         expected: expectedCount,
-        visible: visibleTotal,
+        visible: seenIdsOnBoard.size,
+        active: activeOnBoard,
+        archived: archivedOnBoard,
         fetched: seenIdsOnBoard.size,
         pages: boardPages,
         complete: boardComplete,
+        subitemBoardIds: subitemBoardIdsOnBoard,
       });
     }
 
     const counts = await this.ingestSnapshot({ boards, items, summary: { mode: "cloud_graphql_v2", boardsPolled } });
-    const expectedTotal = boardCoverage.reduce((acc, b) => acc + b.visible, 0);
-    const fetchedTotal = boardCoverage.reduce((acc, b) => acc + b.fetched, 0);
+    const coverageByBoardId = new Map(boardCoverage.map((b) => [b.boardId, b]));
+    // Reconcile per-board reported items_count against fetched rows (accounting for linked subitem boards where Monday rolls up counts)
+    const countDiscrepancies: Array<{
+      boardId: string;
+      name: string;
+      reportedItemsCount: number;
+      fetchedItems: number;
+      subitemFetched: number;
+      gap: number;
+      kind: "missing_items" | "extra_rows";
+    }> = [];
+    let reportedItemsTotal = 0;
+    let reconciledExpectedTotal = 0;
+    let fetchedTotal = 0;
+    let activeTotal = 0;
+    let archivedTotal = 0;
+    for (const b of boardCoverage) {
+      fetchedTotal += b.fetched;
+      activeTotal += b.active;
+      archivedTotal += b.archived;
+      if (b.expected === null) {
+        reconciledExpectedTotal += b.fetched;
+        continue;
+      }
+      reportedItemsTotal += b.expected;
+      const subFetched = b.subitemBoardIds.reduce((sum, sid) => sum + (coverageByBoardId.get(sid)?.fetched ?? 0), 0);
+      const subitemsMatchReported = subFetched > 0 && b.fetched + subFetched === b.expected;
+      if (b.expected > b.fetched && !subitemsMatchReported) {
+        // Unexplained shortfall: keep reported count so sync never reports 100% complete while missing items
+        reconciledExpectedTotal += b.expected;
+        countDiscrepancies.push({
+          boardId: b.boardId,
+          name: b.name,
+          reportedItemsCount: b.expected,
+          fetchedItems: b.fetched,
+          subitemFetched: subFetched,
+          gap: b.expected - b.fetched,
+          kind: "missing_items",
+        });
+      } else {
+        reconciledExpectedTotal += b.fetched;
+        if (b.fetched > b.expected) {
+          countDiscrepancies.push({
+            boardId: b.boardId,
+            name: b.name,
+            reportedItemsCount: b.expected,
+            fetchedItems: b.fetched,
+            subitemFetched: subFetched,
+            gap: b.fetched - b.expected,
+            kind: "extra_rows",
+          });
+        }
+      }
+    }
+    const hasDiscrepancies = countDiscrepancies.length > 0;
+    const subitemFailed = [...discoveredSubitemIds].some((sid) => failedBoardIds.has(sid) || !polledBoardIds.has(sid));
+    // Preserve historical boards that disappeared from full workspace discovery by marking them archived (never deleting rows)
+    // Guard strictly: skip whenever discovery was capped, any board/subitem failed, or any discrepancy exists
+    if (allowAutoSubitemDiscovery && !discoveryCapped && !anyIncomplete && !subitemFailed && boardErrors.length === 0 && !hasDiscrepancies && polledBoardIds.size > 0) {
+      const storedBoards = await this.db
+        .prepare("SELECT id FROM monday_boards WHERE state = 'active'")
+        .all<{ id: string }>()
+        .catch(() => ({ results: [] as Array<{ id: string }> }));
+      const staleBoardIds = (storedBoards.results || []).map((r) => r.id).filter((id) => !polledBoardIds.has(id));
+      if (staleBoardIds.length > 0) {
+        const staleStmts = staleBoardIds.map((id) => this.db.prepare("UPDATE monday_boards SET state = 'archived' WHERE id = ?1").bind(id));
+        for (let i = 0; i < staleStmts.length; i += 60) {
+          await this.db.batch(staleStmts.slice(i, i + 60));
+        }
+      }
+    }
     return {
       mode: "cloud_graphql_v2",
       boardsPolled,
-      complete: !anyIncomplete && boardErrors.length === 0,
-      expectedCount: expectedTotal,
+      complete: !discoveryCapped && !anyIncomplete && !subitemFailed && boardErrors.length === 0 && !hasDiscrepancies,
+      discoveryCapped,
+      expectedCount: reconciledExpectedTotal,
+      reportedItemsCount: reportedItemsTotal,
       fetchedCount: fetchedTotal,
+      activeCount: activeTotal,
+      archivedCount: archivedTotal,
       pagesFetched: totalPagesFetched,
       boardCoverage,
+      countDiscrepancies,
+      discoveredSubitemParents: Object.fromEntries(discoveredSubitemParents),
       boardErrors,
       ...counts,
     };

@@ -568,21 +568,38 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
     liveError?: string;
     complete?: boolean;
     expectedCount?: number;
+    reportedItemsCount?: number;
     fetchedCount?: number;
+    activeCount?: number;
+    archivedCount?: number;
     pagesFetched?: number;
     boardsPolled?: number;
+    boardCoverage?: Array<{ boardId: string; name: string; expected: number | null; visible: number; active: number; archived: number; fetched: number; pages: number; complete: boolean }>;
+    countDiscrepancies?: Array<{ boardId: string; name: string; reportedItemsCount: number; fetchedItems: number; subitemFetched: number; gap: number; kind: "missing_items" | "extra_rows" }>;
+    discoveryCapped?: boolean;
     boardErrors?: Array<{ boardId: string; error: string }>;
   } | null;
   const updObj = updSync as { error?: string; errors?: string[] } | null;
   const updFailed = Boolean(updObj?.error) || Boolean(updObj?.errors?.length);
   const newestAt = normalizeIsoUtc(newItems[0]?.updatedAt || newUpdates[0]?.created_at || prevMeta.newestAt || null);
-  // When a live GraphQL cursor walk ran to cursor=null without errors, liveObj.complete is authoritative
-  // (Monday's items_count can exceed items visible to an employee's item-level permissions).
   const zeroBoard = boards.boards.some((b) => {
+    const stStr = String((b as { state?: string }).state || "active").toLowerCase();
+    if (stStr !== "active") return false;
     const exp = Number((b as { items_count?: number }).items_count || 0);
     const got = Number((b as { items_stored?: number }).items_stored || 0);
     return exp > 0 && got === 0;
   });
+  const discrepancies = liveObj?.countDiscrepancies || [];
+  const discrepancySummary = discrepancies.length > 0
+    ? discrepancies
+        .slice(0, 3)
+        .map((d) =>
+          d.kind === "missing_items"
+            ? `board ${d.name} (${d.boardId}) returned ${d.fetchedItems} of ${d.reportedItemsCount} reported items`
+            : `board ${d.name} (${d.boardId}) returned ${d.fetchedItems} rows vs ${d.reportedItemsCount} reported items`,
+        )
+        .join("; ")
+    : null;
   const liveFailed = Boolean(liveObj?.liveError) || (liveObj && liveObj.complete === false) || updFailed;
   const status = !refreshLive
     ? ((st.status === "complete" || st.status === "partial" || st.status === "blocked" || st.status === "error" ? st.status : "partial") as "complete" | "partial" | "blocked" | "error")
@@ -604,7 +621,20 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
         boardsPolled: liveObj?.boardsPolled ?? boards.boards.length,
         items: st.store.items,
         expectedItems: expectedCount,
+        reportedItemsCount: liveObj?.reportedItemsCount ?? null,
         fetchedItems: fetchedCount,
+        activeItems: liveObj?.activeCount ?? st.store.items,
+        archivedItems: liveObj?.archivedCount ?? 0,
+        boardCoverage: (liveObj?.boardCoverage || []).map((b) => ({
+          boardId: b.boardId,
+          name: b.name,
+          expected: b.expected,
+          fetched: b.fetched,
+          active: b.active,
+          archived: b.archived,
+          complete: b.complete,
+        })),
+        countDiscrepancies: liveObj?.countDiscrepancies || [],
         newItems: newItems.length,
         newUpdates: newUpdates.length,
         feedInserted: inserted,
@@ -613,6 +643,8 @@ export async function syncMondaySource(deps: SyncEngineDeps, refreshLive = true)
       lastError:
         liveObj?.liveError ||
         (liveObj?.boardErrors?.length ? `board error: ${liveObj.boardErrors[0].boardId} (${liveObj.boardErrors[0].error})` : null) ||
+        discrepancySummary ||
+        (liveObj?.discoveryCapped ? "board discovery reached page cap before completing" : null) ||
         (updObj?.error || updObj?.errors?.[0] ? `updates sync failed: ${updObj.error || updObj.errors?.[0]}` : null) ||
         (zeroBoard ? "one or more Monday boards have 0 stored items" : null),
       preserveCursorOnError: true,
