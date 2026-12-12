@@ -14,8 +14,10 @@ import {
   listAllSyncStates,
   normalizeIsoUtc,
   parseGoogleDocOrSheetUrl,
+  queueEmptyIndexRepair,
   queryFts,
   rebuildFtsFromStore,
+  searchRepairPending,
   upsertOpenAsks,
 } from "../../shared/intelligence.js";
 import { ALL_SYNC_SOURCES, syncAmareSource, syncPumbleSource, withSourceLease, type SyncEngineDeps } from "../../shared/syncEngine.js";
@@ -62,25 +64,17 @@ export function registerIntelligenceTools(
       if (wanted.has("klaviyo") && includeLiveRemote !== true) localSources.push("klaviyo");
 
       const tasks: Array<Promise<void>> = [];
+      let repairing = false;
 
       if (localSources.length > 0) {
         tasks.push(
           (async () => {
             try {
-              let ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length, actorUserId);
-              if (ftsRows.length === 0) {
-                // Self-heal if FTS table is empty OR an earlier rebuild crashed mid-flight (SE-11, SE-31)
-                const [ftsCount, rebuildState] = await Promise.all([
-                  deps.db.prepare("SELECT COUNT(*) as c FROM search_docs WHERE deleted = 0").first<{ c: number }>().catch(() =>
-                    deps.db.prepare("SELECT COUNT(*) as c FROM search_fts").first<{ c: number }>(),
-                  ),
-                  getSourceSnapshot<{ status?: string }>(deps.db, "fts_rebuild_state"),
-                ]);
-                if (!ftsCount?.c || rebuildState?.payload?.status === "in_progress") {
-                  await rebuildFtsFromStore(deps.db);
-                  ftsRows = await queryFts(deps.db, query, localSources, cap * localSources.length, actorUserId);
-                }
-              }
+              const [ftsRows, pending] = await Promise.all([
+                queryFts(deps.db, query, localSources, cap * localSources.length, actorUserId),
+                searchRepairPending(deps.db),
+              ]);
+              repairing = pending || (ftsRows.length === 0 && await queueEmptyIndexRepair(deps.db));
               const seenPerSrc = new Map<string, number>();
               for (const r of ftsRows) {
                 const n = seenPerSrc.get(r.source) || 0;
@@ -401,7 +395,10 @@ export function registerIntelligenceTools(
         seen.add(key);
         return true;
       });
-      return { query, totalHits: unique.length, errors, truncated: unique.length > 60, hits: unique.slice(0, 60) };
+      return {
+        query, totalHits: unique.length, errors, truncated: unique.length > 60, hits: unique.slice(0, 60),
+        ...(repairing ? { complete: false, indexStatus: "repair_pending" } : {}),
+      };
     },
     true,
   );
@@ -463,7 +460,7 @@ export function registerIntelligenceTools(
         ]);
       }
 
-      const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap] = await Promise.all([
+      const [syncStates, feedRows, feedTotalRow, pumMsgs, monItems, monUpdates, awPosts, gmailRows, driveRows, openAsksRows, answeredAsksRows, chkDiff, wpDiff, cmsSnap, klavSnap, siteHealth] = await Promise.all([
         listAllSyncStates(deps.db),
         deps.db
           .prepare(`SELECT ts, source, kind, ref_id, container, actor, title, summary, link FROM change_feed WHERE ${visibleOwnerSql} AND ts >= ?3${sourceSql} ORDER BY ts DESC LIMIT 60`)
@@ -497,8 +494,8 @@ export function registerIntelligenceTools(
         includes("wordpress") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "wordpress_diff") : null,
         includes("cms") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "cms_summary") : null,
         includes("klaviyo") ? getSourceSnapshot<Record<string, unknown>>(deps.db, "klaviyo_summary") : null,
+        watchdog && !filtered && !full ? watchdog.getSiteHealth().catch(() => null) : null,
       ]);
-      const siteHealth = watchdog && !filtered ? await watchdog.getSiteHealth().catch(() => null) : null;
 
       const filteredFeed = feedRows.results;
       const totalFeedInWindow = feedTotalRow?.c ?? filteredFeed.length;
@@ -923,6 +920,8 @@ export function registerIntelligenceTools(
     {},
     async () => {
       const counts = await rebuildFtsFromStore(deps.db);
+      if (!counts) return { ok: false, complete: false, indexStatus: "repair_pending" };
+      await deps.kv?.put("search:version", String(Date.now())).catch(() => {});
       return { ok: true, indexed: counts };
     },
   );

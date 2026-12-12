@@ -29,8 +29,10 @@ export class GoogleDirectConnector {
     return cred?.data || null;
   }
 
-  async getValidAccessToken(serviceHint: "gmail" | "drive" = "gmail"): Promise<{ token: string; email?: string }> {
-    const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId);
+  async getValidAccessToken(serviceHint: "gmail" | "drive" = "gmail", rejectedToken?: string): Promise<{ token: string; email?: string }> {
+    const cred = await getCredential<GoogleWorkspaceCreds>(this.db, this.vaultKey, "google_workspace", this.userId, {
+      bypassCache: rejectedToken !== undefined,
+    });
     const portal = this.authPortalUrl ? `${this.authPortalUrl}/connections` : "/connections";
     if (!cred?.data) {
       throw new Error(`Google Workspace (Gmail & Drive) is not connected. Sign in with Google at ${portal}.`);
@@ -57,7 +59,7 @@ export class GoogleDirectConnector {
     if (!cred.data.access_token) {
       throw new Error(`Google Workspace (Gmail & Drive) is not connected. Sign in with Google at ${portal}.`);
     }
-    if (cred.data.expires_at_ms && cred.data.expires_at_ms - 60_000 > Date.now()) {
+    if (cred.data.access_token !== rejectedToken && cred.data.expires_at_ms && cred.data.expires_at_ms - 60_000 > Date.now()) {
       return { token: cred.data.access_token, email: cred.data.email };
     }
     if (!cred.data.refresh_token || !this.clientId || !this.clientSecret) {
@@ -105,6 +107,15 @@ export class GoogleDirectConnector {
     const parsed = new URL(url);
     const hint: "gmail" | "drive" = parsed.hostname.toLowerCase() === "gmail.googleapis.com" ? "gmail" : "drive";
     const { token } = await this.getValidAccessToken(hint);
+    return this.request(parsed, token, opts);
+  }
+
+  private async request(
+    parsed: URL,
+    token: string,
+    opts: { method?: string; body?: unknown },
+    renew?: () => Promise<{ token: string }>,
+  ): Promise<unknown> {
     const allowedOrigins = new Set([
       "https://gmail.googleapis.com",
       "https://www.googleapis.com",
@@ -126,6 +137,10 @@ export class GoogleDirectConnector {
       signal: AbortSignal.timeout(25_000),
     });
     const raw = await res.text();
+    if (res.status === 401 && renew) {
+      const replacement = await renew();
+      return this.request(parsed, replacement.token, opts);
+    }
     if (!res.ok) throw new Error(`Google API HTTP ${res.status}: ${raw.slice(0, 260)}`);
     return raw ? JSON.parse(raw) : { ok: true };
   }
@@ -157,7 +172,14 @@ export class GoogleDirectConnector {
     const cap = Math.min(Math.max(maxResults, 1), 100);
     const qs = new URLSearchParams({ q: query, maxResults: String(cap) });
     if (pageToken) qs.set("pageToken", pageToken);
-    const list = (await this.api(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as {
+    const initial = await this.getValidAccessToken("gmail");
+    let renewal: Promise<{ token: string }> | undefined;
+    const renew = () => renewal ??= this.getValidAccessToken("gmail", initial.token);
+    const read = async (url: string) => {
+      const access = renewal ? await renewal : initial;
+      return this.request(new URL(url), access.token, {}, renewal ? undefined : renew);
+    };
+    const list = (await read(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs}`)) as {
       messages?: Array<{ id: string; threadId?: string }>;
       nextPageToken?: string;
     };
@@ -167,7 +189,7 @@ export class GoogleDirectConnector {
       const batch = ids.slice(i, i + 8);
       const fetched = await Promise.all(
         batch.map(async (item) => {
-          const msg = (await this.api(
+          const msg = (await read(
             `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
           )) as {
             id: string;

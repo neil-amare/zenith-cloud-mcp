@@ -1226,16 +1226,14 @@ export class MondayConnector {
     // Reconcile deleted comments only on items whose updates did not hit the per-item limit of 25
     if (errors.length === 0 && items.length > 0) {
       const seenUpdateIds = new Set(saved.map((u) => u.id));
-      for (const it of items) {
-        const iid = String(it.id || "");
-        if (!iid) continue;
-        const rawUpds = Array.isArray(it.updates) ? it.updates : [];
-        if (rawUpds.length >= 25) continue;
+      const completeIds = items
+        .filter(it => it.id && Array.isArray(it.updates) && it.updates.length < 25)
+        .map(it => String(it.id));
+      for (let i = 0; i < completeIds.length; i += 100) {
         const existingUpds = await this.db
-          .prepare("SELECT id FROM monday_updates WHERE item_id = ?1")
-          .bind(iid)
-          .all<{ id: string }>()
-          .catch(() => ({ results: [] as Array<{ id: string }> }));
+          .prepare("SELECT id FROM monday_updates WHERE item_id IN (SELECT value FROM json_each(?1))")
+          .bind(JSON.stringify(completeIds.slice(i, i + 100)))
+          .all<{ id: string }>();
         for (const row of existingUpds.results) {
           if (!seenUpdateIds.has(row.id)) {
             stmts.push(this.db.prepare("DELETE FROM monday_updates WHERE id = ?1").bind(row.id));

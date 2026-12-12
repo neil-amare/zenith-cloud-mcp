@@ -45,6 +45,29 @@ describe("Monday status doneLabels, subitem discovery, discrepancy detection, an
     while (openDbs.length) openDbs.pop()?.close();
   });
 
+  it("groups reconciliation reads and preserves comments on incomplete cards", async () => {
+    const { sqlite, db } = makeMigratedD1();
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    for (let id = 1; id <= 102; id++) {
+      sqlite.prepare("INSERT INTO monday_items(id,board_id,name,updated_at,captured_at) VALUES (?,'board','task',?,?)").run(String(id), now, now);
+      sqlite.prepare("INSERT INTO monday_updates(id,item_id,created_at,captured_at) VALUES (?,?,?,?)").run("old" + id, String(id), now, now);
+    }
+    const connector = new MondayConnector(db, "test-key", "https://example.test");
+    vi.spyOn(connector, "graphql").mockImplementation(async (_, vars) => {
+      const items = (vars?.ids as string[]).map(id => {
+        if (id === "1") return { id };
+        if (id === "2") return { id, updates: Array.from({ length: 25 }, () => ({})) };
+        return { id, updates: [] };
+      });
+      return { status: 200, data: { data: { items } } };
+    });
+    const prepare = vi.spyOn(db, "prepare");
+    await connector.syncRecentUpdates();
+    expect(sqlite.prepare("SELECT id FROM monday_updates ORDER BY id").all()).toEqual([{ id: "old1" }, { id: "old2" }]);
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes("FROM monday_updates WHERE item_id"))).toHaveLength(1);
+  });
+
   it("extracts doneLabels from status settings_str and skips absent metadata", () => {
     const done = extractDoneLabelsFromSettings(JSON.stringify({
       done_colors: [1, 5, 99],

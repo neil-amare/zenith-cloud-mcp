@@ -227,9 +227,7 @@ export function getLocalFtsGeneration(db: D1Database): number {
   return ftsGenByDb.get(db as unknown as object) ?? 0;
 }
 
-export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<number> {
-  if (docs.length === 0) return 0;
-  markFtsWrite(db);
+function prepareSearchWrites(db: D1Database, docs: FtsDoc[]) {
   const nowIso = new Date().toISOString();
   // Pack 7 rows per INSERT statement (7 * 12 = 84 bound params, below D1's 100-param limit per statement)
   const v2Stmts: D1PreparedStatement[] = [];
@@ -264,18 +262,36 @@ export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<num
              body = excluded.body,
              link = COALESCE(excluded.link, search_docs.link),
              deleted = 0,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at
+           WHERE search_docs.owner_user_id IS NOT excluded.owner_user_id
+              OR search_docs.source IS NOT excluded.source
+              OR search_docs.ref_id IS NOT excluded.ref_id
+              OR search_docs.container IS NOT excluded.container
+              OR search_docs.author IS NOT excluded.author
+              OR search_docs.ts_ms IS NOT excluded.ts_ms
+              OR search_docs.ts_iso IS NOT excluded.ts_iso
+              OR search_docs.title IS NOT excluded.title
+              OR search_docs.body IS NOT excluded.body
+              OR search_docs.link IS NOT COALESCE(excluded.link, search_docs.link)
+              OR search_docs.deleted IS NOT excluded.deleted`,
         )
         .bind(...binds),
     );
   }
+  return v2Stmts;
+}
+
+export async function upsertFtsDocs(db: D1Database, docs: FtsDoc[]): Promise<number> {
+  if (docs.length === 0) return 0;
+  markFtsWrite(db);
   try {
+    const v2Stmts = prepareSearchWrites(db, docs);
     for (let i = 0; i < v2Stmts.length; i += 80) {
       await db.batch(v2Stmts.slice(i, i + 80));
     }
     return docs.length;
-  } catch {
-    // Fallback when running against a pre-0008 mock DB or unmigrated instance
+  } catch (error) {
+    if (!/no such table:\s*(search_docs|search_fts_v2)/i.test(String(error))) throw error;
   }
   const stmts: D1PreparedStatement[] = [];
   for (const d of docs) {
@@ -353,54 +369,125 @@ export async function recordTombstones(
   return items.length;
 }
 
-export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: number; monday: number; mondayUpdates: number; amare: number; gmail: number; drive: number; wordpress: number; checkout: number; cms: number; klaviyo: number }> {
-  const lockHolder = await acquireD1Lock(db, "lock:fts:rebuild", 60_000);
-  if (!lockHolder) {
-    return { pumble: 0, monday: 0, mondayUpdates: 0, amare: 0, gmail: 0, drive: 0, wordpress: 0, checkout: 0, cms: 0, klaviyo: 0 };
-  }
-  await putSourceSnapshot(db, "fts_rebuild_state", { status: "in_progress", startedAt: new Date().toISOString() }).catch(() => {});
-  try {
-  await db.prepare("DELETE FROM search_docs").run().catch(() => {});
-  await db.prepare("DELETE FROM search_fts").run().catch(() => {});
-  const [pplRows, pumRows, monRows, monUpdRows, awRows, gmailRows, driveRows, snapRows] = await Promise.all([
-    db.prepare("SELECT id, COALESCE(NULLIF(display_name, ''), name) as name FROM pumble_people").all<{ id: string; name: string }>(),
-    db
-      .prepare(
-        `SELECT m.id, COALESCE(c.name, m.channel_id) as ch, COALESCE(m.author_name, '') as author, m.text, m.ts
-         FROM pumble_messages m INNER JOIN pumble_channels c ON c.id = m.channel_id
-         WHERE m.deleted = 0 AND ${sharedPumbleChannelSql} ORDER BY m.ts DESC LIMIT 2000`,
-      )
-      .all<{ id: string; ch: string; author: string; text: string; ts: number }>(),
-    db
-      .prepare(
-        "SELECT i.id, COALESCE(b.name, i.board_id) as board, i.name, COALESCE(i.creator, '') as creator, COALESCE(i.updated_at, '') as updated_at, i.search_text FROM monday_items i LEFT JOIN monday_boards b ON b.id = i.board_id WHERE i.deleted = 0 AND i.archived = 0 AND LOWER(COALESCE(b.kind, '')) != 'private' ORDER BY i.updated_at DESC LIMIT 5000",
-      )
-      .all<{ id: string; board: string; name: string; creator: string; updated_at: string; search_text: string }>(),
-    db
-      .prepare(
-        "SELECT u.id, u.item_id, u.item_name, u.author_name, u.body, u.created_at FROM monday_updates u LEFT JOIN monday_boards b ON b.id = u.board_id WHERE LOWER(COALESCE(b.kind, '')) != 'private' ORDER BY u.created_at DESC LIMIT 500",
-      )
-      .all<{ id: string; item_id: string; item_name: string; author_name: string; body: string; created_at: string }>(),
-    db
-      .prepare("SELECT id, owner_user_id, conv_id, conv_name, author_name, body, created_at FROM amare_posts WHERE COALESCE(deleted, 0) = 0 ORDER BY created_at DESC LIMIT 2000")
-      .all<{ id: string; owner_user_id: string; conv_id: string; conv_name: string; author_name: string; body: string; created_at: string }>(),
-    db
-      .prepare("SELECT id, owner_user_id, account_email, sender, subject, snippet, ts FROM gmail_messages ORDER BY ts DESC LIMIT 800")
-      .all<{ id: string; owner_user_id: string; account_email: string; sender: string; subject: string; snippet: string; ts: string }>(),
-    db
-      .prepare("SELECT id, owner_user_id, account_email, name, mime_type, modified_at, web_view_link FROM drive_files WHERE trashed = 0 ORDER BY modified_at DESC LIMIT 1200")
-      .all<{ id: string; owner_user_id: string; account_email: string; name: string; mime_type: string; modified_at: string; web_view_link: string | null }>(),
-    db
-      .prepare("SELECT kind, payload_json, updated_at FROM source_snapshots WHERE kind IN ('wordpress_pages', 'checkout_state', 'checkout_overview', 'cms_summary', 'klaviyo_summary')")
-      .all<{ kind: string; payload_json: string; updated_at: string }>()
-      .catch(() => ({ results: [] as Array<{ kind: string; payload_json: string; updated_at: string }> })),
-  ]);
+const REPAIR_LOCK = "lock:fts:rebuild";
+const REPAIR_STATE = "fts_rebuild_state";
+const PAGE_SIZE = 350;
 
-  const peopleById = new Map(pplRows.results.map((p) => [p.id, p.name]));
+const stores = [
+  {
+    name: "pumble", key: "'pumble:' || r.id",
+    from: `pumble_messages r JOIN pumble_channels c ON c.id=r.channel_id
+      WHERE r.deleted=0 AND ${sharedPumbleChannelSql}`,
+    fields: `c.name AS container, COALESCE(r.author_name,'') AS author, r.ts,
+      c.name AS title, r.text AS body, c.captured_at AS parentVersion`,
+  },
+  {
+    name: "monday", key: "'monday:' || r.id",
+    from: `monday_items r LEFT JOIN monday_boards b ON b.id=r.board_id
+      WHERE r.deleted=0 AND r.archived=0 AND lower(COALESCE(b.kind,''))<>'private'`,
+    fields: `COALESCE(b.name,r.board_id) AS container, COALESCE(r.creator,'') AS author,
+      COALESCE(r.updated_at,'') AS ts, r.name AS title, r.search_text AS body, b.captured_at AS parentVersion`,
+  },
+  {
+    name: "monday_update", key: "'monday_update:' || r.id",
+    from: `monday_updates r LEFT JOIN monday_boards b ON b.id=r.board_id
+      WHERE lower(COALESCE(b.kind,''))<>'private'`,
+    fields: `r.item_id AS itemId, r.item_name AS container, r.author_name AS author,
+      r.created_at AS ts, r.item_name AS title, r.body, b.captured_at AS parentVersion`,
+  },
+  {
+    name: "amare", key: "'amare:' || r.owner_user_id || ':' || r.id",
+    from: "amare_posts r WHERE r.deleted=0",
+    fields: `r.owner_user_id AS ownerUserId, COALESCE(NULLIF(r.conv_name,''),r.conv_id) AS container, r.author_name AS author,
+      r.created_at AS ts, r.conv_name AS title, r.body, NULL AS parentVersion`,
+  },
+  {
+    name: "gmail", key: "'gmail:' || r.owner_user_id || ':' || r.id",
+    from: "gmail_messages r WHERE 1",
+    fields: `r.owner_user_id AS ownerUserId, r.account_email AS container, r.sender AS author,
+      r.ts, r.subject AS title, r.subject || ' ' || r.snippet AS body, NULL AS parentVersion`,
+  },
+  {
+    name: "drive", key: "'drive:' || r.owner_user_id || ':' || r.id",
+    from: "drive_files r WHERE r.trashed=0",
+    fields: `r.owner_user_id AS ownerUserId, r.account_email AS container, '' AS author,
+      r.modified_at AS ts, r.name AS title, r.web_view_link AS link,
+      r.name || ' ' || r.mime_type || ' ' || COALESCE(r.web_view_link,'') AS body, NULL AS parentVersion`,
+  },
+] as const;
+
+interface StoreRow {
+  cursor: number;
+  version: string;
+  parentVersion: string | null;
+  docKey: string;
+  ownerUserId?: string;
+  id: string;
+  itemId?: string;
+  container: string;
+  author: string;
+  ts: string | number;
+  title: string;
+  body: string;
+  link?: string | null;
+}
+
+const emptyCounts = {
+  pumble: 0, monday: 0, mondayUpdates: 0, amare: 0, gmail: 0, drive: 0,
+  wordpress: 0, checkout: 0, cms: 0, klaviyo: 0,
+};
+
+interface RepairProgress {
+  status: "in_progress";
+  startedAt: string;
+  store: number;
+  cursor: number;
+  counts: typeof emptyCounts;
+  snapshotRevision?: string;
+}
+
+export async function searchRepairPending(db: D1Database) {
+  const state = await getSourceSnapshot<{ status: string }>(db, REPAIR_STATE);
+  return state?.payload?.status === "in_progress" || state?.payload?.status === "queued";
+}
+
+export async function queueEmptyIndexRepair(db: D1Database): Promise<boolean> {
+  try {
+    if (await db.prepare("SELECT 1 FROM search_docs WHERE deleted=0 LIMIT 1").first()) return false;
+  } catch (error) {
+    // Legacy indexes support reads and writes but lack the repair tables.
+    if (/no such table:.*search_docs/i.test(String(error))) return false;
+    throw error;
+  }
+  const now = new Date().toISOString();
+  await db.prepare(`INSERT INTO source_snapshots(kind,payload_json,updated_at)
+    SELECT 'fts_rebuild_state','{"status":"queued"}',?1
+    WHERE NOT EXISTS (SELECT 1 FROM search_docs WHERE deleted=0)
+    ON CONFLICT(kind) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
+    WHERE json_extract(source_snapshots.payload_json,'$.status')='complete'`).bind(now).run();
+  return true;
+}
+
+const snapshotQuery = `SELECT kind, payload_json, updated_at FROM source_snapshots
+  WHERE kind IN ('wordpress_pages', 'checkout_state', 'checkout_overview', 'cms_summary', 'klaviyo_summary')
+  ORDER BY kind`;
+
+type SearchSnapshot = { kind: string; payload_json: string; updated_at: string };
+
+function snapshotDocs(snapshots: SearchSnapshot[]) {
   const snapByKind = new Map<string, { payload: unknown; updatedAt: string }>();
-  for (const s of snapRows.results) {
+  const authoritative = new Set<string>();
+  for (const s of snapshots) {
     const parsed = safeJsonParse<unknown>(s.payload_json, null);
-    if (!parsed.corrupt && parsed.value !== null) snapByKind.set(s.kind, { payload: parsed.value, updatedAt: s.updated_at });
+    if (parsed.corrupt || !parsed.value || typeof parsed.value !== "object") throw new Error(`Invalid search snapshot: ${s.kind}`);
+    const value = parsed.value as Record<string, unknown>;
+    if (s.kind === "wordpress_pages" && Array.isArray(value)) authoritative.add("wordpress");
+    if (value.complete === true) {
+      if (s.kind === "checkout_state" && Array.isArray(value.pages) && Array.isArray(value.offers)) authoritative.add("checkout");
+      if (s.kind === "cms_summary" && Array.isArray(value.publishedPagesList) && Array.isArray(value.activeCampaigns)) authoritative.add("cms");
+      if (s.kind === "klaviyo_summary" && Array.isArray(value.allCampaigns) && Array.isArray(value.flows)) authoritative.add("klaviyo");
+    }
+    snapByKind.set(s.kind, { payload: parsed.value, updatedAt: s.updated_at });
   }
   const wpSnap = (snapByKind.get("wordpress_pages") ?? null) as { payload: Array<{ id?: number; slug?: string; title?: string; modified?: string; status?: string }>; updatedAt: string } | null;
   const chkSnap = (snapByKind.get("checkout_state") ?? snapByKind.get("checkout_overview") ?? null) as { payload: { pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }; updatedAt: string } | null;
@@ -413,29 +500,6 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
   let cmsCount = 0;
   let klavCount = 0;
 
-  for (const m of pumRows.results) {
-    const cleanText = resolvePumbleMentions(m.text, peopleById);
-    const parsedTs = parseUtcTimestamp(m.ts, { naiveTimezone: "UTC", numericUnit: "auto" });
-    docs.push({ docKey: `pumble:${m.id}`, ownerUserId: WORKSPACE_USER_ID, source: "pumble", refId: m.id, container: m.ch, author: m.author, ts: parsedTs?.isoUtc || "", title: m.ch, body: cleanText.slice(0, 3000) });
-  }
-  for (const it of monRows.results) {
-    docs.push({ docKey: `monday:${it.id}`, ownerUserId: WORKSPACE_USER_ID, source: "monday", refId: it.id, container: it.board, author: it.creator, ts: it.updated_at, title: it.name, body: it.search_text.slice(0, 3000) });
-  }
-  for (const u of monUpdRows.results) {
-    docs.push({ docKey: `monday_update:${u.id}`, ownerUserId: WORKSPACE_USER_ID, source: "monday_update", refId: u.item_id, container: u.item_name, author: u.author_name, ts: u.created_at, title: u.item_name, body: u.body.slice(0, 3000) });
-  }
-  for (const a of awRows.results) {
-    const uid = a.owner_user_id || WORKSPACE_USER_ID;
-    docs.push({ docKey: `amare:${uid}:${a.id}`, ownerUserId: uid, source: "amare", refId: a.id, container: a.conv_name || a.conv_id, author: a.author_name, ts: a.created_at, title: a.conv_name, body: a.body.slice(0, 3000) });
-  }
-  for (const g of gmailRows.results) {
-    const uid = g.owner_user_id || WORKSPACE_USER_ID;
-    docs.push({ docKey: `gmail:${uid}:${g.id}`, ownerUserId: uid, source: "gmail", refId: g.id, container: g.account_email, author: g.sender, ts: g.ts, title: g.subject, body: `${g.subject} ${g.snippet}`.slice(0, 3000) });
-  }
-  for (const d of driveRows.results) {
-    const uid = d.owner_user_id || WORKSPACE_USER_ID;
-    docs.push({ docKey: `drive:${uid}:${d.id}`, ownerUserId: uid, source: "drive", refId: d.id, container: d.account_email, author: "", ts: d.modified_at, title: d.name, body: `${d.name} ${d.mime_type} ${d.web_view_link || ""}`.slice(0, 3000), link: d.web_view_link });
-  }
   for (const p of wpSnap?.payload || []) {
     const id = String(p.id ?? p.slug ?? "");
     if (!id) continue;
@@ -481,24 +545,144 @@ export async function rebuildFtsFromStore(db: D1Database): Promise<{ pumble: num
     docs.push({ docKey: `klaviyo:flow:${f.id}`, ownerUserId: WORKSPACE_USER_ID, source: "klaviyo", refId: f.id, container: "klaviyo_flows", author: "", ts: String(f.updated || klavSnap?.updatedAt || ""), title: String(f.name || f.id), body: `${f.name || ""} ${f.status || ""}` });
   }
 
-  await upsertFtsDocs(db, docs);
-  const counts = {
-    pumble: pumRows.results.length,
-    monday: monRows.results.length,
-    mondayUpdates: monUpdRows.results.length,
-    amare: awRows.results.length,
-    gmail: gmailRows.results.length,
-    drive: driveRows.results.length,
-    wordpress: wpCount,
-    checkout: chkCount,
-    cms: cmsCount,
-    klaviyo: klavCount,
-  };
-  const totalDocs = Object.values(counts).reduce((a, b) => a + b, 0);
-  await putSourceSnapshot(db, "fts_rebuild_state", { status: "complete", completedAt: new Date().toISOString(), totalDocs, counts }).catch(() => {});
-  return counts;
+  return { docs, authoritative, counts: { wordpress: wpCount, checkout: chkCount, cms: cmsCount, klaviyo: klavCount } };
+}
+
+// Personal Monday copies come from live account sync. Only the workspace
+// copies can be reconstructed from the shared Monday tables.
+function repairScope(source: string) {
+  return source === "monday" || source === "monday_update"
+    ? " AND owner_user_id = '__workspace__'"
+    : "";
+}
+
+function verifySearchCoverage(db: D1Database, docs: FtsDoc[]) {
+  const mismatches = stores.map(store => {
+    const owner = PRIVATE_USER_SOURCES.has(store.name) ? "r.owner_user_id" : "'__workspace__'";
+    return `EXISTS (
+      SELECT count(*) FROM (
+        SELECT ${store.key} AS doc_key, ${owner} AS owner_user_id FROM ${store.from}
+      ) eligible LEFT JOIN search_docs d ON d.doc_key=eligible.doc_key
+        AND d.owner_user_id=eligible.owner_user_id AND d.source='${store.name}' AND d.deleted=0
+      HAVING count(*) <> count(d.id) OR count(*) <> (
+        SELECT count(*) FROM search_docs WHERE source='${store.name}' AND deleted=0${repairScope(store.name)}
+      )
+    )`;
+  });
+  // Run in the same batch as the final checkpoint. An earlier page may have
+  // changed while a later source was being repaired.
+  mismatches.push(`EXISTS (SELECT 1 FROM json_each(?1) k WHERE NOT EXISTS (
+    SELECT 1 FROM search_docs d WHERE d.doc_key=k.value AND d.deleted=0 AND d.owner_user_id=?2
+  ))`);
+  return db.prepare(`UPDATE source_snapshots SET payload_json='{"status":"queued"}'
+    WHERE kind='fts_rebuild_state' AND (${mismatches.join(" OR ")})`)
+    .bind(JSON.stringify(docs.map(doc => doc.docKey)), WORKSPACE_USER_ID);
+}
+
+export async function rebuildFtsFromStore(db: D1Database, maxPages = Infinity) {
+  const holder = await acquireD1Lock(db, REPAIR_LOCK, 60_000);
+  if (!holder) throw new Error("Search repair is already running or the lease is unavailable");
+  try {
+    const previous = await getSourceSnapshot<RepairProgress>(db, REPAIR_STATE);
+    const saved = previous?.payload;
+    const progress: RepairProgress = saved?.status === "in_progress" && saved.counts && Number.isInteger(saved.store)
+      ? saved
+      : { status: "in_progress", startedAt: new Date().toISOString(), store: 0, cursor: 0, counts: { ...emptyCounts } };
+
+    // D1 rolls back the whole batch if the lease or source revision changed.
+    // A failed check violates source_snapshots.payload_json's NOT NULL constraint.
+    const commit = async (writes: D1PreparedStatement[], state: object, check = "1", params: (number | string)[] = []) => {
+      const now = Date.now();
+      const checkpoint = db.prepare(`INSERT INTO source_snapshots(kind, payload_json, updated_at)
+        VALUES ('fts_rebuild_state', CASE WHEN
+          EXISTS (SELECT 1 FROM distributed_locks WHERE lock_key='lock:fts:rebuild' AND holder=?1
+            AND expires_at_ms > (julianday('now') - 2440587.5) * 86400000)
+          AND (${check}) THEN ?2 END, ?3)
+        ON CONFLICT(kind) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at`)
+        .bind(holder, JSON.stringify(state), new Date(now).toISOString(), ...params);
+      const renew = db.prepare("UPDATE distributed_locks SET expires_at_ms=?1 WHERE lock_key=?2 AND holder=?3")
+        .bind(now + 60_000, REPAIR_LOCK, holder);
+      const batch = await db.batch([checkpoint, renew, ...writes]);
+      if (writes.length) markFtsWrite(db);
+      return batch;
+    };
+
+    await commit([], progress);
+    const people = new Map<string, string>();
+    if (progress.store === 0) {
+      const rows = await db.prepare("SELECT id, COALESCE(NULLIF(display_name,''),name) AS name FROM pumble_people")
+        .all<{ id: string; name: string }>();
+      for (const row of rows.results) people.set(row.id, row.name);
+    }
+
+    let pages = 0;
+    while (progress.store < stores.length) {
+      const store = stores[progress.store];
+      const page = (param: string) => `SELECT r.rowid AS cursor, r.id, r.captured_at AS version, ${store.key} AS docKey, ${store.fields}
+        FROM ${store.from} AND r.rowid > ${param} ORDER BY r.rowid LIMIT ${PAGE_SIZE}`;
+      const cursor = progress.cursor;
+      const { results } = await db.prepare(page("?1")).bind(cursor).all<StoreRow>();
+      const docs = results.map((r): FtsDoc => ({
+        docKey: r.docKey,
+        ownerUserId: r.ownerUserId,
+        source: store.name,
+        refId: r.itemId ?? r.id,
+        container: r.container,
+        author: r.author,
+        ts: typeof r.ts === "number" ? parseUtcTimestamp(r.ts, { naiveTimezone: "UTC", numericUnit: "auto" })?.isoUtc ?? "" : r.ts,
+        title: r.title,
+        body: (store.name === "pumble" ? resolvePumbleMentions(r.body, people) : r.body).slice(0, 3000),
+        link: r.link,
+      }));
+      const countKey = store.name === "monday_update" ? "mondayUpdates" : store.name;
+      progress.counts[countKey] += docs.length;
+      const writes = prepareSearchWrites(db, docs);
+      if (results.length < PAGE_SIZE) {
+        writes.push(db.prepare(`DELETE FROM search_docs WHERE source=?1${repairScope(store.name)}
+          AND doc_key NOT IN (SELECT ${store.key} FROM ${store.from})`).bind(store.name));
+        progress.store++;
+        progress.cursor = 0;
+      } else {
+        progress.cursor = results[results.length - 1].cursor;
+      }
+      const revision = results.map(r => [r.cursor, r.docKey, r.version, r.parentVersion]);
+      const check = `(SELECT json_group_array(json_array(cursor,docKey,version,parentVersion))
+        FROM (${page("?4")})) = ?5`;
+      await commit(writes, progress, check, [cursor, JSON.stringify(revision)]);
+      if (++pages >= maxPages) return null;
+    }
+
+    const { results } = await db.prepare(snapshotQuery).all<SearchSnapshot>();
+    const { docs, counts, authoritative } = snapshotDocs(results);
+    const revision = JSON.stringify(results.map(row => [row.kind, row.updated_at]));
+    const check = `(SELECT json_group_array(json_array(kind,updated_at)) FROM (${snapshotQuery})) = ?4
+      AND NOT EXISTS (SELECT 1 FROM distributed_locks
+        WHERE lock_key IN ('sync:lease:wordpress','sync:lease:cms','sync:lease:klaviyo','sync:lease:checkout')
+        AND expires_at_ms > (julianday('now') - 2440587.5) * 86400000)`;
+    if (progress.snapshotRevision !== revision) {
+      progress.snapshotRevision = revision;
+      progress.cursor = 0;
+    }
+    for (let i = progress.cursor; i < docs.length; i += PAGE_SIZE) {
+      progress.cursor = i + PAGE_SIZE;
+      await commit(prepareSearchWrites(db, docs.slice(i, i + PAGE_SIZE)), progress, check, [revision]);
+      if (++pages >= maxPages) return null;
+    }
+    const prune: D1PreparedStatement[] = [];
+    for (const source of authoritative) {
+      const keys = docs.filter(doc => doc.source === source).map(doc => doc.docKey);
+      prune.push(db.prepare(`DELETE FROM search_docs WHERE source=?1
+        AND doc_key NOT IN (SELECT value FROM json_each(?2))`).bind(source, JSON.stringify(keys)));
+    }
+    const indexed = { ...progress.counts, ...counts };
+    const totalDocs = Object.values(indexed).reduce((sum, count) => sum + count, 0);
+    const batch = await commit([...prune, verifySearchCoverage(db, docs)], {
+      status: "complete", completedAt: new Date().toISOString(), totalDocs, counts: indexed,
+    }, check, [revision]);
+    if (batch.at(-1)?.meta?.changes) return null;
+    return indexed;
   } finally {
-    if (lockHolder) await releaseD1Lock(db, "lock:fts:rebuild", lockHolder);
+    await releaseD1Lock(db, REPAIR_LOCK, holder);
   }
 }
 
@@ -510,8 +694,19 @@ export async function queryFts(db: D1Database, query: string, sources?: string[]
   const cap = Math.min(Math.max(limit, 1), 100);
   // Private sources (amare, gmail, drive) are strictly scoped to actorUserId (never fall back to __workspace__).
   // Shared company sources (pumble, monday, wordpress, checkout, cms, klaviyo) allow actorUserId OR __workspace__.
-  const ownerClause =
-    "(d.owner_user_id = ?2 OR (d.owner_user_id = ?3 AND d.source NOT IN ('amare', 'gmail', 'drive')))";
+  const ownerClause = `(d.owner_user_id = ?2 OR (d.owner_user_id = ?3 AND d.source NOT IN ('amare', 'gmail', 'drive')))
+    AND (d.source <> 'pumble' OR EXISTS (
+      SELECT 1 FROM pumble_messages m JOIN pumble_channels c ON c.id=m.channel_id
+      WHERE m.id=d.ref_id AND m.deleted=0 AND ${sharedPumbleChannelSql}
+    ))
+    AND (d.owner_user_id <> ?3 OR d.source <> 'monday' OR EXISTS (
+      SELECT 1 FROM monday_items i LEFT JOIN monday_boards b ON b.id=i.board_id
+      WHERE i.id=d.ref_id AND i.deleted=0 AND i.archived=0 AND lower(COALESCE(b.kind,''))<>'private'
+    ))
+    AND (d.owner_user_id <> ?3 OR d.source <> 'monday_update' OR EXISTS (
+      SELECT 1 FROM monday_updates u LEFT JOIN monday_boards b ON b.id=u.board_id
+      WHERE u.id=substr(d.doc_key,length('monday_update:')+1) AND lower(COALESCE(b.kind,''))<>'private'
+    ))`;
   const lastWrite = lastFtsWriteMsByDb.get(db as unknown as object) ?? 0;
   const canUseReplica =
     Date.now() - lastWrite > REPLICA_WRITE_GRACE_MS &&
