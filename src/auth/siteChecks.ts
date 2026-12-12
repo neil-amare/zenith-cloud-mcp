@@ -8,14 +8,19 @@ const checkoutOrigin = "https://ck.tryzenith.ph";
 
 export function inspectOffer(text: string, expected: CheckoutExpectation) {
   const visible = text.replace(/\s+/g, " ").toLowerCase();
-  const prices = [...visible.matchAll(/(?:₱|php)\s*([\d,]+(?:\.\d{1,2})?)(?![\d.])/gi)];
+  const payable = visible.replace(/(?:original price|save|shipping)\s*:?\s*(?:₱|php)\s*[\d,.]+/gi, "")
+    .replace(/(?:₱|php)\s*[\d,.]+\s*(?:off|shipping)\b/gi, "");
+  const bundle = visible.match(/\bbuy\s+(\d+)\s+get\s+(\d+)\s+(?:free|\d+%\s+off)\b/i);
+  const prices = [...payable.matchAll(/(?:₱|php)\s*([\d,]+(?:\.\d{1,2})?)(?![\d.])/gi)];
   const quantities = [
     ...visible.matchAll(/(?:qty|quantity)\s*[:x]?\s*(\d+)\b|\b(\d+)\s*(?:pcs?|pieces?|bottles?|jars?|packs?|x)\b/gi),
   ];
   return {
     offerVisible: visible.includes(expected.offer.toLowerCase()),
     priceVisible: prices.some((m) => Number(m[1].replaceAll(",", "")) === expected.price),
-    quantityVisible: quantities.some((m) => Number(m[1] || m[2]) === expected.quantity),
+    quantityVisible: bundle
+      ? Number(bundle[1]) + Number(bundle[2]) === expected.quantity
+      : quantities.some((m) => Number(m[1] || m[2]) === expected.quantity),
   };
 }
 
@@ -57,13 +62,6 @@ async function visit(
     if (!entry?.ok() || page.url() !== landing.href) throw new Error("Landing page unavailable");
     const pageMs = Date.now() - start;
     const present = await page.evaluate((target) => {
-      const clean = (value: string) => {
-        const url = new URL(value, document.baseURI);
-        url.hash = "";
-        for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"])
-          url.searchParams.delete(key);
-        return url.href;
-      };
       return Array.from(document.querySelectorAll("a[href], [data-checkout-url], [data-url], form[action]")).some(
         (el) => {
           if (!el.getClientRects().length || getComputedStyle(el).visibility === "hidden") return false;
@@ -71,7 +69,12 @@ async function visit(
             const raw = el.getAttribute(key);
             if (!raw) return false;
             try {
-              return clean(raw) === target;
+              const url = new URL(raw, document.baseURI);
+              url.hash = "";
+              for (const name of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
+                url.searchParams.delete(name);
+              }
+              return url.href === target;
             } catch {
               return false;
             }
@@ -81,11 +84,15 @@ async function visit(
     }, checkout.href);
     if (!present) throw new Error("Link missing");
     const response = await page.goto(checkout.href, { waitUntil: "domcontentloaded", timeout: 15000 });
-    const visible = await page.locator("body").innerText({ timeout: 3000 });
-    const formVisible =
-      (await page
-        .locator('input[type="tel"]:visible, input[autocomplete="tel"]:visible, input[name*="phone" i]:visible')
-        .count()) > 0;
+    const phone = page.locator('input#phone:visible, input[type="tel"]:visible, input[autocomplete="tel"]:visible, input[name*="phone" i]:visible');
+    const formVisible = await phone.first().waitFor({ state: "visible", timeout: 5000 }).then(() => true, () => false);
+    const visible = await page.evaluate(() => {
+      const choices = Array.from(document.querySelectorAll<HTMLElement>('[aria-checked="true"], [aria-selected="true"], .cursor-pointer'));
+      const selected = choices.filter(el => el.getClientRects().length && (
+        el.matches('[aria-checked="true"], [aria-selected="true"]') || /^selected\b/i.test(el.innerText.trim())
+      ) && /₱|PHP/i.test(el.innerText));
+      return selected.length === 1 ? selected[0].innerText : "";
+    });
     const report: BrowserReport = {
       device,
       expected,

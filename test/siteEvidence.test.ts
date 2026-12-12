@@ -165,3 +165,12 @@ it("pages incidents and requires fresh browser checks for both devices and a new
     sqlite.close();
   }
 });
+it("matches the selected bundle and ignores crossed out prices, discounts and shipping", () => {
+  const offer = { offer: "Buy 2 Get 1 Free", price: 1498, quantity: 3, currency: "PHP" as const };
+  const selected = "SELECTED Buy 2 Get 1 Free + ₱300 OFF SAVE ₱1,199.00 ORIGINAL PRICE: ₱2697 ₱1,498 FREE Shipping";
+  expect(inspectOffer(selected, offer)).toEqual({ offerVisible: true, priceVisible: true, quantityVisible: true });
+  for (const price of [300, 1199, 2697]) expect(inspectOffer(selected, { ...offer, price }).priceVisible).toBe(false);
+  expect(inspectOffer("SELECTED Starter Pack ₱899", offer)).toEqual({
+    offerVisible: false, priceVisible: false, quantityVisible: false,
+  });
+});
