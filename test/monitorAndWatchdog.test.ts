@@ -252,8 +252,8 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(shared.openAsks).toEqual([]);
     expect(shared.savedViews).toEqual([]);
     expect(shared.counts.privateHiddenCount).toBe(0);
-    const gmailSource = shared.sources.find((s) => s.source === "gmail");
-    expect(gmailSource?.lastError).toBeNull();
+    expect(shared.sources).toHaveLength(shared.counts.totalSources);
+    expect(shared.sources.every((s) => !s.perTeammate)).toBe(true);
     expect(JSON.stringify(shared)).not.toContain("Secret Gmail OAuth error");
     expect(JSON.stringify(shared)).not.toContain("Secret salary query");
 
@@ -490,6 +490,43 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(ms.first_brief_at).toBe("2026-12-12T02:00:00.000Z");
   });
 
+  it("keeps missing, late and incomplete shared syncs out of the live count", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T20:00:00+08:00");
+    const insert = sqlite.prepare("INSERT INTO sync_state (source, status, last_sync_at, cursor_meta_json) VALUES (?, 'complete', ?, ?)");
+    insert.run("pumble", new Date(now - 21 * 60000).toISOString(), "{}");
+    insert.run("monday", new Date(now).toISOString(), JSON.stringify({ fetchedCount: 9, expectedCount: 12 }));
+    insert.run("checkout", new Date(now - 90 * 60000).toISOString(), "{}");
+    insert.run("cms", null, "{}");
+    const snapshot = await buildMonitorSnapshot(db, "u1", { nowMs: now });
+    expect(snapshot.counts.healthySources).toBe(1);
+    expect(snapshot.counts.totalSources).toBe(6);
+    expect(snapshot.sources.find(s => s.source === "pumble")?.status).toBe("stale");
+    expect(snapshot.sources.find(s => s.source === "monday")?.status).toBe("partial");
+    expect(snapshot.alerts.filter(a => a.level !== "info")).toHaveLength(5);
+  });
+
+  it("uses board completion labels, separates reference rows and filters tasks before pagination", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = new Date().toISOString();
+    const board = sqlite.prepare("INSERT INTO monday_boards (id, name, state, kind, columns_json, captured_at) VALUES (?, 'Board', 'active', 'share', ?, ?)");
+    board.run("links", JSON.stringify([{ id: "link", title: "Link", type: "link" }]), now);
+    board.run("tasks", JSON.stringify([{ id: "status", title: "Status", type: "status", doneLabels: ["Updated"] }]), now);
+    const add = sqlite.prepare("INSERT INTO monday_items (id, board_id, name, updated_at, columns_json, captured_at) VALUES (?, ?, 'Page', ?, ?, ?)");
+    add.run("link", "links", now, "{}", now);
+    for (const status of ["Updated", "Ideation", "For Review", "Docs", "Unknown"]) {
+      add.run(status, "tasks", now, JSON.stringify({ status }), now);
+    }
+    const snap = await buildMonitorSnapshot(db, "u1", { taskFilter: "ready", tasksLimit: 1 });
+    expect(snap.counts).toMatchObject({ referenceItems: 1, completedTasks: 1, activeTasks: 4, inProgressTasks: 2, readyTasks: 1, unknownStatusTasks: 1, tasksMatched: 1 });
+    expect(snap.tasks.map(t => t.status)).toEqual(["For Review"]);
+    expect(snap.tasksHasMore).toBe(false);
+    const review = await buildMonitorSnapshot(db, "u1", { taskFilter: "unknown" });
+    expect(review.tasks.map(t => t.status)).toEqual(["Unknown"]);
+  });
+
   it("separates ready, active workflow (in_progress), and needs status review (unknown) so ready + inProgress + unknown === active", async () => {
     const { sqlite, db } = makeSqliteD1("migrations");
     openDbs.push(sqlite);
@@ -501,7 +538,7 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     ins.run("s1", "Ready task", nowIso, JSON.stringify({ status: "Ready", owner: "Mika Santos" }), nowIso);
     ins.run("s2", "In progress task", nowIso, JSON.stringify({ status: "In Progress", owner: "Mika Santos" }), nowIso);
     ins.run("s3", "Stuck task", nowIso, JSON.stringify({ status: "Stuck", owner: "Mika Santos" }), nowIso);
-    ins.run("s4", "Unknown status task", nowIso, JSON.stringify({ status: "Ideation", owner: "Mika Santos" }), nowIso);
+    ins.run("s4", "Unknown status task", nowIso, JSON.stringify({ status: "Unmapped stage", owner: "Mika Santos" }), nowIso);
     ins.run("s5", "Blank status unassigned", nowIso, JSON.stringify({ status: "", owner: "" }), nowIso);
     ins.run("s6", "Done task", nowIso, JSON.stringify({ status: "Done", owner: "Mika Santos" }), nowIso);
     ins.run("s7", "Scrap task", nowIso, JSON.stringify({ status: "Scrap", owner: "Mika Santos" }), nowIso);
