@@ -216,7 +216,7 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
 
     .skip { position: absolute; left: -9999px; top: 8px; background: var(--ink); color: #fff; padding: 8px 12px; border-radius: 6px; font-size: 13px; font-weight: 500; }
     .skip:focus { left: 16px; z-index: 100; }
-    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; white-space: nowrap; }
     .shell { max-width: 920px; margin: 0 auto; padding: 0 24px; }
     .ink { color: var(--ink); }
     .mono { font-family: var(--mono); font-size: 12.5px; }
@@ -325,7 +325,7 @@ function pageShell(title: string, body: string, variant: "app" | "auth" = "app")
 
     /* Panels and tables */
     .panel { background: var(--surface); border: 1px solid var(--line-ctrl); border-radius: 10px; overflow: hidden; min-width: 0; max-width: 100%; }
-    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; max-width: 100%; }
+    .table-wrap { position: relative; overflow-x: auto; -webkit-overflow-scrolling: touch; min-width: 0; max-width: 100%; }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     th, td { text-align: left; padding: 10px 16px; height: 44px; line-height: 20px; border-bottom: 1px solid var(--line-row); vertical-align: middle; }
     th { height: 36px; padding-top: 8px; padding-bottom: 8px; font-size: 12px; font-weight: 500; color: var(--dim); white-space: nowrap; border-bottom-color: var(--line); }
