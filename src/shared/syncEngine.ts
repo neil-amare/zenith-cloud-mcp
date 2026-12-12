@@ -1,4 +1,4 @@
-import { scopedSyncStateKey } from "./syncScope.js";
+import { scopedSyncStateKey, validSnapshot } from "./syncScope.js";
 import { insertPortalNotification } from "./portalInbox.js";
 import type { AmareSyncProgress, AmareWorkConnector } from "../connectors/amareWork.js";
 import type { CheckoutConnector } from "../connectors/checkout.js";
@@ -28,6 +28,7 @@ import {
   recordTombstones,
   safeJsonParse,
   shortStableHash,
+  sourceSnapshotWrite,
   updateSyncState,
   upsertFtsDocs,
   upsertOpenAsks,
@@ -1373,7 +1374,7 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
   const newestMod = compactPages.reduce((acc, p) => {
     return maxIsoTimestamp(acc, p.modified || null) || acc;
   }, "");
-  const prevCorrupt = Boolean(prevWpSnap?.corrupt);
+  const prevCorrupt = Boolean(prevWpSnap && (!Array.isArray(prevWpSnap.payload) || prevWpSnap.payload.some(p => !p)));
   const uniqueIds = new Set(compactPages.map(page => String(page.id ?? page.slug ?? "")).filter(Boolean));
   if (allPages.length !== first.total || uniqueIds.size !== first.total || pagesFetched < first.totalPages) {
     const lastError = "Received " + uniqueIds.size + " distinct WordPress pages of " + first.total;
@@ -1481,18 +1482,32 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
     pages?: Array<Record<string, string>>;
     offers?: Array<Record<string, string>>;
     splitTests?: Array<Record<string, string>>;
+    complete?: boolean;
   }>(deps.db, "checkout_state");
 
   const ov = await deps.checkout.overview(refreshLive);
   if (!refreshLive) {
     return { ...ov, status: ov.complete ? "complete" : "partial", mode: "cache_only", feedInserted: 0 };
   }
+  const expectedCount = (ov.pagesExpected ?? ov.pagesCount) + (ov.offersExpected ?? ov.offersCount);
+  const fetchedCount = ov.pagesCount + ov.offersCount;
+  if (!ov.complete || !expectedCount || ov.pagesCount !== (ov.pagesExpected ?? ov.pagesCount) ||
+      ov.offersCount !== (ov.offersExpected ?? ov.offersCount) ||
+      ov.splitTestsCount !== (ov.splitTestsExpected ?? ov.splitTestsCount)) {
+    const lastError = `Checkout incomplete (pages ${ov.pagesCount}/${ov.pagesExpected ?? "?"}, offers ${ov.offersCount}/${ov.offersExpected ?? "?"}, splits ${ov.splitTestsCount}/${ov.splitTestsExpected ?? "?"})`;
+    await updateSyncState(deps.db, "checkout", {
+      status: "partial", expectedCount, fetchedCount, pagesFetched: ov.pagesFetched, lastError,
+    });
+    return { ...ov, complete: false, status: "partial", expectedCount, fetchedCount, lastError, feedInserted: 0 };
+  }
   const curState = {
     pages: ov.pagesRows || [],
     offers: ov.offersRows || [],
     splitTests: ov.splitTests || [],
   };
-  const prevCorrupt = Boolean(prevChkSnap?.corrupt);
+  const prev = prevChkSnap?.payload;
+  const prevCorrupt = prev?.complete === false || [prev?.pages, prev?.offers, prev?.splitTests]
+    .some(rows => rows != null && !Array.isArray(rows));
   const chkDiff = diffCheckoutState(prevCorrupt ? null : (prevChkSnap?.payload ?? null), curState);
 
   const capturedAt = new Date().toISOString();
@@ -1514,20 +1529,12 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
       });
     }
   }
-  const expectedCount =
-    (typeof ov.pagesExpected === "number" ? ov.pagesExpected : ov.pagesCount) +
-    (typeof ov.offersExpected === "number" ? ov.offersExpected : ov.offersCount);
-  const fetchedCount = ov.pagesCount + ov.offersCount;
-  const isCompleteCheckout = expectedCount > 0 && fetchedCount >= expectedCount;
-  // Write change_feed BEFORE advancing baseline snapshot; preserve last complete baseline if scrape was partial
   const inserted = await recordChangeFeed(deps.db, events);
-  await Promise.all([
-    ...((isCompleteCheckout && ov.complete) || !prevChkSnap?.payload
-      ? [putSourceSnapshot(deps.db, "checkout_state", { ...curState, complete: isCompleteCheckout && ov.complete })]
-      : []),
-    putSourceSnapshot(deps.db, "checkout_diff", chkDiff),
+  await deps.db.batch([
+    sourceSnapshotWrite(deps.db, "checkout_state", { ...curState, complete: true }, capturedAt),
+    sourceSnapshotWrite(deps.db, "checkout_diff", chkDiff, capturedAt),
   ]);
-  const status = isCompleteCheckout && ov.complete ? "complete" : "partial";
+  const status = "complete";
 
   await updateSyncState(deps.db, "checkout", {
     status,
@@ -1543,7 +1550,6 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
       splitTestsCount: ov.splitTestsCount,
       feedInserted: inserted,
     },
-    lastError: status === "partial" ? `checkout incomplete (pages ${ov.pagesCount}/${ov.pagesExpected ?? "?"}, offers ${ov.offersCount}/${ov.offersExpected ?? "?"})` : null,
   });
   return {
     status,
@@ -1564,12 +1570,16 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
   }>(deps.db, "cms_summary").catch(() => null);
   const sum = await deps.cms.syncSummary();
   let feedInserted = 0;
-  const complete = sum.connected && sum.complete &&
+  const complete = sum.connected && sum.complete && validSnapshot("cms", sum) &&
+    (sum.expectedCount == null || sum.fetchedCount === sum.expectedCount) &&
+    sum.publishedPagesList?.length === sum.publishedLandingPages &&
     new Set(sum.publishedPagesList?.map(page => page.slug).filter(Boolean)).size === sum.publishedLandingPages;
   if (complete) {
-    const prevSlugs = new Set((prevSnap?.payload?.activeCampaigns || []).map((c) => String(c.slug || "")));
+    const priorCampaigns = prevSnap?.payload?.activeCampaigns;
+    const priorPages = prevSnap?.payload?.pageVersions ?? prevSnap?.payload?.recentPages;
+    const prevSlugs = new Set((Array.isArray(priorCampaigns) ? priorCampaigns : []).map(c => c?.slug));
     const prevPages = new Map(
-      (prevSnap?.payload?.pageVersions ?? prevSnap?.payload?.recentPages ?? []).map((p) => [String(p.slug || p.id || ""), String(p.updatedAt || "")]),
+      (Array.isArray(priorPages) ? priorPages : []).filter(Boolean).map(p => [String(p.slug || p.id || ""), String(p.updatedAt || "")]),
     );
     const cmsEvents: ChangeFeedEvent[] = [];
     const nowIso = new Date().toISOString();
@@ -1644,7 +1654,7 @@ export async function syncCmsSource(deps: SyncEngineDeps) {
 
   await updateSyncState(deps.db, "cms", {
     status,
-    newestAt: sum.newestAt,
+    newestAt: complete ? sum.newestAt : null,
     expectedCount: sum.expectedCount ?? null,
     fetchedCount: sum.fetchedCount ?? null,
     pagesFetched: sum.pagesFetched ?? 0,
@@ -1672,6 +1682,13 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
   const prevAtMs = Date.parse(prevAt);
 
   const sum = await deps.klaviyo.syncSummary();
+  if (!sum.complete) {
+    const lastError = "Klaviyo pagination reached page cap";
+    await updateSyncState(deps.db, "klaviyo", {
+      status: "partial", expectedCount: null, fetchedCount: sum.emailCampaignsCount, pagesFetched: sum.pagesFetched, lastError,
+    });
+    return { ...sum, status: "partial", newCount: 0, newCampaigns: [], feedInserted: 0, lastError };
+  }
   const allKlavCampaigns = sum.allCampaigns || sum.recentCampaigns;
   const newCampaigns = allKlavCampaigns.filter((c) => {
     const iso = normalizeIsoUtc(c.updated || c.sendTime || null);
@@ -1717,7 +1734,7 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
     })),
   ];
   if (klavDocs.length > 0) await upsertFtsDocs(deps.db, klavDocs).catch(() => {});
-  const status = sum.complete ? "complete" : "partial";
+  const status = "complete";
   await updateSyncState(deps.db, "klaviyo", {
     status,
     newestAt: sum.newestAt,
@@ -1733,7 +1750,6 @@ export async function syncKlaviyoSource(deps: SyncEngineDeps) {
       segments: sum.segmentsCount,
       feedInserted: inserted,
     },
-    lastError: status === "partial" ? "Klaviyo pagination reached page cap" : null,
   });
   return { status, ...sum, newCount: newCampaigns.length, newCampaigns, feedInserted: inserted };
 }

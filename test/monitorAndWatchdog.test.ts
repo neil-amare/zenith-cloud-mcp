@@ -17,11 +17,12 @@ import { AmareWorkConnector } from "../src/connectors/amareWork.js";
 import { GoogleDirectConnector } from "../src/connectors/googleDirect.js";
 import { runSyncSources, syncAmareSource, syncDriveSource, syncGmailSource, syncPumbleSource, type SyncEngineDeps } from "../src/shared/syncEngine.js";
 import { CheckoutConnector } from "../src/connectors/checkout.js";
+import { ZenithCmsConnector } from "../src/connectors/zenithCms.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
 import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
-import { extractCheckoutLinks } from "../src/watchdog/probe.js";
+import { extractCheckoutLinks, runHttpProbe } from "../src/watchdog/probe.js";
 import { incidentPage } from "../src/watchdog/evidence.js";
-import { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
+import WatchdogWorker, { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
 import { WORKSPACE_USER_ID } from "../src/shared/users.js";
 
 function makeSqliteD1(dir: string): { sqlite: DatabaseSync; db: D1Database } {
@@ -59,6 +60,7 @@ function makeSqliteD1(dir: string): { sqlite: DatabaseSync; db: D1Database } {
 describe("Watchdog parity, HTML decoding, retirement, and incident totals", () => {
   const openDbs: DatabaseSync[] = [];
   afterEach(() => {
+    vi.restoreAllMocks();
     while (openDbs.length) openDbs.pop()?.close();
   });
 
@@ -92,6 +94,25 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
     expect(links).toHaveLength(2);
     expect(links).toContain("https://ck.tryzenith.ph/offer-a?qty=1&tier=starter");
     expect(links).toContain("https://ck.tryzenith.ph/offer-a?qty=2&tier=bundle");
+  });
+
+  it("requires positive health evidence and detects stale or empty page responses", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const probe = (kind: string) => runHttpProbe({
+      url: "https://example.test", source: "cms", kind, checkoutHosts: new Set(), knownCheckoutPaths: new Set(),
+    });
+    for (const body of ["<html>Sign in</html>", "{}", '{"ok":false}', '{"status":"degraded"}']) {
+      fetch.mockResolvedValueOnce(new Response(body));
+      expect((await probe("health_endpoint")).verdict).toBe("fail");
+    }
+    fetch.mockResolvedValueOnce(Response.json({ ok: true }));
+    expect((await probe("health_endpoint")).verdict).toBe("pass");
+    fetch.mockResolvedValueOnce(Response.json({ error: "Unavailable" }));
+    expect((await probe("landing_page")).verdict).toBe("fail");
+    fetch.mockResolvedValueOnce(new Response('<html><script src="/zenith-track.js"></script></html>', {
+      headers: { "content-type": "text/html", "cf-cache-status": "STALE" },
+    }));
+    expect((await probe("landing_page")).verdict).toBe("warn");
   });
 
   it("rejects false migration readiness for redirects, stale intervals, unknown cache, and checkout mismatches", () => {
@@ -177,6 +198,82 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
     expect(qrPair.stage).toBe("mapped");
   });
 
+  it("expires passing checks after one scheduler tick and rejects future checks even inside cached summaries", async () => {
+    const health = makeSqliteD1("migrations-watchdog");
+    openDbs.push(health.sqlite);
+    const worker = Object.create(WatchdogWorker.prototype) as WatchdogWorker;
+    Object.assign(worker, { env: { HEALTH_DB: health.db } });
+    const clock = vi.spyOn(Date, "now");
+    const now = Date.parse("2026-12-12T22:00:00+08:00");
+    clock.mockReturnValue(now);
+    for (const [id, age] of [["recent", 419000], ["old", 421000], ["future", -60000]] as const) {
+      health.sqlite.prepare("INSERT INTO targets(target_id,source,url,interval_s,updated_ms) VALUES (?,'cms',?,300,?)").run(id, "https://example.test/" + id, now);
+      health.sqlite.prepare("INSERT INTO target_health(target_id,checked_ms,verdict,ttfb_ms,cache_status) VALUES (?,?,'pass',100,'HIT')").run(id, now - age);
+    }
+    const summary = await worker.getSiteHealth();
+    expect(summary.counts).toMatchObject({ passing: 1, staleTargets: 2 });
+    clock.mockReturnValue(now + 2000);
+    const later = await worker.getSiteHealth();
+    expect(later.counts.passing).toBe(0);
+    expect(later.performance.cmsMedianTtfbMs).toBeNull();
+    expect(later.performance.cacheHitRatePct).toBeNull();
+  });
+
+  it("keeps scheduled probes on cadence and waits for fresh inventory to resolve checkout incidents", async () => {
+    const health = makeSqliteD1("migrations-watchdog");
+    const sync = makeSqliteD1("migrations");
+    openDbs.push(health.sqlite, sync.sqlite);
+    const worker = Object.create(WatchdogWorker.prototype) as WatchdogWorker;
+    Object.assign(worker, { env: { HEALTH_DB: health.db, SYNC_DB: sync.db } });
+    const tick = Date.parse("2026-12-12T22:02:00+08:00");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(tick + 3000);
+    health.sqlite.prepare("INSERT INTO targets(target_id,source,url,kind,interval_s,updated_ms) VALUES ('one','cms','https://example.test','landing_page',1800,?)").run(tick);
+    const inventory = (time: number, slug: string) => {
+      const stamp = new Date(time).toISOString();
+      sync.sqlite.prepare("INSERT OR REPLACE INTO sync_state(source,status,last_sync_at) VALUES ('checkout','complete',?)").run(stamp);
+      sync.sqlite.prepare("INSERT OR REPLACE INTO source_snapshots(kind,payload_json,updated_at) VALUES ('checkout_state',?,?)")
+        .run(JSON.stringify({ pages: [{ slug }], offers: [] }), stamp);
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(
+      '<script src="/zenith-track.js"></script><a href="https://ck.tryzenith.ph/summer">Buy</a>',
+      { headers: { "content-type": "text/html" } },
+    ));
+    const probe = async (queuedMs: number) => {
+      clock.mockReturnValue(queuedMs + 3000);
+      const ack = vi.fn();
+      await worker.queue({ messages: [{ body: { targetId: "one", queuedMs }, ack, retry: vi.fn() }] } as unknown as Parameters<typeof worker.queue>[0]);
+      expect(ack).toHaveBeenCalledOnce();
+      return health.sqlite.prepare("SELECT count(*) AS n FROM incidents WHERE resolved_ms IS NULL").get()?.n;
+    };
+    inventory(tick, "winter");
+    expect(await probe(tick)).toBe(1);
+    expect(health.sqlite.prepare("SELECT next_due_ms FROM targets").get()?.next_due_ms).toBe(tick + 1800000);
+    inventory(tick - 5 * 3600000, "summer");
+    expect(await probe(tick + 1800000)).toBe(1);
+    inventory(tick + 3600000, "summer");
+    expect(await probe(tick + 3600000)).toBe(0);
+  });
+
+  it("keeps a completed probe schedule when the queue consumer finishes before dispatch returns", async () => {
+    const health = makeSqliteD1("migrations-watchdog");
+    openDbs.push(health.sqlite);
+    const worker = Object.create(WatchdogWorker.prototype) as WatchdogWorker;
+    const now = Date.parse("2026-12-12T22:02:00+08:00");
+    health.sqlite.prepare("INSERT INTO targets(target_id,source,url,interval_s,updated_ms) VALUES ('one','cms','https://example.test',1800,?)").run(now);
+    const due = () => health.sqlite.prepare("SELECT next_due_ms FROM targets WHERE target_id='one'").get()?.next_due_ms;
+    const sendBatch = vi.fn(async () => {
+      health.sqlite.prepare("UPDATE targets SET next_due_ms=? WHERE target_id='one'").run(now + 1800000);
+    });
+    Object.assign(worker, { env: { HEALTH_DB: health.db, WATCH_HTTP: { sendBatch } } });
+    await worker.scheduled({ scheduledTime: now } as ScheduledController);
+    expect(sendBatch).toHaveBeenCalledOnce();
+    expect(due()).toBe(now + 1800000);
+    health.sqlite.exec("UPDATE targets SET next_due_ms=0");
+    sendBatch.mockRejectedValueOnce(new Error("Queue unavailable"));
+    await expect(worker.scheduled({ scheduledTime: now } as ScheduledController)).rejects.toThrow("Queue unavailable");
+    expect(Number(due())).toBeLessThanOrEqual(now);
+  });
+
   it("counts all 61 open incidents, keeps failed CMS-only pairs out of pairedCount, and gates retirement on authoritative completeness", async () => {
     const sync = makeSqliteD1("migrations");
     const health = makeSqliteD1("migrations-watchdog");
@@ -246,6 +343,11 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
     sync.sqlite.prepare("UPDATE sync_state SET status = 'complete', cursor_meta_json = ? WHERE source = 'wordpress'").run(
       JSON.stringify({ expectedCount: 2, fetchedCount: 2 }),
     );
+    const old = new Date(Date.now() - 5 * 3600000).toISOString();
+    sync.sqlite.prepare("UPDATE source_snapshots SET updated_at=?").run(old);
+    expect((await syncInventoryFromSyncDb(env)).retiredTargets).toBe(0);
+    sync.sqlite.prepare("UPDATE source_snapshots SET updated_at=?").run(new Date().toISOString());
+    sync.sqlite.prepare("UPDATE sync_state SET last_sync_at=?").run(new Date().toISOString());
     const retireRun = await syncInventoryFromSyncDb(env);
     expect(retireRun.retiredTargets).toBe(2);
 
@@ -959,7 +1061,67 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     sqlite.prepare(`INSERT INTO sync_state(source,status,last_sync_at,cursor_meta_json) VALUES
       ('monday','partial',?,'{"consecutiveFailures":1}'),('wordpress','error',?,'{"consecutiveFailures":3}'),
       ('cms','complete',?,'{}'),('drive:u1','error',?,'{}')`).run(before, before, new Date(nowMs - 3600000).toISOString(), before);
-    expect(await sharedSyncRetries(db, nowMs)).toEqual(new Set(["monday", "cms"]));
+    expect(await sharedSyncRetries(db, nowMs)).toEqual(new Set(["monday", "cms", "checkout", "klaviyo"]));
+  });
+
+  it("retries invalid and unfinished data even when every checkpoint says complete", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const now = Date.parse("2026-12-12T20:00:00+08:00");
+    const stamp = new Date(now - 1000).toISOString();
+    const insert = sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at,cursor_meta_json) VALUES (?,'complete',?,?)");
+    for (const source of ["pumble", "monday", "cms", "wordpress", "checkout", "klaviyo"]) {
+      insert.run(source, stamp, "{}");
+    }
+    const save = sqlite.prepare("INSERT OR REPLACE INTO source_snapshots(kind,updated_at,payload_json) VALUES (?,?,?)");
+    save.run("wordpress_diff", stamp, '{"addedTotal":0}');
+    save.run("klaviyo_summary", stamp, '{"emailCampaignsCount":0}');
+    save.run("cms_summary", stamp, '{"activeCampaigns":[]}');
+    save.run("checkout_diff", stamp, '{"splitDeltas":[]}');
+    expect(await sharedSyncRetries(db, now)).toEqual(new Set());
+    save.run("cms_summary", stamp, '{"activeCampaigns":[{"slug":"wrong","status":"draft"}]}');
+    save.run("checkout_diff", new Date(now).toISOString(), '{"splitDeltas":[]}');
+    save.run("wordpress_diff", new Date(now - 33 * 60000).toISOString(), '{"addedTotal":0}');
+    save.run("klaviyo_summary", stamp, 'invalid');
+    sqlite.exec(`UPDATE sync_state SET cursor_meta_json='{"expectedCount":2,"fetchedCount":1}' WHERE source='monday';
+      UPDATE sync_state SET summary_json='null' WHERE source='pumble'`);
+    expect((await buildMonitorSnapshot(db, "u1", { nowMs: now })).counts.healthySources).toBe(0);
+    expect(await sharedSyncRetries(db, now)).toEqual(new Set(["pumble", "monday", "cms", "checkout", "wordpress", "klaviyo"]));
+  });
+
+  it("holds Checkout and Klaviyo baselines until a complete sync can publish changes", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const stamp = new Date(Date.now() - 3600000).toISOString();
+    const latest = new Date(Date.now() - 60000).toISOString();
+    const save = sqlite.prepare("INSERT INTO source_snapshots(kind,updated_at,payload_json) VALUES (?,?,?)");
+    save.run("checkout_state", stamp, '{"splitTests":[{"Test":"A","Leading":"Blue","Orders":"2"}]}');
+    save.run("checkout_diff", stamp, '{"splitDeltas":[]}');
+    save.run("klaviyo_summary", stamp, '{"emailCampaignsCount":0}');
+    sqlite.prepare("INSERT INTO sync_state(source,status,last_sync_at,cursor_meta_json) VALUES ('klaviyo','complete',?,?)")
+      .run(stamp, JSON.stringify({ newestAt: stamp }));
+    let complete = false;
+    const deps = {
+      db,
+      checkout: { overview: async () => ({
+        complete, pagesCount: 1, offersCount: 0, pagesRows: [{ Page: "A" }], offersRows: [],
+        splitTestsCount: 1, splitTests: [{ Test: "A", Leading: "Green", Orders: "12" }],
+      }) },
+      klaviyo: { syncSummary: async () => ({
+        complete, newestAt: latest, emailCampaignsCount: 1, flows: [],
+        recentCampaigns: [{ id: "new", name: "Summer", updated: latest }],
+      }) },
+    } as unknown as SyncEngineDeps;
+    const run = () => runSyncSources(deps, ["checkout", "klaviyo"]);
+    const partial = await run();
+    expect(partial.checkout).toMatchObject({ status: "partial", feedInserted: 0 });
+    expect(partial.klaviyo).toMatchObject({ status: "partial", feedInserted: 0 });
+    expect(sqlite.prepare("SELECT count(*) n FROM source_snapshots WHERE updated_at=?").get(stamp)?.n).toBe(3);
+    complete = true;
+    const recovered = await run();
+    expect(recovered.checkout).toMatchObject({ status: "complete", feedInserted: 1 });
+    expect(recovered.klaviyo).toMatchObject({ status: "complete", feedInserted: 1 });
+    expect(sqlite.prepare("SELECT count(*) n FROM change_feed").get()?.n).toBe(2);
   });
 
   it("leaves Checkout freshness and the last real run intact during cached reads", async () => {
@@ -977,6 +1139,30 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     expect(sqlite.prepare("SELECT last_sync_at, status FROM sync_state WHERE source='checkout'").get())
       .toEqual({ last_sync_at: last, status: "complete" });
     expect(sqlite.prepare("SELECT count(*) n FROM sync_run_history").get()).toEqual({ n: 0 });
+  });
+
+  it("repairs a malformed CMS baseline and respects an explicitly empty live list", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    sqlite.prepare(`INSERT INTO source_snapshots(kind,payload_json,updated_at)
+      VALUES ('cms_summary','{"activeCampaigns":"invalid","pageVersions":{}}',?)`).run(new Date().toISOString());
+    const cms = new ZenithCmsConnector(db, "test", "https://example.test");
+    const deps = { db, cms } as SyncEngineDeps;
+    const items = [{ slug: "live", status: "published" }, { slug: "pending", status: "draft" }];
+    const liveNow: { campaign: string }[] = [];
+    vi.spyOn(cms, "rpc").mockImplementation(async (_, params = {}) => {
+      const args = params.arguments as { collection?: string };
+      const data = params.name === "zenith-studio__getSiteSummary" ? { liveNow } :
+        { items: args.collection === "campaigns" ? items : [] };
+      return { result: { content: [{ text: JSON.stringify(data) }] } };
+    });
+    const sync = async () => (await runSyncSources(deps, ["cms"])).cms;
+    expect(await sync()).toMatchObject({ status: "complete", activeCampaigns: [] });
+    liveNow.push({ campaign: "live" }, { campaign: "pending" });
+    expect(await sync()).toMatchObject({ activeCampaigns: [{ slug: "live" }] });
+    const monitor = await buildMonitorSnapshot(db, "u1");
+    expect(monitor.sources.find(s => s.source === "cms")?.status).toBe("complete");
+    expect(monitor.campaigns.filter(c => c.kind === "active").map(c => c.slug)).toEqual(["live"]);
   });
 
   it("expires campaigns at the end of the window and rejects stale or malformed CMS snapshots", async () => {
@@ -1004,6 +1190,13 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const fresh = await read();
     expect(fresh.campaigns.map(c => c.slug)).toEqual(["current"]);
     expect(fresh.todaySummary).toContain("1 campaign is live");
+    put.run(JSON.stringify({ activeCampaigns: [{ slug: "wrong", status: "draft" }] }), stamp);
+    const contradicted = await read();
+    expect(contradicted.campaigns).toEqual([]);
+    expect(contradicted.sources.find(s => s.source === "cms")?.status).toBe("partial");
+    put.run(payload, stamp);
+    sqlite.prepare("UPDATE sync_state SET last_sync_at=?").run(new Date(nowMs - 60000).toISOString());
+    expect((await read()).sources.find(s => s.source === "cms")?.status).toBe("partial");
   });
 
   it("keeps missing, late and incomplete shared syncs out of the live count", async () => {

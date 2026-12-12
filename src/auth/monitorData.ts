@@ -1,12 +1,14 @@
 import {
   classifyAskSeverity,
   getSourceSnapshot,
+  isCampaignActiveAt,
+  isDraftInWindowAt,
   listAllSyncStates,
   safeJsonParse,
   type AskSeverity,
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
-import { monitorAskSql, sharedMessages, visibleMondayItems, skippedSharedSyncs, skippedSyncs, syncFreshnessMinutes } from "../shared/syncScope.js";
+import { monitorAskSql, sharedMessages, visibleMondayItems, skippedSharedSyncs, skippedSyncs, syncFreshnessMinutes, validCampaignRow, validSnapshot } from "../shared/syncScope.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
 import type { PortalNotificationView } from "../shared/portalInbox.js";
 import {
@@ -288,19 +290,6 @@ const SOURCE_DEFS: ReadonlyArray<{ source: string; name: string; perTeammate?: b
   { source: "gmail", name: "Gmail", perTeammate: true },
   { source: "drive", name: "Google Drive", perTeammate: true },
 ];
-
-function validSnapshot(source: string, payload: Record<string, unknown> | null | undefined) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.complete === false) return false;
-  switch (source) {
-    case "cms":
-      return Array.isArray(payload.activeCampaigns) &&
-        (payload.draftCampaignsInWindow == null || Array.isArray(payload.draftCampaignsInWindow));
-    case "checkout": return Array.isArray(payload.splitDeltas);
-    case "wordpress": return Number.isFinite(payload.addedTotal);
-    case "klaviyo": return Number.isFinite(payload.emailCampaignsCount);
-    default: return false;
-  }
-}
 
 interface BoardColumnSchema {
   referenceOnly: boolean;
@@ -770,9 +759,9 @@ export async function buildMonitorSnapshot(
       else if (skipped.has(def.source)) {
         status = "stale";
         lastError = "The scheduled sync was skipped. Automatic retry is pending.";
-      } else if (snapshots.has(def.source) && !validSnapshot(def.source, snapshot?.payload)) {
+      } else if (snapshots.has(def.source) && (captured > lastRun || !validSnapshot(def.source, snapshot?.payload))) {
         status = "partial";
-        lastError = "The saved data is missing or incomplete.";
+        lastError = "Waiting for complete data from a finished sync.";
       } else if (overdue) status = "stale";
       else if (def.source === "pumble" && Number(row.summary.olderPending) > 0) {
         status = "partial";
@@ -999,8 +988,6 @@ export async function buildMonitorSnapshot(
     if (!cmsCurrent) return "Last known status";
     return c.kind === "active" ? "Running" : "Draft";
   };
-  const inWindow = (c: { startAt?: string | null; endAt?: string | null }) =>
-    (!c.startAt || Date.parse(c.startAt) <= nowMs) && (!c.endAt || nowMs < Date.parse(c.endAt));
   const cmsPayload = (cmsSnap?.payload || {}) as {
     activeCampaigns?: Array<{ slug?: string; status?: string; landingPage?: string | null; startAt?: string | null; endAt?: string | null; endsAtLabel?: string | null }>;
     draftCampaignsInWindow?: Array<{ slug?: string; status?: string; landingPage?: string | null; startAt?: string | null; endAt?: string | null }>;
@@ -1009,7 +996,8 @@ export async function buildMonitorSnapshot(
     draftLandingPages?: number;
   };
   const matchingCampaigns: MonitorCampaignView[] = [
-    ...(Array.isArray(cmsPayload.activeCampaigns) ? cmsPayload.activeCampaigns : []).filter(c => c?.slug && inWindow(c)).map((c) => ({
+    ...(Array.isArray(cmsPayload.activeCampaigns) ? cmsPayload.activeCampaigns : [])
+      .filter(c => validCampaignRow(c, "published") && isCampaignActiveAt({ ...c, status: "published" }, nowMs)).map((c) => ({
       slug: String(c.slug || ""),
       status: String(c.status || "published"),
       landingPage: c.landingPage || null,
@@ -1018,7 +1006,8 @@ export async function buildMonitorSnapshot(
       endsAt: c.endsAtLabel || (c.endAt ? formatPhTime(c.endAt) : null),
       kind: "active" as const,
     })),
-    ...(Array.isArray(cmsPayload.draftCampaignsInWindow) ? cmsPayload.draftCampaignsInWindow : []).filter(c => c?.slug && inWindow(c)).map((c) => ({
+    ...(Array.isArray(cmsPayload.draftCampaignsInWindow) ? cmsPayload.draftCampaignsInWindow : [])
+      .filter(c => validCampaignRow(c, "draft") && isDraftInWindowAt({ ...c, status: "draft" }, nowMs)).map((c) => ({
       slug: String(c.slug || ""),
       status: String(c.status || "draft"),
       landingPage: c.landingPage || null,
@@ -1039,8 +1028,8 @@ export async function buildMonitorSnapshot(
   const matchingSplits: MonitorSplitView[] = (Array.isArray(chkPayload.splitDeltas) ? chkPayload.splitDeltas : []).filter(s => typeof s?.name === "string" && (!parsedQ.source || parsedQ.source === "checkout") &&
     !requiresTaskFields && !parsedQ.owner && (!q || s.name.toLowerCase().includes(q))).map((s) => ({
     name: s.name,
-    status: s.status,
-    leader: s.leader,
+    status: typeof s.status === "string" ? s.status : "Unknown",
+    leader: typeof s.leader === "string" ? s.leader : "",
     leaderChanged: Boolean(s.leaderChanged),
     day: s.day,
     visitors: Number(s.visitors || 0),

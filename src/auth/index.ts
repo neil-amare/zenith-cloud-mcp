@@ -530,10 +530,11 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         const digestBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(stable)));
         const etag = `W/"mon-${[...new Uint8Array(digestBuf)].slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
         const inm = request.headers.get("if-none-match") || "";
+        const headers = { ETag: etag, "Cache-Control": "private, no-cache", "X-Monitor-Checked-At": snapshot.generatedAt };
         if (inm && inm.split(",").some((t) => t.trim() === etag || t.trim() === "*")) {
-          return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+          return new Response(null, { status: 304, headers });
         }
-        return Response.json(snapshot, { headers: { ETag: etag, "Cache-Control": "private, no-cache" } });
+        return Response.json(snapshot, { headers });
       }
       return renderMonitorPage({
         brand,

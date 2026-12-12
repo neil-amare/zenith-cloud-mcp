@@ -74,7 +74,12 @@ const MAX_FUTURE_SKEW_MS = 10 * 60_000;
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): { value: T; corrupt: boolean } {
   if (!raw) return { value: fallback, corrupt: false };
   try {
-    return { value: JSON.parse(raw) as T, corrupt: false };
+    const value = JSON.parse(raw) as T;
+    if (fallback !== null && typeof fallback === "object" &&
+        (value === null || typeof value !== "object" || Array.isArray(value) !== Array.isArray(fallback))) {
+      return { value: fallback, corrupt: true };
+    }
+    return { value, corrupt: false };
   } catch {
     return { value: fallback, corrupt: true };
   }
@@ -150,34 +155,27 @@ export function isSuspectRoundCount(count: number | null | undefined, expected: 
   return [20, 25, 30, 50, 100].includes(count);
 }
 
-export function isCampaignActiveAt(
-  c: { status?: string | null; publishStatus?: string | null; startAt?: string | null; endAt?: string | null; timing?: string | null },
-  nowMs = Date.now(),
-): boolean {
-  const st = String(c.publishStatus || c.status || "").toLowerCase();
-  if (st !== "published") return false;
-  if (c.timing) {
-    return String(c.timing).toLowerCase() === "running";
-  }
-  const startMs = c.startAt ? Date.parse(c.startAt) : Number.NEGATIVE_INFINITY;
-  const endMs = c.endAt ? Date.parse(c.endAt) : Number.POSITIVE_INFINITY;
-  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return false;
-  return startMs <= nowMs && nowMs < endMs;
+interface CampaignSchedule {
+  status?: string | null;
+  publishStatus?: string | null;
+  startAt?: string | null;
+  endAt?: string | null;
+  timing?: string | null;
 }
 
-export function isDraftInWindowAt(
-  c: { status?: string | null; publishStatus?: string | null; startAt?: string | null; endAt?: string | null; timing?: string | null },
-  nowMs = Date.now(),
-): boolean {
-  const st = String(c.publishStatus || c.status || "").toLowerCase();
-  if (st !== "draft") return false;
-  if (c.timing) {
-    return String(c.timing).toLowerCase() === "running";
-  }
-  const startMs = c.startAt ? Date.parse(c.startAt) : Number.NEGATIVE_INFINITY;
-  const endMs = c.endAt ? Date.parse(c.endAt) : Number.POSITIVE_INFINITY;
-  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return false;
-  return startMs <= nowMs && nowMs < endMs;
+function inCampaignWindow(c: CampaignSchedule, nowMs: number) {
+  if (c.timing && String(c.timing).toLowerCase() !== "running") return false;
+  const start = c.startAt ? Date.parse(c.startAt) : Number.NEGATIVE_INFINITY;
+  const end = c.endAt ? Date.parse(c.endAt) : Number.POSITIVE_INFINITY;
+  return start <= nowMs && nowMs < end;
+}
+
+export function isCampaignActiveAt(c: CampaignSchedule, nowMs = Date.now()): boolean {
+  return String(c.publishStatus || c.status).toLowerCase() === "published" && inCampaignWindow(c, nowMs);
+}
+
+export function isDraftInWindowAt(c: CampaignSchedule, nowMs = Date.now()): boolean {
+  return String(c.publishStatus || c.status).toLowerCase() === "draft" && inCampaignWindow(c, nowMs);
 }
 
 export function resolvePumbleMentions(text: string, peopleById: ReadonlyMap<string, string>): string {
@@ -807,14 +805,16 @@ export async function getSourceSnapshot<T>(db: D1Database, kind: string): Promis
   }
 }
 
-export async function putSourceSnapshot(db: D1Database, kind: string, payload: unknown): Promise<void> {
-  const now = new Date().toISOString();
-  await db
+export function sourceSnapshotWrite(db: D1Database, kind: string, payload: unknown, now: string) {
+  return db
     .prepare(
       "INSERT INTO source_snapshots (kind, payload_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(kind) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
     )
-    .bind(kind, JSON.stringify(payload), now)
-    .run();
+    .bind(kind, JSON.stringify(payload), now);
+}
+
+export async function putSourceSnapshot(db: D1Database, kind: string, payload: unknown): Promise<void> {
+  await sourceSnapshotWrite(db, kind, payload, new Date().toISOString()).run();
 }
 
 function parseNum(raw: string | undefined): number {

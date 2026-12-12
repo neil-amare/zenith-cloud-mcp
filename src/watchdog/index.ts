@@ -2,7 +2,8 @@ import { applyReview, checkoutSource, incidentPage, latestReviews, readPageEvide
 import type { BrowserReport, ReviewDecision } from "./types.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { formatPhTime, formatRelativeAge } from "../shared/timePh.js";
-import { safeJsonParse, shortStableHash } from "../shared/intelligence.js";
+import { isCampaignActiveAt, safeJsonParse, shortStableHash } from "../shared/intelligence.js";
+import { syncFreshnessMinutes, validCampaignRow } from "../shared/syncScope.js";
 import { runHttpProbe, type LiveProbeOutput } from "./probe.js";
 import type {
   MigrationPairView,
@@ -25,6 +26,18 @@ export interface WatchdogEnv {
   HEALTH_DB: D1Database;
   SYNC_DB: D1Database;
   WATCH_HTTP: Queue<WatchdogQueueMsg>;
+}
+
+const probeTickMs = 120_000;
+
+function probeDeadline(checkedMs: number, intervalS = 1800) {
+  return checkedMs + intervalS * 1000 + probeTickMs;
+}
+
+function currentInventory(source: string, saved: string | undefined, synced: string | null | undefined, now: number) {
+  const captured = Date.parse(saved || "");
+  const checked = Date.parse(synced || "");
+  return captured <= checked && checked <= now && now - captured <= syncFreshnessMinutes(source, now) * 60_000;
 }
 
 function parseCheckoutHosts(raw: string | undefined): Set<string> {
@@ -50,11 +63,14 @@ function normalizeSlug(raw: string): string {
 async function loadKnownCheckoutPaths(syncDb: D1Database): Promise<Set<string>> {
   const out = new Set<string>();
   const snap = await syncDb
-    .prepare("SELECT payload_json FROM source_snapshots WHERE kind IN ('checkout_state', 'checkout_overview') ORDER BY updated_at DESC LIMIT 1")
-    .first<{ payload_json: string }>()
+    .prepare(`SELECT p.payload_json,p.updated_at,s.last_sync_at FROM source_snapshots p
+      JOIN sync_state s ON s.source='checkout' AND s.status='complete'
+      WHERE p.kind IN ('checkout_state','checkout_overview') ORDER BY p.updated_at DESC LIMIT 1`)
+    .first<{ payload_json: string; updated_at: string; last_sync_at: string }>()
     .catch(() => null);
-  if (!snap?.payload_json) return out;
-  const parsed = safeJsonParse<{ pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }>(snap.payload_json, {}).value;
+  if (!snap?.payload_json || !currentInventory("checkout", snap.updated_at, snap.last_sync_at, Date.now())) return out;
+  const parsed = safeJsonParse<{ complete?: boolean; pages?: Array<Record<string, string>>; offers?: Array<Record<string, string>> }>(snap.payload_json, {}).value;
+  if (parsed.complete === false || !Array.isArray(parsed.pages) || !Array.isArray(parsed.offers)) return out;
   for (const row of [...(parsed.pages || []), ...(parsed.offers || [])]) {
     for (const val of Object.values(row || {})) {
       const s = String(val || "").trim();
@@ -91,23 +107,24 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
   const wpOrigin = (env.WP_ORIGIN || "https://lp.tryzenith.ph").replace(/\/+$/, "");
 
   const [cmsSnapRow, wpSnapRow, syncRowsRes] = await Promise.all([
-    env.SYNC_DB.prepare("SELECT payload_json FROM source_snapshots WHERE kind = 'cms_summary'").first<{ payload_json: string }>().catch(() => null),
-    env.SYNC_DB.prepare("SELECT payload_json FROM source_snapshots WHERE kind = 'wordpress_pages'").first<{ payload_json: string }>().catch(() => null),
+    env.SYNC_DB.prepare("SELECT payload_json,updated_at FROM source_snapshots WHERE kind = 'cms_summary'").first<{ payload_json: string; updated_at: string }>().catch(() => null),
+    env.SYNC_DB.prepare("SELECT payload_json,updated_at FROM source_snapshots WHERE kind = 'wordpress_pages'").first<{ payload_json: string; updated_at: string }>().catch(() => null),
     env.SYNC_DB
-      .prepare("SELECT source, status, cursor_meta_json FROM sync_state WHERE source IN ('cms', 'wordpress')")
-      .all<{ source: string; status: string; cursor_meta_json: string | null }>()
-      .catch(() => ({ results: [] as Array<{ source: string; status: string; cursor_meta_json: string | null }> })),
+      .prepare("SELECT source, status, last_sync_at, cursor_meta_json FROM sync_state WHERE source IN ('cms', 'wordpress')")
+      .all<{ source: string; status: string; last_sync_at: string | null; cursor_meta_json: string | null }>()
+      .catch(() => ({ results: [] })),
   ]);
   const syncBySource = new Map((syncRowsRes.results || []).map((r) => [r.source, r]));
   const cmsSync = syncBySource.get("cms");
   const wpSync = syncBySource.get("wordpress");
   const wpSyncMeta = safeJsonParse<{ expectedCount?: number | null; fetchedCount?: number | null }>(wpSync?.cursor_meta_json, {}).value;
-  const cmsSyncMeta = safeJsonParse<{ expectedCount?: number | null; fetchedCount?: number | null }>(cmsSync?.cursor_meta_json, {}).value;
+  const cmsMeta = safeJsonParse<{ expectedCount?: number | null; fetchedCount?: number | null }>(cmsSync?.cursor_meta_json, {});
+  const cmsSyncMeta = cmsMeta.value;
 
   const cmsPayload = safeJsonParse<{
     complete?: boolean;
     publishedLandingPages?: number;
-    activeCampaigns?: Array<{ slug?: string; landingPage?: string | null; status?: string; endAt?: string | null }>;
+    activeCampaigns?: Array<{ slug?: string; landingPage?: string | null; status?: string; startAt?: string | null; endAt?: string | null }>;
     draftCampaignsInWindow?: Array<{ slug?: string; landingPage?: string | null }>;
     recentPages?: Array<{ id?: string; slug?: string; status?: string }>;
     publishedPagesList?: Array<{ id?: string; slug?: string; title?: string }>;
@@ -116,22 +133,27 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
   const wpPages = safeJsonParse<Array<{ id?: number; slug?: string; title?: string; status?: string; modified?: string; link?: string }>>(wpSnapRow?.payload_json, []).value;
   const cmsAuthoritativeComplete =
     cmsSync?.status === "complete" &&
-    cmsPayload.complete === true &&
+    currentInventory("cms", cmsSnapRow?.updated_at, cmsSync.last_sync_at, nowMs) &&
+    !cmsMeta.corrupt && cmsPayload.complete === true &&
     Array.isArray(cmsPayload.publishedPagesList) &&
     typeof cmsPayload.publishedLandingPages === "number" &&
-    cmsPayload.publishedPagesList.length >= cmsPayload.publishedLandingPages &&
-    (cmsSyncMeta.expectedCount == null || (typeof cmsSyncMeta.fetchedCount === "number" && cmsSyncMeta.fetchedCount >= cmsSyncMeta.expectedCount));
+    cmsPayload.publishedPagesList.length === cmsPayload.publishedLandingPages &&
+    new Set(cmsPayload.publishedPagesList.map(p => p?.slug).filter(Boolean)).size === cmsPayload.publishedLandingPages &&
+    (cmsSyncMeta.expectedCount == null || cmsSyncMeta.fetchedCount === cmsSyncMeta.expectedCount);
   const wpAuthoritativeComplete =
     wpSync?.status === "complete" &&
+    currentInventory("wordpress", wpSnapRow?.updated_at, wpSync.last_sync_at, nowMs) &&
     typeof wpSyncMeta.expectedCount === "number" &&
     wpSyncMeta.expectedCount >= 0 &&
     typeof wpSyncMeta.fetchedCount === "number" &&
-    wpSyncMeta.fetchedCount >= wpSyncMeta.expectedCount &&
+    wpSyncMeta.fetchedCount === wpSyncMeta.expectedCount &&
     Array.isArray(wpPages) &&
-    wpPages.length >= wpSyncMeta.expectedCount;
+    wpPages.length === wpSyncMeta.expectedCount &&
+    new Set(wpPages.map(p => p?.id).filter(Boolean)).size === wpSyncMeta.expectedCount;
 
   const activeCampaignByLp = new Map<string, string>();
-  for (const c of cmsPayload.activeCampaigns || []) {
+  for (const c of cmsAuthoritativeComplete && Array.isArray(cmsPayload.activeCampaigns) ? cmsPayload.activeCampaigns : []) {
+    if (!validCampaignRow(c, "published") || !isCampaignActiveAt({ ...c, status: "published" }, nowMs)) continue;
     const lp = normalizeSlug(String(c.landingPage || ""));
     if (lp && c.slug) activeCampaignByLp.set(lp, String(c.slug));
   }
@@ -187,11 +209,12 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
   }
 
   const cmsPublished = [
-    ...(cmsPayload.publishedPagesList || []),
-    ...(cmsPayload.recentPages || []).filter((p) => !p.status || p.status === "published"),
+    ...(Array.isArray(cmsPayload.publishedPagesList) ? cmsPayload.publishedPagesList : []),
+    ...(!cmsAuthoritativeComplete && Array.isArray(cmsPayload.recentPages) ? cmsPayload.recentPages : [])
+      .filter(p => p && (!p.status || p.status === "published")),
   ];
   for (const p of cmsPublished) {
-    const slug = normalizeSlug(String(p.slug || ""));
+    const slug = normalizeSlug(String(p?.slug || ""));
     if (!slug || seenCmsSlugs.has(slug)) continue;
     seenCmsSlugs.add(slug);
     const url = `${cmsOrigin}/${slug}/`;
@@ -237,7 +260,7 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
   // Include published WordPress pages (top priority if paired with CMS or lp-1, others every 2h)
   const wpBySlug = new Map<string, { targetId: string; url: string; title: string }>();
   for (const p of wpPages) {
-    if (p.status && p.status !== "publish") continue;
+    if (!p || (p.status && p.status !== "publish")) continue;
     const slug = normalizeSlug(String(p.slug || ""));
     if (!slug) continue;
     const rawLink = typeof p.link === "string" && /^https?:\/\//i.test(p.link) ? p.link : "";
@@ -279,9 +302,9 @@ export async function syncInventoryFromSyncDb(env: WatchdogEnv): Promise<{ targe
              interval_s = excluded.interval_s,
              next_due_ms = CASE WHEN excluded.interval_s < targets.interval_s OR excluded.url <> targets.url
                THEN MIN(targets.next_due_ms, excluded.updated_ms)
-               ELSE MIN(targets.next_due_ms, COALESCE(
-                 (SELECT checked_ms FROM target_health WHERE target_id=targets.target_id) + excluded.interval_s * 1000,
-                 excluded.updated_ms)) END,
+               WHEN targets.next_due_ms > excluded.updated_ms + excluded.interval_s * 1000
+               THEN excluded.updated_ms
+               ELSE targets.next_due_ms END,
              campaign_slug = excluded.campaign_slug,
              enabled = 1,
              updated_ms = excluded.updated_ms`,
@@ -362,6 +385,7 @@ async function recordProbeOutcome(
   env: WatchdogEnv,
   target: WatchdogTargetRow,
   out: LiveProbeOutput,
+  queuedMs?: number,
 ): Promise<void> {
   const nowMs = Date.now();
   const prev = await env.HEALTH_DB
@@ -377,7 +401,9 @@ async function recordProbeOutcome(
   const brokenCheckoutCount = out.checks.filter((c) => c.code === "checkout_link_mismatch" || c.code === "missing_checkout_cta").length;
   const trackingCheck = out.checks.find((c) => c.code === "tracking_tags");
   const trackingOk = target.kind !== "landing_page" || trackingCheck?.verdict === "pass";
-  const nextDueMs = nowMs + target.interval_s * 1000;
+  // Anchor scheduled probes to the tick. Even a short HTTP request would otherwise cost another full tick.
+  const anchor = queuedMs && queuedMs <= nowMs && nowMs - queuedMs < probeTickMs ? queuedMs : nowMs;
+  const nextDueMs = anchor + target.interval_s * 1000;
 
   const stmts: D1PreparedStatement[] = [
     env.HEALTH_DB
@@ -473,6 +499,7 @@ async function recordProbeOutcome(
       .all<{ incident_id: string; check_code: string }>()
       .catch(() => ({ results: [] as Array<{ incident_id: string; check_code: string }> }));
     for (const inc of openIncs.results || []) {
+      if (inc.check_code === "checkout_link_mismatch" && !out.checks.some(c => c.code === "checkout_links_ok")) continue;
       if (!activeCodes.has(inc.check_code) && (consPass >= 1 || out.verdict === "pass")) {
         stmts.push(
           env.HEALTH_DB
@@ -528,12 +555,6 @@ export function evaluateMigrationPair(args: {
   notes: string;
 } {
   const nowMs = args.nowMs ?? Date.now();
-  const freshLimitFor = (intervalS: number | undefined) => {
-    const sec = Number.isFinite(intervalS) && (intervalS as number) > 0 ? (intervalS as number) : 1800;
-    return Math.max(sec * 2 * 1000, 15 * 60_000);
-  };
-  const wpFreshLimitMs = freshLimitFor(args.wpIntervalS);
-  const cmsFreshLimitMs = freshLimitFor(args.cmsIntervalS);
   const knownCaches = new Set(["HIT", "REVALIDATED", "MISS", "DYNAMIC", "BYPASS"]);
   const norm = (u: string) => u.replace(/\/+$/, "").toLowerCase();
   const normCheckoutSet = (links: string[] | undefined): { exact: Set<string>; bases: Set<string> } => {
@@ -564,8 +585,8 @@ export function evaluateMigrationPair(args: {
   const cmsFinalUrl = cms?.finalUrl || null;
   const cmsRedirected = Boolean(cms && cmsFinalUrl && args.cmsUrl && norm(cmsFinalUrl) !== norm(args.cmsUrl));
   const wpRedirected = Boolean(wp && wp.finalUrl && args.wpUrl && norm(wp.finalUrl) !== norm(args.wpUrl));
-  const wpTsValid = Boolean(wp && Number.isFinite(wp.checked_ms) && wp.checked_ms > 0 && nowMs - wp.checked_ms >= -60_000 && nowMs - wp.checked_ms <= wpFreshLimitMs);
-  const cmsTsValid = Boolean(cms && Number.isFinite(cms.checked_ms) && cms.checked_ms > 0 && nowMs - cms.checked_ms >= -60_000 && nowMs - cms.checked_ms <= cmsFreshLimitMs);
+  const wpTsValid = Boolean(wp && wp.checked_ms > 0 && wp.checked_ms <= nowMs && nowMs <= probeDeadline(wp.checked_ms, args.wpIntervalS));
+  const cmsTsValid = Boolean(cms && cms.checked_ms > 0 && cms.checked_ms <= nowMs && nowMs <= probeDeadline(cms.checked_ms, args.cmsIntervalS));
   const observationGapSec = wp && cms && wp.checked_ms > 0 && cms.checked_ms > 0
     ? Math.round(Math.abs(cms.checked_ms - wp.checked_ms) / 1000)
     : null;
@@ -574,12 +595,12 @@ export function evaluateMigrationPair(args: {
   let checkoutState: ParityState = "unverified";
   let checkoutDetail = "";
   if (cms) {
-    if (cms.broken_checkout_count > 0 || (wp && wp.broken_checkout_count > 0)) {
-      checkoutState = "mismatch";
-      checkoutDetail = "Broken checkout link detected";
-    } else if (!cmsTsValid || (args.wpUrl && !wpTsValid)) {
+    if (!cmsTsValid || (args.wpUrl && !wpTsValid)) {
       checkoutState = "unverified";
       checkoutDetail = "Stale or missing check timestamp";
+    } else if (cms.broken_checkout_count > 0 || (wp && wp.broken_checkout_count > 0)) {
+      checkoutState = "mismatch";
+      checkoutDetail = "Broken checkout link detected";
     } else if (!args.wpUrl) {
       checkoutState = cms.checkout_links_count === 0 ? "not_applicable" : "match";
     } else if (!wp) {
@@ -809,19 +830,19 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
   for (const t of targetsRes.results || []) {
     const h = healthById.get(t.target_id);
     const verdict: ProbeVerdict = h?.verdict || "unknown";
-    const staleLimitMs = Math.max(t.interval_s * 2 * 1000, 15 * 60_000);
-    const stale = Boolean(h && nowMs - h.checked_ms > staleLimitMs);
-    if (stale) staleTargets++;
+    const currentUntilMs = h && h.checked_ms > 0 && h.checked_ms <= nowMs ? probeDeadline(h.checked_ms, t.interval_s) : null;
+    const stale = Boolean(h && (currentUntilMs === null || nowMs > currentUntilMs));
     if (!h) unchecked++;
+    else if (stale) staleTargets++;
     else if (verdict === "pass") passing++;
     else if (verdict === "warn") warning++;
     else if (verdict === "fail") failing++;
     else if (verdict === "blocked") blocked++;
     else unchecked++;
 
-    if (h) {
+    if (h && !stale) {
       if (h.checked_ms > newestCheckedMs) newestCheckedMs = h.checked_ms;
-      if (h.ttfb_ms > 0 && t.kind === "landing_page" && h.verdict === "pass" && !stale) {
+      if (h.ttfb_ms > 0 && t.kind === "landing_page" && h.verdict === "pass") {
         if (t.source === "cms") cmsTtfbs.push(h.ttfb_ms);
         else if (t.source === "wordpress") wpTtfbs.push(h.ttfb_ms);
       }
@@ -835,7 +856,7 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
     const normUrl = (u: string) => u.replace(/\/+$/, "").toLowerCase();
     const finalUrl = sumParsed.finalUrl || t.url;
     const redirected = Boolean(h && finalUrl && normUrl(finalUrl) !== normUrl(t.url));
-    if (redirected) redirectedCount++;
+    if (redirected && !stale) redirectedCount++;
     targets.push({
       targetId: t.target_id,
       source: t.source,
@@ -846,15 +867,16 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       campaignSlug: t.campaign_slug || null,
       verdict,
       httpStatus: h?.http_status ?? 0,
-      ttfbMs: h?.ttfb_ms ?? 0,
-      cacheStatus: h?.cache_status || "",
+      ttfbMs: stale ? 0 : h?.ttfb_ms ?? 0,
+      cacheStatus: stale ? "" : h?.cache_status || "",
       finalUrl,
       redirected,
       checkoutLinksCount: h?.checkout_links_count ?? 0,
       brokenCheckoutCount: h?.broken_checkout_count ?? 0,
       stale,
+      currentUntilMs,
       duePh: formatPhTime(t.next_due_ms),
-      inventoryChecked: sumParsed.checks?.some(c => c.code === "checkout_links_ok") ?? false,
+      inventoryChecked: !stale && Boolean(sumParsed.checks?.some(c => c.code === "checkout_links_ok")),
       trackingOk: h?.tracking_ok === 1,
       trackingEvidence: t.kind !== "landing_page" ? "not_applicable" : h && h.tracking_ok === 1 ? "markup_tags" : "none",
       checkedPh: h ? formatPhTime(h.checked_ms) : null,
@@ -881,7 +903,10 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
     ackBy: null,
   }));
 
+  const currentTargets = new Map(targets.filter(t => !t.stale && t.checkedPh).map(t => [t.targetId, t]));
   const pairs: MigrationPairView[] = (pairsRes.results || []).map((p) => {
+    const currentWp = currentTargets.get(p.wp_target_id || "");
+    const currentCms = currentTargets.get(p.cms_target_id || "");
     const wpH = p.wp_target_id ? healthById.get(p.wp_target_id) : undefined;
     const cmsH = p.cms_target_id ? healthById.get(p.cms_target_id) : undefined;
     const wpSum = wpH ? safeJsonParse<{ finalUrl?: string; checkoutLinks?: string[] }>(wpH.summary_json, {}).value : undefined;
@@ -901,13 +926,13 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
       slug: p.slug,
       wpUrl: p.wp_url,
       cmsUrl: p.cms_url,
-      wpTtfbMs: wpH?.ttfb_ms ?? p.wp_ttfb_ms,
-      cmsTtfbMs: cmsH?.ttfb_ms ?? p.cms_ttfb_ms,
+      wpTtfbMs: currentWp?.ttfbMs ?? null,
+      cmsTtfbMs: currentCms?.ttfbMs ?? null,
       speedupPct: ev.speedupPct,
       speedComparable: ev.speedComparable,
       speedNote: ev.speedNote,
-      wpCacheStatus: wpH?.cache_status || "",
-      cmsCacheStatus: cmsH?.cache_status || "",
+      wpCacheStatus: currentWp?.cacheStatus || "",
+      cmsCacheStatus: currentCms?.cacheStatus || "",
       cmsRedirected: ev.cmsRedirected,
       cmsFinalUrl: ev.cmsFinalUrl,
       observationGapSec: ev.observationGapSec,
@@ -987,9 +1012,10 @@ export async function buildSiteHealthSummary(env: WatchdogEnv): Promise<SiteHeal
   await env.HEALTH_DB
     .prepare(
       `INSERT INTO health_snapshots (brand_id, scope, generated_ms, payload_json) VALUES ('zenith', 'summary', ?1, ?2)
-       ON CONFLICT(brand_id, scope) DO UPDATE SET generated_ms = excluded.generated_ms, payload_json = excluded.payload_json`,
+       ON CONFLICT(brand_id, scope) DO UPDATE SET generated_ms = excluded.generated_ms, payload_json = excluded.payload_json
+       WHERE excluded.generated_ms >= health_snapshots.generated_ms OR health_snapshots.generated_ms > ?3`,
     )
-    .bind(nowMs, JSON.stringify(summary))
+    .bind(nowMs, JSON.stringify(summary), Date.now())
     .run()
     .catch(() => {});
 
@@ -1016,19 +1042,25 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
       if (!c || c.c === 0) await syncInventoryFromSyncDb(this.env).catch(() => {});
     }
 
+    const leaseUntil = nowMs + 300_000;
     const due = await this.env.HEALTH_DB
-      .prepare("SELECT target_id FROM targets WHERE enabled = 1 AND next_due_ms <= ?1 ORDER BY priority ASC, next_due_ms ASC LIMIT 24")
-      .bind(nowMs)
+      .prepare(`UPDATE targets SET next_due_ms=?2 WHERE target_id IN (
+        SELECT target_id FROM targets WHERE enabled=1 AND next_due_ms<=?1
+        ORDER BY next_due_ms,priority,target_id LIMIT 24
+      ) RETURNING target_id`)
+      .bind(nowMs, leaseUntil)
       .all<{ target_id: string }>();
     const rows = due.results || [];
     if (rows.length > 0) {
       const msgs = rows.map((r) => ({ body: { targetId: r.target_id, reason: "scheduled" as const, queuedMs: nowMs } }));
-      await this.env.WATCH_HTTP.sendBatch(msgs);
-      // Bump next_due_ms slightly (5 min lease) so overlapping ticks never double-queue
-      const leaseStmts = rows.map((r) =>
-        this.env.HEALTH_DB.prepare("UPDATE targets SET next_due_ms = ?1 WHERE target_id = ?2").bind(nowMs + 300_000, r.target_id),
-      );
-      await this.env.HEALTH_DB.batch(leaseStmts).catch(() => {});
+      try {
+        await this.env.WATCH_HTTP.sendBatch(msgs);
+      } catch (error) {
+        await this.env.HEALTH_DB.prepare(`UPDATE targets SET next_due_ms=?1 WHERE next_due_ms=?2
+          AND target_id IN (SELECT value FROM json_each(?3))`)
+          .bind(nowMs, leaseUntil, JSON.stringify(rows.map(row => row.target_id))).run();
+        throw error;
+      }
     }
 
     // Prune detailed probe results older than 30 days once per hour
@@ -1060,7 +1092,7 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
           checkoutHosts,
           knownCheckoutPaths,
         });
-        await recordProbeOutcome(this.env, target, out);
+        await recordProbeOutcome(this.env, target, out, msg.body.queuedMs);
         msg.ack();
       } catch {
         msg.retry();
@@ -1077,9 +1109,12 @@ export default class WatchdogWorker extends WorkerEntrypoint<WatchdogEnv> {
         .prepare("SELECT generated_ms, payload_json FROM health_snapshots WHERE brand_id = 'zenith' AND scope = 'summary'")
         .first<{ generated_ms: number; payload_json: string }>()
         .catch(() => null);
-      if (cached && Date.now() - cached.generated_ms < 60_000) {
+      const now = Date.now();
+      if (cached && cached.generated_ms <= now && now - cached.generated_ms < 60_000) {
         const parsed = safeJsonParse<SiteHealthSummary | null>(cached.payload_json, null).value;
-        if (parsed) return parsed;
+        if (parsed && Date.parse(parsed.generatedAt) === cached.generated_ms && Array.isArray(parsed.targets) &&
+            parsed.targets.every(t => t.stale || (!t.checkedPh && t.verdict === "unknown") ||
+              (t.currentUntilMs != null && now <= t.currentUntilMs))) return parsed;
       }
     }
     return buildSiteHealthSummary(this.env);

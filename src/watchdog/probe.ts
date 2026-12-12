@@ -140,15 +140,20 @@ export async function runHttpProbe(args: {
     const rawBody = await res.text();
     const body = rawBody.slice(0, 2_000_000);
 
+    if (cacheStatus === "STALE" || cacheStatus === "UPDATING") {
+      checks.push({ code: "stale_cache", verdict: "warn", severity: "warning", message: "The edge served a stale cached response." });
+    }
     if (args.kind === "health_endpoint") {
-      let okJson = httpStatus === 200;
+      let okJson = false;
       try {
         const parsed = JSON.parse(body) as { ok?: boolean; status?: string };
-        if (parsed.ok === false || parsed.status === "error") okJson = false;
+        const healthy = /^(ok|healthy)$/i.test(parsed.status || "");
+        okJson = httpStatus === 200 && (parsed.ok === true || (parsed.ok == null && healthy)) &&
+          (parsed.status == null || healthy);
       } catch {}
       checks.push({
         code: "health_json",
-        verdict: okJson ? "pass" : "fail",
+        verdict: !okJson ? "fail" : checks.some(c => c.verdict === "warn") ? "warn" : "pass",
         severity: "critical",
         message: okJson ? "Site health endpoint reported healthy." : "Site health endpoint reported unhealthy.",
       });
@@ -165,7 +170,10 @@ export async function runHttpProbe(args: {
       };
     }
 
-    if (ct.includes("text/html")) {
+    const isHtml = ct.includes("text/html") || ct.includes("application/xhtml+xml");
+    if (args.kind === "landing_page" && httpStatus < 400 && (!isHtml || !body.trim())) {
+      checks.push({ code: "missing_html", verdict: "fail", severity: "critical", message: "Landing page returned no HTML." });
+    } else if (isHtml) {
       const signals = inspectHtmlSignals(body, args.source, finalUrl, args.checkoutHosts);
       if (signals.soft404) {
         checks.push({ code: "soft_404", verdict: "fail", severity: "critical", message: "Page returned HTTP 200 but title says 404 Not Found." });
@@ -238,8 +246,9 @@ export async function runHttpProbe(args: {
       };
     }
 
+    const failure = checks.find(c => c.verdict === "fail");
     return {
-      verdict: httpStatus >= 400 ? "warn" : "pass",
+      verdict: failure ? "fail" : checks.some(c => c.verdict === "warn") ? "warn" : "pass",
       httpStatus,
       ttfbMs,
       cacheStatus,
@@ -247,7 +256,7 @@ export async function runHttpProbe(args: {
       checkoutLinks: [],
       tracking: { gtm: false, metaPixel: false, plausible: false, zenithTrack: false, campaignState: null },
       checks,
-      errorText: null,
+      errorText: failure?.message || null,
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

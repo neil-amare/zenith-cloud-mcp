@@ -6,7 +6,8 @@ import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 
 import type { PageSpeedPageData } from "../../../src/auth/portalData";
-import type { MigrationStage, SiteHealthSummary } from "../../../src/watchdog/types";
+import { useSiteHealth } from "@/lib/useSiteHealth";
+import type { MigrationStage } from "../../../src/watchdog/types";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,23 +28,14 @@ const STAGE_LABELS: Record<
 };
 
 export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
-  const [health, setHealth] = React.useState<SiteHealthSummary | null>(data.siteHealth);
+  const { health, delayed, refreshing, reload } = useSiteHealth(data.siteHealth);
   const [query, setQuery] = React.useState(() => new URLSearchParams(location.search).get("q") || "");
-  const [refreshing, setRefreshing] = React.useState(false);
-
   const refresh = async () => {
-    setRefreshing(true);
     try {
-      const res = await fetch("/api/site-health?force=1", { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as { siteHealth?: SiteHealthSummary | null };
-      if (!body.siteHealth) throw new Error("No fresh checks available");
-      setHealth(body.siteHealth);
+      await reload(true);
       toast.success("Refreshed speed and migration data");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not refresh");
-    } finally {
-      setRefreshing(false);
     }
   };
 
@@ -188,8 +180,8 @@ export function PageSpeedPage({ data }: { data: PageSpeedPageData }) {
               ? "Check the page, purchase options and tracking before you approve a switch. Each decision needs a reviewer and a reference."
               : "These times measure how long the server takes to start responding. Lower is faster. Real visitor load times are unavailable."}
           </p>
-          {!health ? (
-            <p role="alert">No page checks available. Refresh to try again.</p>
+          {!health || delayed ? (
+            <p role="alert">Updates delayed. Waiting for fresh website checks. Retrying automatically.</p>
           ) : (
             <>
               {!migration ? (

@@ -73,6 +73,7 @@ export interface WatchdogTargetHealthView {
   trackingEvidence?: "markup_tags" | "none" | "not_applicable";
   checkedPh: string | null;
   checkedLabel: string | null;
+  currentUntilMs?: number | null;
   stale?: boolean;
   duePh?: string | null;
   inventoryChecked?: boolean;

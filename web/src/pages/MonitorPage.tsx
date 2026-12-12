@@ -209,18 +209,18 @@ function niceCeil(n: number): number {
   return 10 * mag;
 }
 
-function useNow(intervalMs: number): number {
+function useNow(intervalMs: number) {
   const [now, setNow] = React.useState(() => Date.now());
+  const tick = React.useCallback(() => setNow(Date.now()), []);
   React.useEffect(() => {
-    const tick = () => setNow(Date.now());
     const id = window.setInterval(tick, intervalMs);
     document.addEventListener("visibilitychange", tick);
     return () => {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [intervalMs]);
-  return now;
+  }, [intervalMs, tick]);
+  return [now, tick] as const;
 }
 
 /** Plain-language version of a raw sync error. The raw text stays available under Details. */
@@ -1457,20 +1457,20 @@ function CampaignCard({ c, nowMs, current }: { c: MonitorCampaignView; nowMs: nu
   );
 }
 
-function SplitCard({ s }: { s: MonitorSplitView }) {
+function SplitCard({ s, current }: { s: MonitorSplitView; current: boolean }) {
   const cvr = s.visitors > 0 ? (s.orders / s.visitors) * 100 : null;
-  const running = /active|running/i.test(s.status);
+  const running = current && /^(active|running)$/i.test(s.status?.trim());
   return (
     <li className={cn("flex min-w-0 flex-col gap-3 rounded-lg border bg-white p-3.5", s.leaderChanged ? "border-amber-300 shadow-[0_0_0_3px_rgba(197,147,14,0.08)]" : "border-zinc-200")}>
       <div className="flex min-w-0 items-start justify-between gap-2">
         <p className="line-clamp-2 min-w-0 text-[13px] leading-5 font-medium break-words text-zinc-950 [overflow-wrap:anywhere]">{s.name}</p>
-        <TruncBadge variant={running ? "success" : "secondary"} className="max-w-[40%] shrink-0">{s.status}</TruncBadge>
+        <TruncBadge variant={running ? "success" : "secondary"} className="max-w-[40%] shrink-0">{current ? s.status : "Last known status"}</TruncBadge>
       </div>
       <div className="flex min-w-0 items-center gap-1.5 text-xs">
         <Crown className={cn("size-3.5 shrink-0", s.leader ? "text-gold" : "text-zinc-300")} />
-        <span className="text-zinc-500">Winning</span>
+        <span className="text-zinc-500">{current ? "Winning" : "Last leader"}</span>
         <span className="truncate font-medium text-zinc-900">{s.leader || "Too early"}</span>
-        {s.leaderChanged && (
+        {current && s.leaderChanged && (
           <Badge variant="warning" className="ml-auto shrink-0">
             <StatusDot tone="warning" />
             Winner changed
@@ -1679,7 +1679,8 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const [quietStartPh, setQuietStartPh] = React.useState<string>(data.snapshot.prefs?.quietStartPh || "21:00");
   const [quietEndPh, setQuietEndPh] = React.useState<string>(data.snapshot.prefs?.quietEndPh || "08:00");
   const [lastCheckedMs, setLastCheckedMs] = React.useState<number>(() => Date.parse(data.snapshot.generatedAt));
-  const nowMs = useNow(10_000);
+  const acceptedAt = React.useRef(lastCheckedMs <= Date.now() + 60_000 ? lastCheckedMs : 0);
+  const [nowMs, updateClock] = useNow(10_000);
 
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -1738,34 +1739,48 @@ export function MonitorPage({ data }: { data: MonitorData }) {
       if (known && known.hours === hrs && known.key === cacheKeyStr) headers["If-None-Match"] = known.etag;
       const res = await fetch(`${endpoint}?${qs.toString()}`, { cache: "no-store", credentials: "same-origin", headers, signal: ctrl.signal });
       if (seq !== reqSeqRef.current) return;
-      if (res.status === 304) {
-        if (!headers["If-None-Match"]) throw new Error("Missing saved snapshot");
-        setLastCheckedMs(Date.now());
-        setRefreshError(null);
-        return;
-      }
-      if (!res.ok) throw new Error(res.status === 401 ? "Your session ended. Refresh the page." : `HTTP ${res.status}`);
-      const next = (await res.json()) as MonitorSnapshot;
+      const unchanged = res.status === 304;
+      if (!unchanged && !res.ok) throw new Error(res.status === 401 ? "Your session ended. Refresh the page." : `HTTP ${res.status}`);
+      const next: MonitorSnapshot | null = unchanged ? null : await res.json();
       if (seq !== reqSeqRef.current) return;
-      if (next.scope !== scope) throw new Error("The view changed. Reload this page.");
-      const age = Date.now() - Date.parse(next.generatedAt);
-      if (!Number.isFinite(age) || age > 90_000 || age < -60_000) throw new Error("Invalid snapshot time");
-      if (tasksOffset && tasksOffset >= next.counts.tasksMatched) setTasksOffset(0);
-      if (eventsOffset && eventsOffset >= next.counts.eventsInWindow) setEventsOffset(0);
       const tag = res.headers.get("ETag");
-      etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
-      setSnap(next);
-      setLastCheckedMs(Date.parse(next.generatedAt));
+      const checked = Date.parse(unchanged ? res.headers.get("X-Monitor-Checked-At") || "" : next?.generatedAt || "");
+      const age = Date.now() - checked;
+      if (!Number.isFinite(age) || age > 90_000 || age < -60_000 || checked < acceptedAt.current) {
+        throw new Error("Invalid snapshot time");
+      }
+      if (unchanged) {
+        if (!tag || tag !== headers["If-None-Match"]) throw new Error("Missing saved snapshot");
+      } else {
+        if (!next || next.scope !== scope || next.query !== query.trim() || next.category !== category ||
+            next.taskFilter !== taskFilter || next.windowHours !== hrs || next.todayPh !== todayOnly ||
+            next.tasksOffset !== tasksOffset || next.eventsOffset !== eventsOffset) {
+          throw new Error("Waiting for results for this view");
+        }
+        if (!Array.isArray(next.sources) || !next.sources.length || next.counts?.totalSources !== next.sources.length ||
+            !Array.isArray(next.tasks) || !Array.isArray(next.events) || !Array.isArray(next.campaigns) ||
+            !Array.isArray(next.openAsks) || !Array.isArray(next.answeredAsks) || !Array.isArray(next.alerts)) {
+          throw new Error("Incomplete snapshot");
+        }
+        if (tasksOffset && tasksOffset >= next.counts.tasksMatched) setTasksOffset(0);
+        if (eventsOffset && eventsOffset >= next.counts.eventsInWindow) setEventsOffset(0);
+        etagRef.current = tag ? { hours: hrs, key: cacheKeyStr, etag: tag } : null;
+        setSnap(next);
+      }
+      acceptedAt.current = checked;
+      updateClock();
+      setLastCheckedMs(checked);
       setRefreshError(null);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
+      etagRef.current = null;
       const msg = ctrl.signal.aborted ? "Request timed out" : e instanceof Error ? e.message : "Could not refresh";
       setRefreshError(msg);
     } finally {
       window.clearTimeout(timeout);
       if (seq === reqSeqRef.current) setRefreshing(false);
     }
-  }, [category, endpoint, eventsOffset, query, scope, selectedHours, taskFilter, tasksOffset, todayOnly]);
+  }, [category, endpoint, eventsOffset, query, scope, selectedHours, taskFilter, tasksOffset, todayOnly, updateClock]);
 
   const initialFetch = React.useRef(fetchFresh);
   React.useEffect(() => {
@@ -1811,6 +1826,22 @@ export function MonitorPage({ data }: { data: MonitorData }) {
     const retry = window.setTimeout(() => void fetchFresh(), 10_000);
     return () => window.clearTimeout(retry);
   }, [fetchFresh, refreshError, refreshing]);
+
+  React.useEffect(() => {
+    if (refreshing || refreshError) return;
+    const now = Date.now();
+    const deadlines = [
+      ...snap.sources.filter(s => s.status === "complete").map(s => (s.currentUntilMs ?? 0) + 1),
+      ...snap.campaigns.map(c => Date.parse(c.endAtIso || "")),
+    ];
+    const next = Math.min(...deadlines.filter(time => time > now));
+    if (next > now + 60_000) return;
+    const timer = window.setTimeout(() => {
+      updateClock();
+      if (document.visibilityState === "visible" && navigator.onLine) void fetchFresh();
+    }, next - now);
+    return () => window.clearTimeout(timer);
+  }, [snap, fetchFresh, refreshing, refreshError, updateClock]);
 
   const reloadAfterAction = React.useCallback(async () => {
     etagRef.current = null;
@@ -1918,7 +1949,10 @@ export function MonitorPage({ data }: { data: MonitorData }) {
   const currentSources = sortedSources.filter(s => s.status === "complete").length;
   const campaignEnded = campaigns.some(c => c.endAtIso && Date.parse(c.endAtIso) <= nowMs);
   const cmsCurrent = !campaignEnded && sortedSources.some(s => s.source === "cms" && s.status === "complete");
-  const awaitingUpdate = campaignEnded || currentSources < snap.counts.healthySources;
+  const checkoutCurrent = sortedSources.some(s => s.source === "checkout" && s.status === "complete");
+  const viewChanged = snap.query !== query.trim() || snap.category !== category || snap.taskFilter !== taskFilter ||
+    snap.windowHours !== selectedHours || snap.todayPh !== todayOnly || snap.tasksOffset !== tasksOffset || snap.eventsOffset !== eventsOffset;
+  const awaitingUpdate = viewChanged || campaignEnded || currentSources < snap.counts.healthySources;
   const missing = snap.counts.totalSources - currentSources;
   const healthTone = missing === 0 ? "success" : missing === 1 ? "warning" : "destructive";
   const statusMix = {
@@ -2530,17 +2564,19 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                 <div className={PANEL}>
                   <PanelHeader
                     title="Checkout split tests"
-                    description={`${snap.splits.length} test${snap.splits.length === 1 ? "" : "s"} from Amare Checkout. Winning means the most orders per visitor so far.`}
+                    description={checkoutCurrent
+                      ? `${snap.splits.length} test${snap.splits.length === 1 ? "" : "s"} from Amare Checkout. Winning means the most orders per visitor so far.`
+                      : "Waiting for a complete Checkout sync. Figures reflect the last saved results."}
                     icon={<Crown />}
                   />
                   {splits.length > 0 ? (
                     <ul className="grid min-w-0 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3">
                       {splits.map((s) => (
-                        <SplitCard key={s.name} s={s} />
+                        <SplitCard key={s.name} s={s} current={checkoutCurrent} />
                       ))}
                     </ul>
                   ) : (
-                    <EmptyState icon={<Crown />} title="No split tests" body={hasFilter ? "No split tests match your current filter." : "No active split tests reported."} />
+                    <EmptyState icon={<Crown />} title={checkoutCurrent ? "No split tests" : "Waiting for Checkout data"} body={hasFilter ? "No split tests match your current filter." : "No split tests in the last snapshot."} />
                   )}
                 </div>
               </TabsContent>

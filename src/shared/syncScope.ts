@@ -92,21 +92,67 @@ export function syncIsCurrent(state: {
 
 const sharedSources = ["pumble", "monday", "wordpress", "cms", "checkout", "klaviyo"] as const;
 
+const snapshotKinds = {
+  cms: "cms_summary", wordpress: "wordpress_diff", checkout: "checkout_diff", klaviyo: "klaviyo_summary",
+};
+
+export function validCampaignRow(row: unknown, status: "draft" | "published") {
+  if (!row || typeof row !== "object") return false;
+  const c = row as Record<string, unknown>;
+  if (typeof c.slug !== "string" || !c.slug.trim()) return false;
+  if ([c.status, c.publishStatus].some(value => value != null && String(value).toLowerCase() !== status)) return false;
+  if (c.timing != null && String(c.timing).toLowerCase() !== "running") return false;
+  if ([c.landingPage, c.endsAtLabel, c.startAt, c.endAt].some(value => value != null && typeof value !== "string")) return false;
+  const start = c.startAt == null ? -Infinity : Date.parse(String(c.startAt));
+  const end = c.endAt == null ? Infinity : Date.parse(String(c.endAt));
+  return start < end;
+}
+
+export function validSnapshot(source: string, payload: Record<string, unknown> | null | undefined) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.complete === false) return false;
+  switch (source) {
+    case "cms":
+      return Array.isArray(payload.activeCampaigns) && payload.activeCampaigns.every(c => validCampaignRow(c, "published")) &&
+        (payload.draftCampaignsInWindow == null || (Array.isArray(payload.draftCampaignsInWindow) &&
+          payload.draftCampaignsInWindow.every(c => validCampaignRow(c, "draft"))));
+    case "checkout": return Array.isArray(payload.splitDeltas) && payload.splitDeltas.every(s => typeof s?.name === "string");
+    case "wordpress": return Number.isFinite(payload.addedTotal);
+    case "klaviyo": return Number.isFinite(payload.emailCampaignsCount);
+    default: return false;
+  }
+}
+
 export async function sharedSyncRetries(db: D1Database, nowMs: number) {
   const [retry, states] = await Promise.all([
     skippedSharedSyncs(db),
-    db.prepare(`SELECT source,status,last_sync_at,
-      CASE WHEN json_valid(cursor_meta_json) THEN json_extract(cursor_meta_json,'$.consecutiveFailures') END AS failures
-      FROM sync_state WHERE source IN (SELECT value FROM json_each(?1))`)
-      .bind(JSON.stringify(sharedSources))
-      .all<{ source: typeof sharedSources[number]; status: string; last_sync_at: string; failures: number | null }>(),
+    db.prepare(`SELECT src.value AS source,s.status,s.last_sync_at,
+      CASE WHEN json_valid(s.cursor_meta_json) THEN json_extract(s.cursor_meta_json,'$.consecutiveFailures') END AS failures,
+      CASE WHEN json_valid(s.cursor_meta_json) THEN json_type(s.cursor_meta_json)='object' AND
+        (json_extract(s.cursor_meta_json,'$.expectedCount') IS NULL OR
+         json_extract(s.cursor_meta_json,'$.expectedCount') IS json_extract(s.cursor_meta_json,'$.fetchedCount'))
+        ELSE s.cursor_meta_json IS NULL END AS counts_ok,
+      CASE WHEN json_valid(s.summary_json) THEN json_type(s.summary_json)='object' ELSE s.summary_json IS NULL END AS summary_ok,
+      p.updated_at, CASE WHEN json_valid(p.payload_json) THEN
+        json_remove(p.payload_json,'$.allCampaigns','$.flows','$.pageVersions','$.publishedPagesList',
+          '$.recentPages','$.campaignProblems') END AS payload
+      FROM json_each(?1) src LEFT JOIN sync_state s ON s.source=src.value
+      LEFT JOIN source_snapshots p ON p.kind=json_extract(?2,'$.' || src.value)`)
+      .bind(JSON.stringify(sharedSources), JSON.stringify(snapshotKinds))
+      .all<{ source: typeof sharedSources[number]; status: string | null; last_sync_at: string | null;
+        failures: number | null; counts_ok: number; summary_ok: number; updated_at: string | null; payload: string | null }>(),
   ]);
   for (const state of states.results) {
-    const age = (nowMs - Date.parse(state.last_sync_at)) / 60_000;
-    if (state.status === "complete" && (!Number.isFinite(age) || age < 0 || age > syncFreshnessMinutes(state.source, nowMs))) {
-      retry.add(state.source);
+    const { source, status } = state;
+    if (!status || ((status === "error" || status === "partial") && (state.failures ?? 0) < 3)) retry.add(source);
+    if (status !== "complete") continue;
+    const checked = Date.parse(state.last_sync_at || "");
+    const oldest = nowMs - syncFreshnessMinutes(source, nowMs) * 60_000;
+    if (!state.counts_ok || !state.summary_ok || !(oldest <= checked && checked <= nowMs)) retry.add(source);
+    if (!(source in snapshotKinds)) continue;
+    const saved = Date.parse(state.updated_at || "");
+    if (!(oldest <= saved && saved <= checked) || !validSnapshot(source, JSON.parse(state.payload || "null"))) {
+      retry.add(source);
     }
-    if ((state.status === "error" || state.status === "partial") && (state.failures ?? 0) < 3) retry.add(state.source);
   }
   return retry;
 }

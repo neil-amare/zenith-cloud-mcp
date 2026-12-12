@@ -475,6 +475,9 @@ describe("accuracy & completeness fixes", () => {
     const draftCamp = { status: "draft", startAt: "2026-12-11T00:00:00Z", endAt: "2026-12-15T00:00:00Z" };
     expect(isCampaignActiveAt(draftCamp, nowMs)).toBe(false);
     expect(isDraftInWindowAt(draftCamp, nowMs)).toBe(true);
+    const expired = { timing: "running", endAt: new Date(nowMs).toISOString() };
+    expect(isCampaignActiveAt({ ...expired, status: "published" }, nowMs)).toBe(false);
+    expect(isDraftInWindowAt({ ...expired, status: "draft" }, nowMs)).toBe(false);
   });
 
   it("paginates Klaviyo across page boundaries (0, N, N+1) via links.next", async () => {

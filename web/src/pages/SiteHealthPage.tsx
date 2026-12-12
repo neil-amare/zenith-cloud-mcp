@@ -17,7 +17,8 @@ import {
 } from "lucide-react";
 
 import type { SiteHealthPageData } from "../../../src/auth/portalData";
-import type { ProbeVerdict, SiteHealthSummary } from "../../../src/watchdog/types";
+import { useSiteHealth } from "@/lib/useSiteHealth";
+import type { ProbeVerdict } from "../../../src/watchdog/types";
 import { AppHeader, SiteFooter } from "@/components/AppHeader";
 import { Badge, StatusDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -60,8 +61,7 @@ function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
 }
 
 export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
-  const [health, setHealth] = React.useState<SiteHealthSummary | null>(data.siteHealth);
-  const [delayed, setDelayed] = React.useState(false);
+  const { health, delayed, reload } = useSiteHealth(data.siteHealth);
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "issues" | "pass" | "redirected" | "overdue">("all");
   const [page, setPage] = React.useState(1);
@@ -84,48 +84,6 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
     return () => { active=false; };
   }, [archive, offset, health?.generatedAt]);
   const incidents = incidentRows?.incidents ?? (!archive && !offset ? health?.incidents ?? [] : []);
-  const refreshId = React.useRef(0);
-  const reload = React.useCallback(async (force = false) => {
-    const id = ++refreshId.current;
-    const res = await fetch(`/api/site-health${force ? "?force=1" : ""}`, {
-      cache: "no-store", signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = (await res.json()) as { siteHealth?: SiteHealthSummary | null };
-    if (id !== refreshId.current) return;
-    if (!body.siteHealth) throw new Error("No current results");
-    const age = Date.now() - Date.parse(body.siteHealth.generatedAt);
-    if (!Number.isFinite(age) || age > 90_000 || age < -60_000) throw new Error("Old website checks");
-    setHealth(body.siteHealth);
-    setDelayed(false);
-  }, []);
-
-  React.useEffect(() => {
-    const tick = () => {
-      if (document.visibilityState !== "visible") return;
-      const pending = reload();
-      const id = refreshId.current;
-      void pending.catch(() => {
-        if (id === refreshId.current) setDelayed(true);
-      });
-    };
-    const generated = Date.parse(health?.generatedAt || "");
-    const age = Date.now() - generated;
-    if (!Number.isFinite(age) || age > 90_000 || age < -60_000) {
-      setDelayed(true);
-      tick();
-    }
-    const timer = window.setInterval(tick, 60_000);
-    document.addEventListener("visibilitychange", tick);
-    window.addEventListener("online", tick);
-    return () => {
-      refreshId.current++;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", tick);
-      window.removeEventListener("online", tick);
-    };
-  }, [reload, health?.generatedAt]);
-
   const runSweep = async () => {
     setSweeping(true);
     try {
@@ -135,12 +93,8 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
         body: JSON.stringify({}),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as { result?: { checked?: number; summary?: SiteHealthSummary } };
-      if (body.result?.summary) {
-        refreshId.current++;
-        setHealth(body.result.summary);
-        setDelayed(false);
-      } else await reload(true);
+      const body = (await res.json()) as { result?: { checked?: number } };
+      await reload(true);
       toast.success(`Checked ${body.result?.checked ?? 16} priority pages live`);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not run live check");
@@ -169,7 +123,10 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
   };
 
   const q = query.trim().toLowerCase();
-  const allTargets = health?.targets || [];
+  const allTargets = React.useMemo(() => {
+    const saved = health?.targets || [];
+    return delayed ? saved.map(t => ({ ...t, stale: true, inventoryChecked: false })) : saved;
+  }, [health, delayed]);
   const filteredTargets = React.useMemo(() => {
     return allTargets.filter((t) => {
       if (site === "campaign" && !t.campaignSlug) return false;
@@ -249,9 +206,9 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
               {[
                 { label: "Monitored targets", value: counts.totalTargets.toLocaleString(), sub: `${counts.checkedTargets} checked, ${counts.unchecked} waiting` },
-                { label: "Passing checks", value: currentPass.toLocaleString(), sub: `${counts.warning} warnings, ${counts.failing} failing, ${counts.blocked} blocked` },
-                { label: "Open incidents", value: counts.openIncidents.toLocaleString(), sub: `${counts.criticalIncidents} critical right now` },
-                { label: "Overdue checks", value: counts.staleTargets, sub: `${health?.performance.redirectedCount ?? 0} redirects · ${counts.unchecked} waiting` },
+                { label: "Passing checks", value: delayed ? "Pending" : currentPass.toLocaleString(), sub: `${counts.warning} warnings, ${counts.failing} failing, ${counts.blocked} blocked` },
+                { label: "Open incidents", value: counts.openIncidents.toLocaleString(), sub: `${counts.criticalIncidents} critical at last check` },
+                { label: "Overdue checks", value: delayed ? "Pending" : counts.staleTargets, sub: `${health?.performance.redirectedCount ?? 0} redirects · ${counts.unchecked} waiting` },
               ].map((c) => (
                 <div key={c.label} className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
                   <p className="text-xs font-medium text-zinc-600">{c.label}</p>
@@ -363,7 +320,7 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                     <li key={t.targetId} className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          {t.stale ? <Badge variant="warning">Check overdue</Badge> : <VerdictBadge verdict={t.verdict} />}
+                          {delayed ? <Badge variant="warning">Saved check</Badge> : t.stale ? <Badge variant="warning">Check overdue</Badge> : <VerdictBadge verdict={t.verdict} />}
                           <Badge variant="outline" className="text-[11px] uppercase">{t.source}</Badge>
                           <a href={t.url} target="_blank" rel="noreferrer" className="inline-flex min-h-8 min-w-0 items-center break-all text-sm font-medium text-zinc-950 hover:underline">
                             {t.title || t.slug}
@@ -381,14 +338,14 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                               : "No checkout links in HTML"}
                           </span>
                           <span>
-                            {!t.checkedPh ? "Waiting for check" : t.trackingEvidence === "not_applicable"
+                            {t.stale || !t.checkedPh ? "Waiting for check" : t.trackingEvidence === "not_applicable"
                               ? "Service endpoint"
                               : t.trackingOk
                                 ? "Tracking markup present"
                                 : "No tracking script found"}
                           </span>
-                          {t.checkedLabel && <span title={t.checkedPh || ""}>Checked {t.checkedLabel}</span>}
-                          {t.stale && t.duePh && <span>Scheduled for {t.duePh}</span>}
+                          {!delayed && t.checkedLabel && <span title={t.checkedPh || ""}>Checked {t.checkedLabel}</span>}
+                          {!delayed && t.stale && t.duePh && <span>Scheduled for {t.duePh}</span>}
                         </div>
                         {t.kind==="landing_page" && t.checkedPh && <PageEvidence target={t.targetId} admin={data.user.role==="admin"}/>}
                         {t.redirected && t.finalUrl && (

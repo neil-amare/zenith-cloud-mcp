@@ -392,7 +392,7 @@ export class ZenithCmsConnector {
     const nowMs = Date.now();
     const summaryLps = Array.isArray(siteSummary?.landingPages) ? (siteSummary.landingPages as Array<Record<string, unknown>>) : [];
     const summaryCamps = Array.isArray(siteSummary?.campaigns) ? (siteSummary.campaigns as Array<Record<string, unknown>>) : [];
-    const summaryLiveNow = Array.isArray(siteSummary?.liveNow) ? (siteSummary.liveNow as Array<Record<string, unknown>>) : [];
+    const summaryLiveNow = Array.isArray(siteSummary?.liveNow) ? (siteSummary.liveNow as Array<Record<string, unknown>>) : null;
     const summaryPendingDrafts = Array.isArray(siteSummary?.pendingDrafts) ? (siteSummary.pendingDrafts as Array<Record<string, unknown>>) : [];
 
     const campBySlug = new Map<string, Record<string, unknown>>();
@@ -426,23 +426,23 @@ export class ZenithCmsConnector {
     }
     const campaigns = [...campBySlug.values()];
     const activeCampaigns =
-      summaryLiveNow.length > 0
+      summaryLiveNow
         ? summaryLiveNow.map((ln) => {
             const slug = String(ln.campaign || "");
             const match = campBySlug.get(slug);
             return {
               slug,
               landingPage: ln.landingPage || match?.landingPage || null,
-              status: "published",
-              timing: "running",
-              startAt: match?.startAt || null,
-              endAt: match?.endAt || null,
+              status: String(match?.status ?? "published"),
+              timing: String(match?.timing ?? "running"),
+              startAt: match?.startAt ? String(match.startAt) : null,
+              endAt: match?.endAt ? String(match.endAt) : null,
               endsAtLabel: ln.endsAt || null,
             };
-          })
-        : campaigns.filter((c) => isCampaignActiveAt(c as never, nowMs));
+          }).filter(c => c.slug && isCampaignActiveAt(c, nowMs))
+        : campaigns.filter((c) => isCampaignActiveAt(c, nowMs));
 
-    const draftCampaignsInWindow = campaigns.filter((c) => isDraftInWindowAt(c as never, nowMs));
+    const draftCampaignsInWindow = campaigns.filter((c) => isDraftInWindowAt(c, nowMs));
 
     const allCollectionItems = [...campsCol.items, ...lpCol.items, ...pagesCol.items, ...productsCol.items, ...bundlesCol.items, ...offersCol.items];
     const newestAt = allCollectionItems.reduce((acc, item) => {
