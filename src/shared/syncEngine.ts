@@ -1641,7 +1641,9 @@ export async function syncCheckoutSource(deps: SyncEngineDeps, refreshLive = tru
   // Write change_feed BEFORE advancing baseline snapshot; preserve last complete baseline if scrape was partial
   const inserted = await recordChangeFeed(deps.db, events);
   await Promise.all([
-    ...(isCompleteCheckout || !prevChkSnap?.payload ? [putSourceSnapshot(deps.db, "checkout_state", curState)] : []),
+    ...(isCompleteCheckout || !prevChkSnap?.payload
+      ? [putSourceSnapshot(deps.db, "checkout_state", { ...curState, complete: isCompleteCheckout && ov.complete })]
+      : []),
     putSourceSnapshot(deps.db, "checkout_diff", chkDiff),
   ]);
   const status = ov.pagesCount === 0 && ov.offersCount === 0 ? "partial" : ov.complete ? "complete" : "partial";

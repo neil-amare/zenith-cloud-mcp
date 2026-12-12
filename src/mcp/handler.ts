@@ -158,7 +158,7 @@ function coalesceToolCall(
 function responseHasSoftErrors(result: { content: Array<{ type: "text"; text: string }>; isError?: true }): boolean {
   if (result.isError) return true;
   const text = result.content?.[0]?.text;
-  if (!text || text.length > 100_000) return false;
+  if (!text || (text.length > 100_000 && !text.includes('"complete"'))) return false;
   try {
     const parsed = JSON.parse(text) as { errors?: Record<string, unknown>; complete?: boolean };
     if (parsed?.errors && typeof parsed.errors === "object" && Object.keys(parsed.errors).length > 0) return true;

@@ -4,7 +4,7 @@ import { CheckoutConnector } from "../connectors/checkout.js";
 import { MondayConnector, type MondayIngestPayload } from "../connectors/monday.js";
 import { PumbleConnector, type PumbleIngestPayload } from "../connectors/pumble.js";
 import { sha256Hex, timingSafeEqual } from "../shared/crypto.js";
-import { listAllSyncStates, rebuildFtsFromStore, updateSyncState } from "../shared/intelligence.js";
+import { listAllSyncStates, rebuildFtsFromStore, searchRepairPending, updateSyncState } from "../shared/intelligence.js";
 import { attachPhTimestamps, formatPhDateStamp } from "../shared/timePh.js";
 import { getUserById, listActiveUsersWithService, resolveUserByApiToken, WORKSPACE_USER_ID } from "../shared/users.js";
 import {
@@ -466,7 +466,6 @@ export default {
       const reconcileAt = now.toISOString();
       const recSources: SyncSourceName[] = ["monday", "wordpress", "cms", "klaviyo"];
       await runSyncSources(deps, recSources, { keyword: "zenith", refreshLive: true, useLease: true }).catch(() => {});
-      await rebuildFtsFromStore(env.DB).catch(() => {});
       const postRecStates = await listAllSyncStates(env.DB).catch(() => []);
       for (const s of postRecStates) {
         if (!recSources.includes(s.source as SyncSourceName)) continue;
@@ -546,6 +545,12 @@ export default {
           }
         }
       }
+    }
+
+    if (runDaily || await searchRepairPending(env.DB)) {
+      const completed = await rebuildFtsFromStore(env.DB, 12);
+      invalidateMcpReadCaches();
+      if (completed) await env.CACHE_KV?.put("search:version", String(Date.now()));
     }
   },
 };
