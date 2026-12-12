@@ -9,6 +9,7 @@ import {
   type ConnectedAppView,
   type ConnectionsData,
   type ConsentData,
+  type GoogleAvailabilityView,
   type IconId,
   type LiveCountsView,
   type LiveSourceView,
@@ -23,6 +24,7 @@ import {
   type SetupData,
   type SignupData,
   type SiteHealthPageData,
+  type SyncRunHistoryView,
   type TeamAdoptionView,
 } from "./portalData.js";
 import type { MonitorSnapshot } from "./monitorData.js";
@@ -411,8 +413,23 @@ export function renderConnectionsPage(opts: {
   connectedApps?: ConnectedAppView[];
   teamUsers?: UserRecord[];
   teamActivityByEmail?: Record<string, { lastActiveIso: string | null; weeklyCalls: number }>;
+  teamMilestonesByUserId?: Record<string, { firstConnectionAt: string | null; firstBriefAt: string | null }>;
   teamAdoption?: TeamAdoptionView | null;
   syncStates?: SyncStateLite[];
+  syncHistory?: Array<{
+    id: number;
+    source: string;
+    trigger_kind: string;
+    actor: string;
+    status: string;
+    fetched_count: number | null;
+    expected_count: number | null;
+    feed_inserted: number;
+    duration_ms: number;
+    error_text: string | null;
+    finished_at: string;
+  }>;
+  googleHistoryCounts?: { gmail: number; drive: number };
   googleOAuthReady: boolean;
   pumbleImportCode?: string;
   mondayImportCode?: string;
@@ -493,6 +510,49 @@ export function renderConnectionsPage(opts: {
   });
 
   const isAdmin = opts.user.role === "admin";
+  const buildGoogleSlot = (srcKey: "gmail" | "drive", histCount: number) => {
+    const row = syncBySrc.get(srcKey);
+    const connected = Boolean(byId.get("google_workspace")?.connected);
+    if (!row) {
+      return {
+        status: connected ? "pending" : histCount > 0 ? "historical_only" : "not_connected",
+        label: null,
+        ph: null,
+        historicalOnly: !connected && histCount > 0,
+      };
+    }
+    const ph = formatPhTime(row.lastSyncAt) || null;
+    return {
+      status: !connected && histCount > 0 ? "historical_only" : row.status,
+      label: row.lastSyncAt ? formatRelativeAge(row.lastSyncAt) || ph : null,
+      ph,
+      historicalOnly: !connected && histCount > 0,
+    };
+  };
+  const googleAvailability: GoogleAvailabilityView | null =
+    opts.activeTab === "personal"
+      ? {
+          gmail: buildGoogleSlot("gmail", opts.googleHistoryCounts?.gmail || 0),
+          drive: buildGoogleSlot("drive", opts.googleHistoryCounts?.drive || 0),
+        }
+      : null;
+  const syncHistoryViews: SyncRunHistoryView[] = (opts.syncHistory || []).map((r) => {
+    const ph = formatPhTime(r.finished_at) || r.finished_at;
+    return {
+      id: r.id,
+      source: r.source,
+      triggerKind: r.trigger_kind,
+      actor: r.actor,
+      status: r.status,
+      fetchedCount: r.fetched_count,
+      expectedCount: r.expected_count,
+      feedInserted: r.feed_inserted,
+      durationMs: r.duration_ms,
+      errorText: r.error_text,
+      finishedLabel: formatRelativeAge(r.finished_at) || ph,
+      finishedPh: ph,
+    };
+  });
   const data: ConnectionsData = {
     page: "connections",
     brand: opts.brand,
@@ -524,6 +584,7 @@ export function renderConnectionsPage(opts: {
       isAdmin && opts.teamUsers
         ? opts.teamUsers.map((u) => {
             const act = opts.teamActivityByEmail?.[u.email.toLowerCase()];
+            const ms = opts.teamMilestonesByUserId?.[u.id];
             const lastIso = [act?.lastActiveIso, u.lastLoginAt].filter(Boolean).sort().at(-1) ?? null;
             return {
               id: u.id,
@@ -536,10 +597,14 @@ export function renderConnectionsPage(opts: {
               lastActiveLabel: lastIso ? formatRelativeAge(lastIso) || lastIso.slice(0, 10) : null,
               lastActivePh: lastIso ? formatPhTime(lastIso) : null,
               weeklyCalls: act?.weeklyCalls ?? 0,
+              firstConnectionDate: ms?.firstConnectionAt ? ms.firstConnectionAt.slice(0, 10) : null,
+              firstBriefDate: ms?.firstBriefAt ? ms.firstBriefAt.slice(0, 10) : null,
             };
           })
         : null,
     teamAdoption: isAdmin ? (opts.teamAdoption ?? null) : null,
+    googleAvailability,
+    syncHistory: syncHistoryViews,
     reveal: opts.revealItem ? { kind: opts.revealItem.kind, label: opts.revealItem.label, value: opts.revealItem.value } : null,
     flash: opts.flash || null,
     error: opts.error || null,

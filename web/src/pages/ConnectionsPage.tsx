@@ -1181,7 +1181,7 @@ function MemberActions({ member }: { member: TeamMemberView }) {
 function AdoptionSummary({ adoption }: { adoption: TeamAdoptionView }) {
   const pct = adoption.totalActiveMembers > 0 ? Math.round((adoption.activeThisWeek / adoption.totalActiveMembers) * 100) : 0;
   return (
-    <div className="mt-6 grid min-w-0 gap-3 sm:grid-cols-2">
+    <div className="mt-6 grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
       <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
         <p className="text-xs font-medium text-zinc-500">Active in 7 days</p>
         <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">
@@ -1191,6 +1191,22 @@ function AdoptionSummary({ adoption }: { adoption: TeamAdoptionView }) {
         <div role="img" aria-label={`${pct}% of teammates active in 7 days`} className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
           <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
         </div>
+      </div>
+      <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
+        <p className="text-xs font-medium text-zinc-500">Connected a personal tool</p>
+        <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">
+          {adoption.connectedMembers}
+          <span className="ml-1 text-base font-medium text-zinc-400">of {adoption.totalActiveMembers}</span>
+        </p>
+        <p className="mt-3 text-[12.5px] text-zinc-500">First personal connection milestone.</p>
+      </div>
+      <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
+        <p className="text-xs font-medium text-zinc-500">Ran first AI brief</p>
+        <p className="mt-1 text-[26px] leading-8 font-semibold tracking-[-0.03em] text-zinc-950 tabular-nums">
+          {adoption.firstBriefMembers}
+          <span className="ml-1 text-base font-medium text-zinc-400">of {adoption.totalActiveMembers}</span>
+        </p>
+        <p className="mt-3 text-[12.5px] text-zinc-500">Tracked separately from sign-ins and raw calls.</p>
       </div>
       <div className="min-w-0 overflow-hidden rounded-xl border bg-white p-4 shadow-xs">
         <p className="text-xs font-medium text-zinc-500">Successful actions in 7 days</p>
@@ -1485,6 +1501,40 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
               </div>
             )}
             {isPersonal && <ConnectedAppsSection apps={data.connectedApps || []} />}
+            {isPersonal && data.googleAvailability && (
+              <section className="mt-8 min-w-0 rounded-xl border bg-white p-5 shadow-xs">
+                <h2 className="text-sm font-semibold text-zinc-950">Google Gmail &amp; Drive availability</h2>
+                <p className="mt-1 text-xs text-zinc-600">Gmail and Google Drive are tracked separately for your account. Disconnected accounts keep older records labeled as history only.</p>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  {([["Gmail", data.googleAvailability.gmail], ["Google Drive", data.googleAvailability.drive]] as const).map(([label, slot]) => (
+                    <div key={label} className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-zinc-900">{label}</span>
+                        <Badge variant={slot.status === "complete" ? "success" : slot.historicalOnly ? "warning" : "secondary"}>
+                          {slot.status === "complete" ? "Live" : slot.historicalOnly ? "Older records only" : slot.status === "not_connected" ? "Not connected" : slot.status}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-zinc-600">
+                        {slot.label ? `Last sync ${slot.label}${slot.ph ? ` (${slot.ph})` : ""}` : slot.historicalOnly ? "Disconnected. Older indexed records remain visible only to you." : "No personal sync recorded yet."}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+            {isPersonal && (
+              <section className="mt-6 min-w-0 rounded-xl border bg-white p-5 shadow-xs">
+                <h2 className="text-sm font-semibold text-zinc-950">Personal data retention</h2>
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-5 text-zinc-600">
+                  <li>Disconnecting a personal tool immediately deletes its encrypted login and verified account link and stops future syncing.</li>
+                  <li>Previously synced personal items stay private to your account (never shown in Team shared views) and are not irreversibly wiped on disconnect.</li>
+                  <li>System activity logs are pruned automatically after 30 days, change feed events after 60 days, and daily digest JSON snapshots after 14 days.</li>
+                </ul>
+              </section>
+            )}
+            {data.activeTab === "workspace" && data.user.role === "admin" && (
+              <AdminSyncSupportSection history={data.syncHistory || []} />
+            )}
           </>
         )}
 
@@ -1493,5 +1543,104 @@ export function ConnectionsPage({ data }: { data: ConnectionsData }) {
         <SiteFooter brand={data.brand} />
       </main>
     </>
+  );
+}
+
+function AdminSyncSupportSection({ history }: { history: NonNullable<ConnectionsData["syncHistory"]> }) {
+  const [checkingTools, setCheckingTools] = React.useState(false);
+  type ToolCheckResult = {
+    ok: boolean;
+    checkedPh: string;
+    toolsList: { ok: boolean; count: number };
+    pageEvidence: { ok: boolean; target: string; historyCount: number; checksCount: number; generatedAtPh: string | null };
+    incidentsResolved: { ok: boolean; count: number; shown: number; generatedAtPh: string | null };
+    error?: string;
+  };
+  const [toolCheck, setToolCheck] = React.useState<ToolCheckResult | null>(null);
+  const [toolErr, setToolErr] = React.useState<string | null>(null);
+  const runToolsCheck = async () => {
+    setCheckingTools(true);
+    setToolErr(null);
+    try {
+      const res = await fetch("/admin/sync/check-tools", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+      const json = (await res.json().catch(() => null)) as ToolCheckResult | null;
+      if (!res.ok || !json) throw new Error(json?.error || `HTTP ${res.status}`);
+      setToolCheck(json);
+    } catch (e) {
+      setToolErr(e instanceof Error ? e.message : "Check failed");
+    } finally {
+      setCheckingTools(false);
+    }
+  };
+  const retrySources = ["pumble", "monday", "wordpress", "cms", "checkout", "klaviyo"] as const;
+  return (
+    <section className="mt-8 min-w-0 space-y-4 rounded-xl border bg-white p-5 shadow-xs">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-zinc-950">Sync support, safe retry &amp; AI tool check</h2>
+          <p className="mt-1 text-xs text-zinc-600">Retry one shared source through the leased scheduler without affecting other sources, or run a read-only AI gateway smoke check.</p>
+        </div>
+        <Button type="button" size="sm" variant="outline" disabled={checkingTools} onClick={() => void runToolsCheck()}>
+          {checkingTools ? "Checking AI tools..." : "Check AI tools"}
+        </Button>
+      </div>
+      {toolErr && <p className="text-xs text-red-700">AI tool check error: {toolErr}</p>}
+      {toolCheck && (
+        <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={toolCheck.ok ? "success" : "destructive"}>{toolCheck.ok ? "All checks passed" : "Check failed"}</Badge>
+            <span>Checked {toolCheck.checkedPh}</span>
+          </div>
+          <ul className="mt-2 space-y-1">
+            <li>tools/list: {toolCheck.toolsList.ok ? "PASS" : "FAIL"} ({toolCheck.toolsList.count} tools)</li>
+            <li>zenith_page_evidence ({toolCheck.pageEvidence.target}): {toolCheck.pageEvidence.ok ? "PASS" : "FAIL"} ({toolCheck.pageEvidence.historyCount} history rows, {toolCheck.pageEvidence.checksCount} browser checks)</li>
+            <li>zenith_incidents (resolved): {toolCheck.incidentsResolved.ok ? "PASS" : "FAIL"} ({toolCheck.incidentsResolved.count} total, {toolCheck.incidentsResolved.shown} shown)</li>
+          </ul>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-xs font-medium text-zinc-600">Retry shared source:</span>
+        {retrySources.map((src) => (
+          <PostForm key={src} action="/admin/sync/retry">
+            <Hidden name="source" value={src} />
+            <SubmitButton size="xs" variant="outline">Retry {src}</SubmitButton>
+          </PostForm>
+        ))}
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr className="border-b border-zinc-200 text-zinc-500">
+              <th className="py-2 pr-3 font-medium">Source</th>
+              <th className="py-2 pr-3 font-medium">Status</th>
+              <th className="py-2 pr-3 font-medium">Trigger</th>
+              <th className="py-2 pr-3 font-medium">Coverage</th>
+              <th className="py-2 pr-3 font-medium">Finished (PH)</th>
+              <th className="py-2 font-medium">Detail</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-100">
+            {history.length === 0 ? (
+              <tr><td colSpan={6} className="py-4 text-center text-zinc-500">No sync history recorded yet. Runs appear automatically on the next scheduled tick or retry.</td></tr>
+            ) : (
+              history.map((h) => (
+                <tr key={h.id}>
+                  <td className="py-2 pr-3 font-medium text-zinc-900">{h.source}</td>
+                  <td className="py-2 pr-3"><Badge variant={h.status === "complete" ? "success" : h.status === "error" ? "destructive" : "warning"}>{h.status}</Badge></td>
+                  <td className="py-2 pr-3 text-zinc-600">{h.triggerKind}</td>
+                  <td className="py-2 pr-3 tabular-nums text-zinc-600">{h.fetchedCount !== null ? `${h.fetchedCount}${h.expectedCount !== null ? ` / ${h.expectedCount}` : ""}` : "-"}</td>
+                  <td className="py-2 pr-3 text-zinc-600" title={h.finishedPh}>{h.finishedLabel}</td>
+                  <td className="max-w-[260px] truncate py-2 text-zinc-600" title={h.errorText || ""}>{h.errorText || `+${h.feedInserted} feed`}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }

@@ -56,7 +56,7 @@ function connections(tab: ConnectionsData["activeTab"]): ConnectionsData {
       { grantId: "g_1", clientId: "chatgpt.com", name: "ChatGPT", icon: "chatgpt", accessMode: "full", createdDate: "2026-12-10" },
       { grantId: "g_2", clientId: "claude.ai", name: "Claude", icon: "claude", accessMode: "readonly", createdDate: "2026-12-11" },
     ],
-    teamAdoption: { activeThisWeek: 11, totalActiveMembers: 15, weeklyToolCalls: 428 },
+    teamAdoption: { activeThisWeek: 11, totalActiveMembers: 15, weeklyToolCalls: 428, connectedMembers: 9, firstBriefMembers: 8 },
     services: [
       service("zenith_cms", { state: "connected", identity: "sam.r@amaregroup.ph via OAuth", ownScope: true, canDisconnect: true, sync: sync("4 min ago"), expiry: { label: "Session valid ~27d", ph: "Jan 8, 2027 9:41 AM PHT (GMT+8)", warn: false } }),
       service("amare_work_web"),
@@ -332,6 +332,7 @@ function monitor(empty: boolean): PortalData {
     prefs: { roleView: "all", lang: "en", digestOptIn: false, digestChannel: "none", quietStartPh: "21:00", quietEndPh: "08:00" },
     identityStatus: { mondayLinked: true, pumbleLinked: true, googleLinked: false, unconfirmedTasksCount: 0, note: null },
     quietHoursActive: false,
+    notifications: [],
     safeRecap: { audience: "Shared team (meeting-safe)", includedPrivateCount: 0, text: "Zenith Team Shift Recap" },
     savedViews: [],
     stats: {

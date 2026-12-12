@@ -1,3 +1,4 @@
+import { ResponseTrend } from "./ResponseCharts";
 import * as React from "react";
 import type { MigrationPairView, PageEvidence as Evidence } from "../../../src/watchdog/types";
 import { Button } from "@/components/ui/button";
@@ -60,7 +61,7 @@ export function PageEvidence({
           setOpened(!opened);
         }}
       >
-        {opened ? "Hide details" : pair ? "Check purchase path and review" : "History and checkout checks"}
+        {opened ? "Hide details" : pair ? "Review purchase path" : "7-day chart and checks"}
       </Button>
       {opened && (
         <div className="min-w-0 space-y-3 rounded-lg border border-zinc-200 bg-zinc-50 p-3">
@@ -80,6 +81,7 @@ export function PageEvidence({
                   redirects, unsuccessful checks or missing data.
                 </p>
               </div>
+              <ResponseTrend days={data.days}/>
               {data.days.length > 0 && (
                 <table className="w-full text-left text-xs tabular-nums">
                   <thead>
@@ -125,7 +127,7 @@ export function PageEvidence({
                 >
                   <h3 className="font-semibold">Check a purchase path</h3>
                   <p className="text-xs">
-                    Enter the approved offer. A test browser finds the link and opens its destination and checks the
+                    Enter the offer name as shown on the selected checkout card. A test browser finds the link and opens its destination and checks the
                     checkout screen. It stops before entering customer details or placing an order.
                   </p>
                   <div className="grid min-w-0 gap-2 sm:grid-cols-2">

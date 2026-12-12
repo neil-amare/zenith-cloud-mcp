@@ -100,6 +100,8 @@ export interface TeamMemberView {
   lastActiveLabel?: string | null;
   lastActivePh?: string | null;
   weeklyCalls?: number;
+  firstConnectionDate?: string | null;
+  firstBriefDate?: string | null;
 }
 
 export interface ConnectedAppView {
@@ -115,6 +117,28 @@ export interface TeamAdoptionView {
   activeThisWeek: number;
   totalActiveMembers: number;
   weeklyToolCalls: number;
+  connectedMembers: number;
+  firstBriefMembers: number;
+}
+
+export interface SyncRunHistoryView {
+  id: number;
+  source: string;
+  triggerKind: string;
+  actor: string;
+  status: string;
+  fetchedCount: number | null;
+  expectedCount: number | null;
+  feedInserted: number;
+  durationMs: number;
+  errorText: string | null;
+  finishedLabel: string;
+  finishedPh: string;
+}
+
+export interface GoogleAvailabilityView {
+  gmail: { status: string; label: string | null; ph: string | null; historicalOnly: boolean };
+  drive: { status: string; label: string | null; ph: string | null; historicalOnly: boolean };
 }
 
 export interface LiveCountsView {
@@ -211,6 +235,8 @@ export interface ConnectionsData extends PageBase {
   connectedApps: ConnectedAppView[];
   team: TeamMemberView[] | null;
   teamAdoption: TeamAdoptionView | null;
+  googleAvailability?: GoogleAvailabilityView | null;
+  syncHistory?: SyncRunHistoryView[];
   reveal: RevealView | null;
   flash: string | null;
   error: string | null;

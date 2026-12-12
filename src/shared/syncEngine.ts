@@ -1,4 +1,5 @@
 import { scopedSyncStateKey } from "./syncScope.js";
+import { insertPortalNotification } from "./portalInbox.js";
 import type { AmareWorkConnector } from "../connectors/amareWork.js";
 import type { CheckoutConnector } from "../connectors/checkout.js";
 import type { ComposioConnector } from "../connectors/composio.js";
@@ -154,10 +155,12 @@ export function selectScheduledTiers(utcDate: Date): {
 export async function runSyncSources(
   deps: SyncEngineDeps,
   sources: SyncSourceName[],
-  opts: { keyword?: string; refreshLive?: boolean; maxGmailPages?: number; useLease?: boolean } = {},
+  opts: { keyword?: string; refreshLive?: boolean; maxGmailPages?: number; useLease?: boolean; triggerKind?: "scheduled" | "admin_retry" | "manual"; actor?: string } = {},
 ): Promise<Record<string, Record<string, unknown>>> {
   const kw = opts.keyword || "zenith";
   const refreshLive = opts.refreshLive !== false;
+  const triggerKind = opts.triggerKind || "scheduled";
+  const actor = opts.actor || "scheduler";
   const results: Record<string, Record<string, unknown>> = {};
 
   const runOne = async (s: SyncSourceName): Promise<Record<string, unknown>> => {
@@ -176,18 +179,61 @@ export async function runSyncSources(
     sources.map(async (s) => {
       const ownerUid = deps.ownerUserId || WORKSPACE_USER_ID;
       const stateKey = s === "amare" || s === "gmail" || s === "drive" ? scopedSyncStateKey(s, ownerUid) : s;
+      const startedAt = new Date().toISOString();
+      const startedMs = Date.now();
+      const prevState = await deps.db
+        .prepare("SELECT status FROM sync_state WHERE source = ?1")
+        .bind(stateKey)
+        .first<{ status: string }>()
+        .catch(() => null);
+      const recordHistory = async (status: string, out: Record<string, unknown>, errText: string | null) => {
+        const finishedAt = new Date().toISOString();
+        const durMs = Math.max(0, Date.now() - startedMs);
+        const fetched = typeof out.fetchedCount === "number" ? out.fetchedCount : null;
+        const expected = typeof out.expectedCount === "number" ? out.expectedCount : null;
+        const feedIns = typeof out.feedInserted === "number" ? out.feedInserted : 0;
+        await deps.db
+          .prepare(
+            `INSERT INTO sync_run_history (source, scope_owner_id, trigger_kind, actor, status, fetched_count, expected_count, feed_inserted, duration_ms, error_text, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+          )
+          .bind(s, ownerUid, triggerKind, actor, status, fetched, expected, feedIns, durMs, errText ? errText.slice(0, 300) : null, startedAt, finishedAt)
+          .run()
+          .catch(() => {});
+        // Emit in-portal recovery notice when a previously failing/blocked source recovers to complete
+        if (status === "complete" && prevState && (prevState.status === "error" || prevState.status === "blocked")) {
+          const recipients = ownerUid !== WORKSPACE_USER_ID
+            ? [{ id: ownerUid }]
+            : ((await deps.db.prepare("SELECT id FROM users WHERE role = 'admin' AND status = 'active'").all<{ id: string }>().catch(() => ({ results: [] }))).results || []);
+          for (const rec of recipients) {
+            await insertPortalNotification(deps.db, {
+              userId: rec.id,
+              scope: ownerUid === WORKSPACE_USER_ID ? "shared" : "personal",
+              kind: "recovery",
+              dedupeKey: `recover:${stateKey}:${finishedAt.slice(0, 13)}`,
+              title: `${s} sync recovered`,
+              body: `${s} returned to complete status after previous ${prevState.status} state.`,
+              link: "/connections",
+              nowIso: finishedAt,
+            });
+          }
+        }
+      };
       try {
         if (opts.useLease) {
           const leaseTtl = s === "checkout" ? 420 : 240;
           const leased = await withSourceLease(deps.kv, stateKey, leaseTtl, () => runOne(s), deps.db);
           if (leased.skipped) {
             results[s] = { status: "skipped", reason: leased.reason };
+            await recordHistory("skipped", results[s], leased.reason || "lease busy");
             return;
           }
           results[s] = leased.value;
+          await recordHistory(String(leased.value.status || "complete"), leased.value, typeof leased.value.error === "string" ? leased.value.error : null);
           return;
         }
         results[s] = await runOne(s);
+        await recordHistory(String(results[s].status || "complete"), results[s], typeof results[s].error === "string" ? results[s].error : null);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const failInfo = await updateSyncState(deps.db, stateKey, {
@@ -197,6 +243,7 @@ export async function runSyncSources(
           summary: { error: msg },
         }).catch(() => ({ consecutiveFailures: 1 }));
         results[s] = { status: "error", error: msg, consecutiveFailures: failInfo.consecutiveFailures };
+        await recordHistory("error", results[s], msg);
       }
     }),
   );
@@ -1398,7 +1445,7 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
       status: "partial", expectedCount: first.total, fetchedCount: uniqueIds.size, pagesFetched,
       lastError, preserveCursorOnError: true, summary: { totalPages: first.total, feedInserted: 0 },
     });
-    return { status: "partial", totalPages: first.total, pagesFetched, feedInserted: 0, lastError };
+    return { status: "partial", totalPages: first.total, pagesFetched, expectedCount: first.total, fetchedCount: uniqueIds.size, feedInserted: 0, lastError };
   }
   const wpDiff = diffWordPressPages(prevCorrupt ? null : (prevWpSnap?.payload ?? null), compactPages);
   const nowIso = new Date().toISOString();
@@ -1484,6 +1531,8 @@ export async function syncWordPressSource(deps: SyncEngineDeps) {
     authVerified: st.authVerified,
     totalPages: first.total,
     pagesFetched: allPages.length,
+    expectedCount: first.total,
+    fetchedCount: allPages.length,
     newestAt: newestMod || null,
     diff: wpDiff,
     feedInserted: inserted,

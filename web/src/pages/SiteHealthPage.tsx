@@ -24,7 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
-const PAGE_SIZE = 40;
+const PAGE_SIZE = 10;
 
 function VerdictBadge({ verdict }: { verdict: ProbeVerdict }) {
   if (verdict === "pass") {
@@ -63,7 +63,9 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
   const [health, setHealth] = React.useState<SiteHealthSummary | null>(data.siteHealth);
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "issues" | "pass" | "redirected" | "overdue">("all");
-  const [visibleCount, setVisibleCount] = React.useState(PAGE_SIZE);
+  const [page, setPage] = React.useState(1);
+  const [site, setSite] = React.useState("all");
+  const listTitle = React.useRef<HTMLHeadingElement>(null);
   const [sweeping, setSweeping] = React.useState(false);
   const [recheckingId, setRecheckingId] = React.useState<string | null>(null);
   const [ackingId, setAckingId] = React.useState<string | null>(null);
@@ -162,6 +164,8 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
   const allTargets = health?.targets || [];
   const filteredTargets = React.useMemo(() => {
     return allTargets.filter((t) => {
+      if (site === "campaign" && !t.campaignSlug) return false;
+      if (site !== "campaign" && site !== "all" && site !== t.source) return false;
       if (statusFilter === "overdue" && !t.stale) return false;
       if (statusFilter === "issues" && t.verdict === "pass" && !t.stale) return false;
       if (statusFilter === "pass" && (t.verdict !== "pass" || t.stale)) return false;
@@ -174,9 +178,24 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
         t.source.toLowerCase().includes(q)
       );
     });
-  }, [allTargets, q, statusFilter]);
+  }, [allTargets, q, statusFilter, site]);
 
-  const shownTargets = filteredTargets.slice(0, visibleCount);
+  const pages = Math.max(1, Math.ceil(filteredTargets.length / PAGE_SIZE));
+  const current = Math.min(page, pages);
+  const start = (current - 1) * PAGE_SIZE;
+  const shownTargets = filteredTargets.slice(start, start + PAGE_SIZE);
+  function navigateTo(next: number) {
+    setPage(next);
+    listTitle.current?.focus({ preventScroll: true });
+    listTitle.current?.scrollIntoView({ block: "start" });
+  }
+  const pager = pages > 1 && (
+    <nav className="flex flex-wrap items-center justify-between gap-2 border-y p-3 text-sm" aria-label="Monitored pages">
+      <Button size="sm" variant="outline" disabled={current === 1} onClick={() => navigateTo(current - 1)}>Previous</Button>
+      <span role="status">Page {current} of {pages}</span>
+      <Button size="sm" variant="outline" disabled={current === pages} onClick={() => navigateTo(current + 1)}>Next</Button>
+    </nav>
+  );
   const counts = health?.counts;
   const currentPass = allTargets.filter(t=>t.verdict==="pass" && !t.stale).length;
 
@@ -291,22 +310,28 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
           <div className="mt-6 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xs">
             <div className="flex flex-col gap-3 border-b border-zinc-100 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-zinc-950">Monitored pages ({filteredTargets.length} of {allTargets.length})</h2>
+                <h2 tabIndex={-1} ref={listTitle} className="scroll-mt-20 text-sm font-semibold text-zinc-950">Monitored pages ({filteredTargets.length} of {allTargets.length})</h2>
                 <p className="text-xs text-zinc-600">Search every monitored CMS and WordPress URL. Checking verifies live HTTP status, checkout buttons against Checkout inventory, and analytics script tags in page HTML.</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <select className="h-9 max-w-full rounded-md border px-2 text-sm" aria-label="Website" value={site} onChange={e => { setSite(e.target.value); setPage(1); }}>
+                  <option value="all">All websites</option>
+                  <option value="cms">Zenith CMS</option>
+                  <option value="wordpress">WordPress</option>
+                  <option value="campaign">Campaign pages</option>
+                </select>
                 <div className="relative w-full sm:w-64">
                   <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-zinc-500" />
                   <Input
                     type="search"
                     value={query}
-                    onChange={(e) => { setQuery(e.target.value); setVisibleCount(PAGE_SIZE); }}
+                    onChange={(e) => { setQuery(e.target.value); setPage(1); }}
                     placeholder="Search any slug or URL"
                     aria-label="Search monitored pages"
                     className="h-9 pr-8 pl-8"
                   />
                   {query && (
-                    <button type="button" onClick={() => setQuery("")} aria-label="Clear search" className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-950">
+                    <button type="button" onClick={() => {setQuery(""); setPage(1);}} aria-label="Clear search" className="absolute grid size-7 place-items-center top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-950">
                       <X className="size-3.5" />
                     </button>
                   )}
@@ -315,8 +340,9 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                   {(["all", "issues", "pass", "redirected", "overdue"] as const).map((f) => (
                     <button
                       key={f}
+                      aria-pressed={statusFilter === f}
                       type="button"
-                      onClick={() => { setStatusFilter(f); setVisibleCount(PAGE_SIZE); }}
+                      onClick={() => { setStatusFilter(f); setPage(1); }}
                       className={cn(
                         "min-h-8 cursor-pointer rounded-md px-2.5 font-medium capitalize text-zinc-700",
                         statusFilter === f && "bg-white text-zinc-950 shadow-xs",
@@ -331,6 +357,7 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
 
             {shownTargets.length > 0 ? (
               <>
+                {pager}
                 <ul className="divide-y divide-zinc-100">
                   {shownTargets.map((t) => (
                     <li key={t.targetId} className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
@@ -338,7 +365,7 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                         <div className="flex flex-wrap items-center gap-2">
                           {t.stale ? <Badge variant="warning">Check overdue</Badge> : <VerdictBadge verdict={t.verdict} />}
                           <Badge variant="outline" className="text-[11px] uppercase">{t.source}</Badge>
-                          <a href={t.url} target="_blank" rel="noreferrer" className="min-w-0 break-words text-sm font-medium text-zinc-950 hover:underline">
+                          <a href={t.url} target="_blank" rel="noreferrer" className="inline-flex min-h-8 min-w-0 items-center break-all text-sm font-medium text-zinc-950 hover:underline">
                             {t.title || t.slug}
                           </a>
                           {t.campaignSlug && <Badge variant="secondary">Campaign: {t.campaignSlug}</Badge>}
@@ -383,13 +410,7 @@ export function SiteHealthPage({ data }: { data: SiteHealthPageData }) {
                     </li>
                   ))}
                 </ul>
-                {filteredTargets.length > shownTargets.length && (
-                  <div className="border-t border-zinc-100 p-4 text-center">
-                    <Button type="button" variant="outline" size="sm" onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}>
-                      Load more ({filteredTargets.length - shownTargets.length} remaining)
-                    </Button>
-                  </div>
-                )}
+                {pager}
               </>
             ) : (
               <div className="flex flex-col items-center gap-2 px-6 py-12 text-center">

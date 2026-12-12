@@ -1,6 +1,8 @@
 import { siteCheckRequest } from "./siteChecks.js";
 import { syncIsCurrent, visibleSyncStates } from "../shared/syncScope.js";
 import { revokeIdentityLink, upsertVerifiedIdentityLink } from "../shared/identityLinks.js";
+import { recordAdoptionMilestone } from "../shared/portalInbox.js";
+import { formatPhTime } from "../shared/timePh.js";
 import {
   AuthorizationError,
   OAuthAuthorizationServer,
@@ -91,6 +93,7 @@ export interface AuthEnv {
   ARTIFACTS: R2Bucket;
   BROWSER?: Fetcher;
   WATCHDOG?: WatchdogRpc;
+  MCP_WORKER?: Fetcher;
   SESSION_SECRET: string;
   VAULT_KEY: string;
   INGEST_TOKEN: string;
@@ -816,6 +819,131 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       return Response.redirect(`${this.env.ISSUER}/monitor?tab=site-health&flash=${encodeURIComponent(target ? `Checked ${target}` : "Verified live pages")}`, 302);
     }
 
+    // Mark an in-portal notification as read (strictly scoped to signed-in user)
+    if (url.pathname === "/monitor/notifications/read" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      const body = (await request.json().catch(() => null)) as { id?: string; all?: boolean } | null;
+      const now = new Date().toISOString();
+      if (body?.all) {
+        await this.env.DB.prepare("UPDATE portal_notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL").bind(now, user.id).run();
+      } else if (body?.id) {
+        await this.env.DB.prepare("UPDATE portal_notifications SET read_at = ?1 WHERE id = ?2 AND user_id = ?3").bind(now, String(body.id), user.id).run();
+      }
+      return Response.json({ ok: true });
+    }
+
+    // Admin-only single-source safe retry forwarded to the MCP scheduler with lease and audit log
+    if (url.pathname === "/admin/sync/retry" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user || user.role !== "admin") return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+      const form = await request.formData().catch(() => null);
+      const source = String(form?.get("source") || "").trim();
+      const sharedSources = new Set(["pumble", "monday", "wordpress", "checkout", "cms", "klaviyo"]);
+      if (!sharedSources.has(source)) return Response.redirect(`${this.env.ISSUER}/connections?scope=workspace&error=${encodeURIComponent("Only shared team sources can be retried here")}`, 302);
+      if (!this.env.MCP_WORKER) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=workspace&error=${encodeURIComponent("Sync scheduler binding unavailable")}`, 302);
+      }
+      const retryRes = await this.env.MCP_WORKER.fetch("https://zenith-mcp.internal/api/admin/sync/retry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.env.INGEST_TOKEN}` },
+        body: JSON.stringify({ source, actorEmail: user.email, ownerUserId: WORKSPACE_USER_ID }),
+      }).catch(() => null);
+      if (!retryRes || !retryRes.ok) {
+        return Response.redirect(`${this.env.ISSUER}/connections?scope=workspace&error=${encodeURIComponent(`Retry failed for ${source}`)}`, 302);
+      }
+      const payload = (await retryRes.json().catch(() => null)) as { result?: { status?: string; reason?: string; error?: string } } | null;
+      const st = payload?.result?.status || "done";
+      const msg = st === "skipped" ? `${source} is already syncing (${payload?.result?.reason || "lease active"})` : `Retried ${source} sync (${st})`;
+      return Response.redirect(`${this.env.ISSUER}/connections?scope=workspace&flash=${encodeURIComponent(msg)}`, 302);
+    }
+
+    // Admin-only fixed read-only AI gateway smoke check via private MCP_WORKER service binding
+    if (url.pathname === "/admin/sync/check-tools" && request.method === "POST") {
+      if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
+      const user = await getSignedInUser(request, this.env);
+      if (!user || user.role !== "admin") return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+      if (!this.env.MCP_WORKER) return Response.json({ ok: false, error: "MCP service binding unavailable" }, { status: 503 });
+      const checkedAt = new Date().toISOString();
+      const rpc = async (id: number, method: string, params: Record<string, unknown>) => {
+        const r = await this.env.MCP_WORKER!.fetch("https://zenith-mcp.internal/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.env.INGEST_TOKEN}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        });
+        const json = (await r.json().catch(() => null)) as { result?: { isError?: boolean; tools?: Array<{ name?: string }>; content?: Array<{ text?: string }> }; error?: { message?: string } } | null;
+        return { status: r.status, json };
+      };
+      const [listRes, evRes, incRes] = await Promise.all([
+        rpc(1, "tools/list", {}).catch(() => null),
+        rpc(2, "tools/call", { name: "zenith_page_evidence", arguments: { target: "cms:lp-1" } }).catch(() => null),
+        rpc(3, "tools/call", { name: "zenith_incidents", arguments: { resolved: true } }).catch(() => null),
+      ]);
+      const toolsArr = listRes?.json?.result?.tools || [];
+      const toolNames = new Set(toolsArr.map((t) => String(t?.name || "")));
+      const toolsOk = Boolean(
+        listRes &&
+        listRes.status === 200 &&
+        Array.isArray(toolsArr) &&
+        toolsArr.length > 0 &&
+        toolNames.has("zenith_page_evidence") &&
+        toolNames.has("zenith_incidents"),
+      );
+      const parseCall = (res: Awaited<ReturnType<typeof rpc>> | null) => {
+        if (!res || res.status !== 200 || res.json?.error || res.json?.result?.isError) return { ok: false, parsed: null as Record<string, unknown> | null };
+        const txt = res.json?.result?.content?.[0]?.text || "";
+        try {
+          const parsed = JSON.parse(txt) as Record<string, unknown>;
+          if (parsed && typeof parsed.error === "string" && parsed.error) return { ok: false, parsed };
+          return { ok: true, parsed };
+        } catch {
+          return { ok: false, parsed: null as Record<string, unknown> | null };
+        }
+      };
+      const ev = parseCall(evRes);
+      const inc = parseCall(incRes);
+      const evValid = Boolean(
+        ev.ok &&
+        ev.parsed &&
+        Array.isArray(ev.parsed.days) &&
+        Array.isArray(ev.parsed.browser) &&
+        typeof ev.parsed.samples === "number",
+      );
+      const incValid = Boolean(
+        inc.ok &&
+        inc.parsed &&
+        typeof inc.parsed.count === "number" &&
+        Array.isArray(inc.parsed.incidents),
+      );
+      const summary = {
+        ok: toolsOk && evValid && incValid,
+        checkedAt,
+        checkedPh: formatPhTime(checkedAt) || checkedAt,
+        toolsList: { ok: toolsOk, count: toolsArr.length },
+        pageEvidence: {
+          ok: evValid,
+          target: "cms:lp-1",
+          historyCount: typeof ev.parsed?.samples === "number" ? ev.parsed.samples : 0,
+          checksCount: Array.isArray(ev.parsed?.browser) ? ev.parsed.browser.length : 0,
+          generatedAtPh: typeof ev.parsed?.generatedAtPH === "string" ? ev.parsed!.generatedAtPH : null,
+        },
+        incidentsResolved: {
+          ok: incValid,
+          count: typeof inc.parsed?.count === "number" ? inc.parsed!.count : 0,
+          shown: typeof inc.parsed?.shown === "number" ? inc.parsed!.shown : (Array.isArray(inc.parsed?.incidents) ? inc.parsed!.incidents.length : 0),
+          generatedAtPh: typeof inc.parsed?.generatedAtPH === "string" ? inc.parsed!.generatedAtPH : null,
+        },
+      };
+      await logAudit(this.env.DB, user.email, "gateway", "admin_check_ai_tools", summary.ok, 0, {
+        toolsCount: summary.toolsList.count,
+        pageEvidenceOk: summary.pageEvidence.ok,
+        incidentsOk: summary.incidentsResolved.ok,
+      });
+      return Response.json(summary);
+    }
+
     if (url.pathname === "/monitor/incidents/ack" && request.method === "POST") {
       if (isCrossOriginPost(request, this.env.ISSUER)) return new Response("Cross-origin POST rejected", { status: 403 });
       const user = await getSignedInUser(request, this.env);
@@ -1242,21 +1370,53 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
       });
       let teamUsers: UserRecord[] | undefined;
       let teamActivityByEmail: Record<string, { lastActiveIso: string | null; weeklyCalls: number }> | undefined;
+      let teamMilestonesByUserId: Record<string, { firstConnectionAt: string | null; firstBriefAt: string | null }> | undefined;
       let teamAdoption: TeamAdoptionView | null = null;
+      let syncHistoryRows: Array<{ id: number; source: string; trigger_kind: string; actor: string; status: string; fetched_count: number | null; expected_count: number | null; feed_inserted: number; duration_ms: number; error_text: string | null; finished_at: string }> = [];
+      let googleHistoryCounts = { gmail: 0, drive: 0 };
+      if (reqTab === "personal") {
+        const [gRow, dRow] = await Promise.all([
+          this.env.DB.prepare("SELECT COUNT(*) as c FROM search_docs WHERE owner_user_id = ?1 AND source = 'gmail' AND deleted = 0").bind(user.id).first<{ c: number }>().catch(() => ({ c: 0 })),
+          this.env.DB.prepare("SELECT COUNT(*) as c FROM search_docs WHERE owner_user_id = ?1 AND source = 'drive' AND deleted = 0").bind(user.id).first<{ c: number }>().catch(() => ({ c: 0 })),
+        ]);
+        googleHistoryCounts = { gmail: Number(gRow?.c || 0), drive: Number(dRow?.c || 0) };
+      }
+      if (reqTab === "workspace" && user.role === "admin") {
+        const hist = await this.env.DB
+          .prepare("SELECT id, source, trigger_kind, actor, status, fetched_count, expected_count, feed_inserted, duration_ms, error_text, finished_at FROM sync_run_history WHERE scope_owner_id = '__workspace__' ORDER BY finished_at DESC LIMIT 30")
+          .all<{ id: number; source: string; trigger_kind: string; actor: string; status: string; fetched_count: number | null; expected_count: number | null; feed_inserted: number; duration_ms: number; error_text: string | null; finished_at: string }>()
+          .catch(() => ({ results: [] as Array<{ id: number; source: string; trigger_kind: string; actor: string; status: string; fetched_count: number | null; expected_count: number | null; feed_inserted: number; duration_ms: number; error_text: string | null; finished_at: string }> }));
+        syncHistoryRows = hist.results || [];
+      }
       if (reqTab === "team") {
         const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
-        const [usersList, auditRows] = await Promise.all([
+        const [usersList, auditRows, milestoneRows, credUsersRows] = await Promise.all([
           listAllUsers(this.env.DB),
           this.env.DB
             .prepare("SELECT lower(actor) as email, MAX(ts) as last_ts, COUNT(*) as calls FROM audit_log WHERE ts >= ?1 AND ok = 1 AND actor LIKE '%@%' GROUP BY lower(actor)")
             .bind(weekAgo)
             .all<{ email: string; last_ts: string | null; calls: number }>()
             .catch(() => ({ results: [] as Array<{ email: string; last_ts: string | null; calls: number }> })),
+          this.env.DB
+            .prepare("SELECT user_id, first_connection_at, first_brief_at FROM user_adoption_milestones")
+            .all<{ user_id: string; first_connection_at: string | null; first_brief_at: string | null }>()
+            .catch(() => ({ results: [] as Array<{ user_id: string; first_connection_at: string | null; first_brief_at: string | null }> })),
+          this.env.DB
+            .prepare("SELECT DISTINCT user_id FROM user_credentials WHERE user_id != '__workspace__'")
+            .all<{ user_id: string }>()
+            .catch(() => ({ results: [] as Array<{ user_id: string }> })),
         ]);
         teamUsers = usersList;
         teamActivityByEmail = {};
+        teamMilestonesByUserId = {};
+        const credUserSet = new Set((credUsersRows.results || []).map((r) => r.user_id));
+        for (const m of milestoneRows.results || []) {
+          teamMilestonesByUserId[m.user_id] = { firstConnectionAt: m.first_connection_at, firstBriefAt: m.first_brief_at };
+        }
         let weeklyToolCalls = 0;
         let activeThisWeek = 0;
+        let connectedMembers = 0;
+        let firstBriefMembers = 0;
         for (const r of auditRows.results || []) {
           teamActivityByEmail[r.email] = { lastActiveIso: r.last_ts, weeklyCalls: Number(r.calls || 0) };
         }
@@ -1268,11 +1428,16 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
           const hasAudit = calls > 0;
           const recentLogin = Boolean(u.lastLoginAt && u.lastLoginAt >= weekAgo);
           if (hasAudit || recentLogin) activeThisWeek++;
+          const ms = teamMilestonesByUserId[u.id];
+          if (ms?.firstConnectionAt || credUserSet.has(u.id)) connectedMembers++;
+          if (ms?.firstBriefAt) firstBriefMembers++;
         }
         teamAdoption = {
           activeThisWeek,
           totalActiveMembers: activeMembers.length,
           weeklyToolCalls,
+          connectedMembers,
+          firstBriefMembers,
         };
       }
       // Mint separate 10-minute 1-time import codes for Pumble and Monday so syncing one does not invalidate the other
@@ -1317,7 +1482,10 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         connectedApps,
         teamUsers,
         teamActivityByEmail,
+        teamMilestonesByUserId,
         teamAdoption,
+        syncHistory: syncHistoryRows,
+        googleHistoryCounts,
         syncStates: visibleSyncStates(syncStates, targetUserId).map((s) =>
           s.status === "complete" && !syncIsCurrent(s) ? { ...s, status: "overdue" } : s,
         ),
@@ -1869,6 +2037,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         pending.userId,
       );
       await logAudit(this.env.DB, pending.email, "google_workspace", "google_oauth_connect", true, 0, { verifiedEmail, providerVerified });
+      await recordAdoptionMilestone(this.env.DB, pending.userId, { kind: "connection", service: "google_workspace" });
       if (providerVerified) {
         await upsertVerifiedIdentityLink(this.env.DB, {
           userId: pending.userId,
@@ -2042,6 +2211,7 @@ export default class AuthServer extends WorkerEntrypoint<AuthEnv> {
         }, { username }, null, targetUserId);
       }
       await logAudit(this.env.DB, user.email, service, "portal_save_credential", true, 0, { scope: reqScope });
+      if (reqScope === "personal") await recordAdoptionMilestone(this.env.DB, user.id, { kind: "connection", service });
       const friendly = SERVICE_LABELS[service] || service;
       return Response.redirect(`${this.env.ISSUER}/connections?scope=${reqScope}&flash=${encodeURIComponent(`Saved ${friendly}`)}`, 302);
     }

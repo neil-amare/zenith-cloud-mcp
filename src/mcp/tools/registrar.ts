@@ -2,6 +2,7 @@ import { z } from "zod";
 import { redactLinksInText } from "../../shared/redaction.js";
 import { attachPhTimestamps } from "../../shared/timePh.js";
 import { logAudit } from "../../shared/vault.js";
+import { recordAdoptionMilestone } from "../../shared/portalInbox.js";
 
 const MAX_TOOL_RESPONSE_CHARS = 160_000;
 const LOCAL_SERVICES = new Set(["gateway", "intelligence"]);
@@ -108,6 +109,15 @@ export async function executeDirectTool(
     const detail = entry.readOnly ? {} : { args: summarizeWriteArgs(parsed.data) };
     const audit = logAudit(db, actor, entry.service, entry.name, true, Date.now() - started, detail);
     if (waitUntil) waitUntil(audit); else await audit;
+    if (entry.name === "zenith_latest_brief" && actor.includes("@")) {
+      const trackBrief = db
+        .prepare("SELECT id FROM users WHERE lower(email) = lower(?1)")
+        .bind(actor)
+        .first<{ id: string }>()
+        .then((u) => (u?.id ? recordAdoptionMilestone(db, u.id, { kind: "brief" }) : undefined))
+        .catch(() => {});
+      if (waitUntil) waitUntil(trackBrief); else await trackBrief;
+    }
     const enriched = attachPhTimestamps(out);
     return { content: [{ type: "text", text: serializeBoundedToolOutput(entry.name, enriched) }] };
   } catch (err) {

@@ -41,7 +41,7 @@ export function extractCheckoutLinks(html: string, baseUrl: string, checkoutHost
       const host = parsed.hostname.toLowerCase();
       if (checkoutHosts.has(host) || host.endsWith(".amaregroup.ph") || /^ck\./i.test(host)) {
         parsed.hash = "";
-        for (const p of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
+        for (const p of ["utm_id", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
           parsed.searchParams.delete(p);
         }
         found.add(parsed.toString());

@@ -75,7 +75,7 @@ async function visit(
             try {
               const url = new URL(raw, document.baseURI);
               url.hash = "";
-              for (const name of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
+              for (const name of ["utm_id", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid"]) {
                 url.searchParams.delete(name);
               }
               return url.href === target;

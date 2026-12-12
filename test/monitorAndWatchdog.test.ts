@@ -5,6 +5,7 @@ vi.mock("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
 import { liveSources } from "../src/auth/html.js";
 import { buildMonitorSnapshot, classifyMondayStatus } from "../src/auth/monitorData.js";
 import { buildSafeSharedRecap, buildTopicGroups, isWithinQuietHoursPh, parseNaturalMonitorQuery } from "../src/shared/monitorWorkflows.js";
+import { recordAdoptionMilestone, runInPortalNotificationTick } from "../src/shared/portalInbox.js";
 import { extractCheckoutLinks } from "../src/watchdog/probe.js";
 import { buildSiteHealthSummary, evaluateMigrationPair, syncInventoryFromSyncDb, type WatchdogEnv } from "../src/watchdog/index.js";
 import { WORKSPACE_USER_ID } from "../src/shared/users.js";
@@ -46,7 +47,7 @@ describe("Watchdog parity, HTML decoding, retirement, and incident totals", () =
 
   it("decodes HTML entities in checkout URLs before normalizing", () => {
     const html = `
-      <a href="https://ck.tryzenith.ph/offer-a?qty=1&amp;tier=starter&amp;utm_source=fb">Buy 1</a>
+      <a href="https://ck.tryzenith.ph/offer-a?qty=1&amp;tier=starter&amp;utm_source=fb&amp;utm_id=12345">Buy 1</a>
       <a href="https://ck.tryzenith.ph/offer-a?qty=2&#38;tier=bundle">Buy 2</a>
       <a href="https://ck.tryzenith.ph/offer-a?qty=1&tier=starter">Dup 1</a>
     `;
@@ -427,6 +428,50 @@ describe("Monitor shared-scope privacy, verified identity isolation, Monday stat
     const filtered = await buildMonitorSnapshot(db, WORKSPACE_USER_ID, { scope: "shared", query: 'status:"In Progress" overdue', nowMs: now });
     expect(filtered.tasks.map((t) => t.id)).toEqual(["t_unconf"]);
     expect(filtered.safeRecap.text).toContain("Needs confirm");
+  });
+
+  it("enforces opt-in, PH quiet hours, dedupe, private-ask isolation, and adoption milestones for in-portal notifications", async () => {
+    const { sqlite, db } = makeSqliteD1("migrations");
+    openDbs.push(sqlite);
+    const quietNow = Date.parse("2026-12-12T14:30:00.000Z"); // 10:30 PM PH
+    const activeNow = Date.parse("2026-12-12T02:30:00.000Z"); // 10:30 AM PH
+    const pastIso = new Date(activeNow - 3600_000).toISOString();
+    sqlite.prepare("INSERT INTO users (id, email, name, password_hash, password_salt, role, created_at) VALUES ('u1', 'u1@example.test', 'User One', 'h', 's', 'member', ?), ('u2', 'u2@example.test', 'User Two', 'h', 's', 'member', ?)").run(pastIso, pastIso);
+    sqlite.prepare("INSERT INTO monitor_user_prefs (user_id, role_view, lang, digest_opt_in, digest_channel, quiet_start_ph, quiet_end_ph, updated_at) VALUES ('u1', 'all', 'en', 1, 'portal_preview', '21:00', '08:00', ?), ('u2', 'all', 'en', 0, 'none', '21:00', '08:00', ?)").run(pastIso, pastIso);
+    sqlite.prepare("INSERT INTO open_asks (id, owner_user_id, source, source_ref, ask_text, owner, status, created_at, updated_at) VALUES ('a_shared', '__workspace__', 'pumble', '#ops', 'Urgent: approve shared change?', 'Ana', 'open', ?, ?), ('a_priv', 'u1', 'amare', 'DM', 'Urgent: private ask for u1', 'User One', 'open', ?, ?)").run(pastIso, pastIso, pastIso, pastIso);
+    sqlite.prepare("INSERT INTO ask_workflow_meta (ask_id, assignee_email, backup_email, reminder_at, escalate_at, updated_by, updated_at) VALUES ('a_shared', 'u1@example.test', 'u2@example.test', ?, ?, 'u1@example.test', ?), ('a_priv', 'u1@example.test', 'u2@example.test', ?, ?, 'u1@example.test', ?)").run(pastIso, pastIso, pastIso, pastIso, pastIso, pastIso);
+
+    // Quiet hours suppresses u1's digest and reminders
+    const qTick = await runInPortalNotificationTick(db, quietNow);
+    expect(qTick.digestsCreated).toBe(0);
+    expect(qTick.skippedQuietHours).toBeGreaterThanOrEqual(1);
+
+    // Active PH daytime creates 1 digest for opt-in u1 (0 for opt-out u2), reminders, and ONLY shared escalation for u2
+    const aTick = await runInPortalNotificationTick(db, activeNow);
+    expect(aTick.digestsCreated).toBe(1);
+    expect(aTick.remindersCreated).toBe(2);
+    expect(aTick.escalationsCreated).toBe(1); // a_priv never escalated to u2
+
+    // Running again deduplicates cleanly
+    const dupTick = await runInPortalNotificationTick(db, activeNow);
+    expect(dupTick.digestsCreated).toBe(0);
+    expect(dupTick.remindersCreated).toBe(0);
+    expect(dupTick.escalationsCreated).toBe(0);
+
+    // Shared snapshot never leaks u1's notifications; personal snapshot includes them
+    const sharedSnap = await buildMonitorSnapshot(db, "u1", { scope: "shared", nowMs: activeNow });
+    expect(sharedSnap.notifications).toEqual([]);
+    const personalSnap = await buildMonitorSnapshot(db, "u1", { scope: "personal", nowMs: activeNow });
+    expect(personalSnap.notifications.length).toBeGreaterThanOrEqual(3);
+
+    // Adoption milestones preserve first connection and first brief separately
+    await recordAdoptionMilestone(db, "u1", { kind: "connection", service: "monday" }, "2026-12-10T01:00:00.000Z");
+    await recordAdoptionMilestone(db, "u1", { kind: "connection", service: "google_workspace" }, "2026-12-12T01:00:00.000Z");
+    await recordAdoptionMilestone(db, "u1", { kind: "brief" }, "2026-12-12T02:00:00.000Z");
+    const ms = sqlite.prepare("SELECT first_connection_at, first_connection_service, first_brief_at FROM user_adoption_milestones WHERE user_id = 'u1'").get() as { first_connection_at: string; first_connection_service: string; first_brief_at: string };
+    expect(ms.first_connection_at).toBe("2026-12-10T01:00:00.000Z");
+    expect(ms.first_connection_service).toBe("monday");
+    expect(ms.first_brief_at).toBe("2026-12-12T02:00:00.000Z");
   });
 
   it("marks 14-hour-old Gmail and Drive checkpoints as partial on /benchmarks instead of live", () => {

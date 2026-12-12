@@ -15,6 +15,7 @@ import {
   type SyncSourceName,
 } from "../shared/syncEngine.js";
 import { listVaultSummaries, logAudit } from "../shared/vault.js";
+import { runInPortalNotificationTick } from "../shared/portalInbox.js";
 import {
   createEngineDeps,
   GATEWAY_VERSION,
@@ -327,6 +328,50 @@ export default {
       return new Response("Unknown ingest target", { status: 404 });
     }
 
+    // Admin-only single-source safe retry through the existing scheduler with DO lease and audit log
+    if (url.pathname === "/api/admin/sync/retry" && request.method === "POST") {
+      if (!isIngestAuthorized(request, env)) return new Response("Unauthorized", { status: 401 });
+      const body = (await request.json().catch(() => null)) as { source?: string; actorEmail?: string; ownerUserId?: string } | null;
+      const sharedSources: SyncSourceName[] = ["pumble", "monday", "wordpress", "checkout", "cms", "klaviyo"];
+      const personalSources: SyncSourceName[] = ["amare", "gmail", "drive"];
+      const src = String(body?.source || "").trim() as SyncSourceName;
+      const isShared = sharedSources.includes(src);
+      const isPersonal = personalSources.includes(src);
+      if (!isShared && !isPersonal) return Response.json({ ok: false, error: "Invalid sync source" }, { status: 400 });
+      const actorEmail = String(body?.actorEmail || "admin").trim().slice(0, 120);
+      let targetOwner = WORKSPACE_USER_ID;
+      if (isPersonal) {
+        const reqOwner = String(body?.ownerUserId || "").trim();
+        if (!reqOwner || reqOwner === WORKSPACE_USER_ID) {
+          return Response.json({ ok: false, error: "Personal source retry requires a verified user ownerUserId" }, { status: 400 });
+        }
+        const ownerRec = await getUserById(env.DB, reqOwner).catch(() => null);
+        if (!ownerRec || ownerRec.status !== "active") {
+          return Response.json({ ok: false, error: "Unknown or inactive ownerUserId" }, { status: 404 });
+        }
+        targetOwner = ownerRec.id;
+      } else if (body?.ownerUserId && body.ownerUserId !== WORKSPACE_USER_ID) {
+        return Response.json({ ok: false, error: "Shared sources must run under workspace scope" }, { status: 400 });
+      }
+      const deps = createEngineDeps(env, targetOwner);
+      const res = await runSyncSources(deps, [src], { keyword: "zenith", refreshLive: true, useLease: true, triggerKind: "admin_retry", actor: actorEmail });
+      invalidateMcpReadCaches();
+      l1BriefByUser.clear();
+      const raw = (res[src] || {}) as Record<string, unknown>;
+      const status = String(raw.status || "error");
+      const safeSummary = {
+        status,
+        fetchedCount: typeof raw.fetchedCount === "number" ? raw.fetchedCount : null,
+        expectedCount: typeof raw.expectedCount === "number" ? raw.expectedCount : null,
+        feedInserted: typeof raw.feedInserted === "number" ? raw.feedInserted : 0,
+        reason: typeof raw.reason === "string" ? raw.reason.slice(0, 120) : null,
+        error: typeof raw.error === "string" ? raw.error.slice(0, 200) : typeof raw.lastError === "string" ? raw.lastError.slice(0, 200) : null,
+      };
+      const succeeded = status === "complete";
+      await logAudit(env.DB, actorEmail, src, "admin_sync_retry", succeeded, 0, { source: src, scope: isShared ? "shared" : "personal", ...safeSummary });
+      return Response.json({ ok: succeeded, source: src, result: safeSummary });
+    }
+
     if (url.pathname === "/mcp") {
       const directActor = await resolveDirectActor(request, env);
       if (directActor) {
@@ -359,6 +404,9 @@ export default {
         });
       }
     }
+
+    // In-portal scheduled digests & due/escalation reminders (strictly opt-in, PH quiet-hours & dedupe enforced; zero external messages)
+    await runInPortalNotificationTick(env.DB, now.getTime()).catch(() => {});
 
     // Per-user private background sync (strictly scoped by owner_user_id so no cross-user data leaks)
     if (runChat) {

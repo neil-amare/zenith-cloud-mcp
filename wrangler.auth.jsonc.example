@@ -40,6 +40,10 @@
     {
       "binding": "WATCHDOG",
       "service": "zenith-watchdog"
+    },
+    {
+      "binding": "MCP_WORKER",
+      "service": "zenith-mcp"
     }
   ],
   "assets": {

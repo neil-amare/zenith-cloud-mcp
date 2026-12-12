@@ -3216,6 +3216,46 @@ export function MonitorPage({ data }: { data: MonitorData }) {
             </div>
           )}
 
+          {scope === "personal" && (snap.notifications || []).length > 0 && (
+            <div className="mt-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-900">In-portal digests &amp; reminders ({snap.notifications.filter((n) => !n.read).length} unread)</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void postMonitorAction("/monitor/notifications/read", { all: true }).then(() => reloadAfterAction())}
+                  className={RING}
+                >
+                  Mark all read
+                </Button>
+              </div>
+              <ul className="mt-2 divide-y divide-zinc-100">
+                {snap.notifications.slice(0, 6).map((n) => (
+                  <li key={n.id} className={cn("flex flex-wrap items-start justify-between gap-2 py-2 text-xs", n.read && "opacity-65")}>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={n.kind === "escalation" ? "warning" : n.kind === "recovery" ? "success" : "secondary"} className="text-[10.5px]">{n.kind.replace("_", " ")}</Badge>
+                        <span className="font-medium text-zinc-900">{n.title}</span>
+                        <span className="text-zinc-500">{n.createdPh}</span>
+                      </div>
+                      <p className="mt-0.5 text-zinc-600">{n.body}</p>
+                    </div>
+                    {!n.read && (
+                      <button
+                        type="button"
+                        onClick={() => void postMonitorAction("/monitor/notifications/read", { id: n.id }).then(() => reloadAfterAction())}
+                        className={cn("shrink-0 cursor-pointer rounded border border-zinc-200 px-2 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-50", RING)}
+                      >
+                        Mark read
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Team trends, tucked away so Today and Work stay in front */}
           <TeamTrends userId={data.user.id}>
             <ActivityChart days={snap.activityByDay || []} todayKey={snap.manilaDate} />
@@ -3256,7 +3296,7 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                     )}
                   >
                     {id === "all" ? "All" : CATEGORY_LABEL[id]}
-                    {id !== "all" && <span className="text-zinc-400 tabular-nums">{snap.categoryCounts[id]}</span>}
+                    {id !== "all" && <span className="text-current opacity-75 tabular-nums">{snap.categoryCounts[id]}</span>}
                   </button>
                 );
               })}
@@ -3451,13 +3491,13 @@ export function MonitorPage({ data }: { data: MonitorData }) {
                                 <span className="min-w-0 flex-1 break-words">
                                   <span className="font-medium text-zinc-900">[{it.source}]</span> {it.title} ({it.status})
                                   {it.link && (
-                                    <a href={it.link} target="_blank" rel="noreferrer" className="ml-1.5 text-zinc-600 underline hover:text-zinc-950">Source</a>
+                                    <a href={it.link} target="_blank" rel="noreferrer" className={cn("ml-1.5 inline-flex min-h-8 items-center px-1 text-zinc-700 underline hover:text-zinc-950", RING)}>Source</a>
                                   )}
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() => void handleSplitTopicItem(it.itemKey, tg.topicId)}
-                                  className={cn("shrink-0 cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[11px] text-zinc-600 hover:bg-zinc-50 hover:text-zinc-950", RING)}
+                                  className={cn("inline-flex min-h-8 shrink-0 cursor-pointer items-center rounded border border-zinc-200 px-2.5 text-xs text-zinc-700 hover:bg-zinc-50 hover:text-zinc-950", RING)}
                                 >
                                   Split
                                 </button>

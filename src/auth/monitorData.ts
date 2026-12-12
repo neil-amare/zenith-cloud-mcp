@@ -7,6 +7,7 @@ import {
 } from "../shared/intelligence.js";
 import { formatPhDateStamp, formatPhTime, formatRelativeAge, manilaDayStartIso } from "../shared/timePh.js";
 import { WORKSPACE_USER_ID } from "../shared/users.js";
+import type { PortalNotificationView } from "../shared/portalInbox.js";
 import {
   buildSafeSharedRecap,
   buildTopicGroups,
@@ -259,6 +260,7 @@ export interface MonitorSnapshot {
     note: string | null;
   };
   quietHoursActive: boolean;
+  notifications: PortalNotificationView[];
   safeRecap: { audience: string; includedPrivateCount: number; text: string };
   savedViews: MonitorSavedView[];
   siteHealth: SiteHealthSummary | null;
@@ -492,6 +494,7 @@ export async function buildMonitorSnapshot(
     prefsRow,
     askMetaRes,
     topicOverridesRes,
+    notificationsRes,
   ] = await Promise.all([
     listAllSyncStates(db).catch(() => []),
     db
@@ -684,6 +687,13 @@ export async function buildMonitorSnapshot(
       .prepare("SELECT item_key, topic_id, split_flag FROM monitor_topic_overrides")
       .all<{ item_key: string; topic_id: string; split_flag: number }>()
       .catch(() => ({ results: [] as Array<{ item_key: string; topic_id: string; split_flag: number }> })),
+    scope === "personal" && actorUserId !== WORKSPACE_USER_ID
+      ? db
+          .prepare("SELECT id, kind, title, body, link, read_at, created_at FROM portal_notifications WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 20")
+          .bind(actorUserId)
+          .all<{ id: string; kind: string; title: string; body: string; link: string | null; read_at: string | null; created_at: string }>()
+          .catch(() => ({ results: [] as Array<{ id: string; kind: string; title: string; body: string; link: string | null; read_at: string | null; created_at: string }> }))
+      : Promise.resolve({ results: [] as Array<{ id: string; kind: string; title: string; body: string; link: string | null; read_at: string | null; created_at: string }> }),
   ]);
 
   const prefs: MonitorUserPrefs = scope === "personal" && prefsRow
@@ -1291,6 +1301,15 @@ export async function buildMonitorSnapshot(
       }
     : { mondayLinked: false, pumbleLinked: false, googleLinked: false, unconfirmedTasksCount: 0, note: null };
 
+  const notifications: PortalNotificationView[] = (notificationsRes.results || []).map((n) => ({
+    id: n.id,
+    kind: (["digest", "due_reminder", "escalation", "recovery"].includes(n.kind) ? n.kind : "digest") as PortalNotificationView["kind"],
+    title: n.title,
+    body: n.body,
+    link: n.link,
+    read: Boolean(n.read_at),
+    createdPh: formatPhTime(n.created_at) || n.created_at,
+  }));
   return {
     generatedAt: new Date(nowMs).toISOString(),
     generatedAtPh: formatPhTime(nowMs) || "",
@@ -1342,6 +1361,7 @@ export async function buildMonitorSnapshot(
     prefs,
     identityStatus,
     quietHoursActive,
+    notifications,
     safeRecap,
     savedViews,
     siteHealth: opts.siteHealth ?? null,
